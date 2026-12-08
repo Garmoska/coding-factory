@@ -7,8 +7,10 @@ dependencies = [
     "cryptography>=51.0.1",
     "fastapi>=0.165.2",
     "httpx>=0.29.0",
+    "jsonschema>=4.26.0",
     "mcp>=2.3.0",
     "pydantic-settings>=2.16.4",
+    "pyyaml>=6.0.4",
     "uvicorn[standard]>=0.56.0",
 ]
 

@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Repository state
 
-Phases 0–2 are complete and accepted. Phase 3 (execution infrastructure and persistence) is implemented and locally verified (192 backend tests); its handover awaits review. Phase 4 (LLM and tool runtime) has not started. The repository contains the Phase 1–3 backend/frontend foundation plus documentation.
+Phases 0–3 are complete and accepted as implementation baselines. Phase 4 (LLM capability, Tool Registry, Agent Registry, and sequential Runtime foundation) is implemented and locally verified (261 backend tests), including a live DeepSeek capability probe on 2026-12-08; its handover awaits review. Phase 5 has not started. Production agent role definitions remain Phase 7 work; the Agent Registry is intentionally empty until then. The repository contains the Phase 1–4 backend/frontend foundation plus documentation.
 
 Do not assume any code path, file, or command exists. Inspect the tree before referencing one.
 
@@ -94,11 +94,13 @@ Backend:
 cd backend
 uv sync
 uv run uvicorn --factory code_factory.main:create_app --reload --port 8000
-uv run ruff check src tests
+uv run ruff check src tests scripts
 uv run ruff format --check src tests
 uv run pytest -o addopts="" --tb=short -q
-uv run pytest -o addopts="" tests/test_worker_lock.py tests/test_execution_service.py -q
+uv run pytest -o addopts="" tests/test_agent_runtime.py tests/test_tool_registry.py -q
 uv run pytest tests/test_config.py::test_invalid_log_level_is_rejected
+# Live capability probe (approved; fixed probe text only, never prints the key)
+uv run python scripts/llm_capability_probe.py
 ```
 
 Frontend:

@@ -1,0 +1,59 @@
+"""Secret redaction for tool results, runtime artifacts, and diagnostics."""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Iterable, Mapping
+from typing import Any
+
+REDACTED = "***REDACTED***"
+
+SENSITIVE_KEY_PATTERN = re.compile(
+    r"(password|passwd|secret|token|authorization|api[_-]?key|client[_-]?secret|"
+    r"private[_-]?key|credential)",
+    re.IGNORECASE,
+)
+
+_AUTH_VALUE_PATTERN = re.compile(r"(?i)\b(authorization\s*[:=]\s*)(?:bearer\s+)?[^\s,;]+")
+_ASSIGNMENT_PATTERN = re.compile(
+    r"(?i)\b("
+    r"api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|"
+    r"password|passwd|secret|private[_-]?key"
+    r")\b(\s*[:=]\s*)(['\"]?)([^\s'\"]{4,})\3"
+)
+_BEARER_PATTERN = re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{8,}")
+
+
+class SecretRedactor:
+    """Replace configured secret values and secret-looking assignments.
+
+    Redaction is deliberately conservative: tool results may be shown to the
+    model, and model context must never contain credentials.
+    """
+
+    def __init__(self, secrets: Iterable[str] = ()) -> None:
+        # Longest first so overlapping secrets are fully removed.
+        self._secrets = tuple(
+            sorted({secret for secret in secrets if secret}, key=len, reverse=True)
+        )
+
+    def redact(self, value: Any) -> Any:
+        if isinstance(value, Mapping):
+            return {
+                key: (REDACTED if SENSITIVE_KEY_PATTERN.search(str(key)) else self.redact(item))
+                for key, item in value.items()
+            }
+        if isinstance(value, (list, tuple)):
+            return [self.redact(item) for item in value]
+        if isinstance(value, str):
+            return self.redact_text(value)
+        return value
+
+    def redact_text(self, text: str) -> str:
+        result = text
+        for secret in self._secrets:
+            result = result.replace(secret, REDACTED)
+        result = _AUTH_VALUE_PATTERN.sub(r"\1" + REDACTED, result)
+        result = _ASSIGNMENT_PATTERN.sub(r"\1\2\3" + REDACTED + r"\3", result)
+        result = _BEARER_PATTERN.sub("Bearer " + REDACTED, result)
+        return result

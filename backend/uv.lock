@@ -148,8 +148,10 @@ dependencies = [
     { name = "cryptography" },
     { name = "fastapi" },
     { name = "httpx" },
+    { name = "jsonschema" },
     { name = "mcp" },
     { name = "pydantic-settings" },
+    { name = "pyyaml" },
     { name = "uvicorn", extra = ["standard"] },
 ]
 
@@ -165,8 +167,10 @@ requires-dist = [
     { name = "cryptography", specifier = ">=51.0.1" },
     { name = "fastapi", specifier = ">=0.165.2" },
     { name = "httpx", specifier = ">=0.29.0" },
+    { name = "jsonschema", specifier = ">=4.26.0" },
     { name = "mcp", specifier = ">=2.3.0" },
     { name = "pydantic-settings", specifier = ">=2.16.4" },
+    { name = "pyyaml", specifier = ">=6.0.4" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.56.0" },
 ]
 

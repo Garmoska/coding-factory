@@ -2,14 +2,18 @@
 
 A tool that creates source code based on Jira tickets.
 
-> **Current status:** Phase 3 backend implementation is complete and awaiting
-> review. It adds durable five-state Execution records, an atomic global Worker
-> lock, cancellation, startup recovery, isolated per-Execution Workspaces with
-> fresh Git clones, append-only History, and 14-day cleanup eligibility. There
-> is still no agent Runtime: a launched Execution remains `Running` until it is
-> cancelled or recovered as `Interrupted`. Live Git clone success has not been
-> verified without real GitHub credentials; unit tests use a mocked Git process.
-> Corporate OIDC/SSO and the LLM Tool Calling runtime remain unimplemented.
+> **Current status:** Phase 4 backend implementation is complete and awaiting
+> review. It adds the startup LLM capability check (verified live against the
+> configured DeepSeek endpoint on 2026-12-08), system-level persisted readiness,
+> a Tool Registry with Runtime-only System Operations, the Claude Code Agent
+> Registry, and a sequential Agent Runtime foundation with the 5-attempt
+> 2/4/8/16-second retry policy. The server starts with the LLM unavailable and
+> disables new Executions until capability is verified. Production agent role
+> definitions are Phase 7; the Agent Registry is intentionally empty until then.
+> There is still no end-to-end agent workflow: a launched Execution remains
+> `Running` until cancelled or recovered as `Interrupted`. Live Git clone success
+> has not been verified without real GitHub credentials. Corporate OIDC/SSO
+> remains unimplemented.
 
 ## Repository layout
 
@@ -21,9 +25,11 @@ ai-specs/  Authoritative architecture and phase instructions
 
 Within the backend, `src/code_factory/` separates `api/` (HTTP), `core/`
 (configuration and logging), `identity/` (local identity and server-side
-sessions), `integrations/` (OAuth, MCP, Atlassian, GitHub, LLM), `execution/`
-(records, Worker lock, History), `workspace/` (fresh clones and cleanup), and
-`storage/` (interface-first persistence).
+sessions), `integrations/` (OAuth, MCP, Atlassian, GitHub, LLM capability),
+`execution/` (records, Worker lock, History), `workspace/` (fresh clones and
+cleanup), `agents/` (Claude Code Agent Registry), `tools/` (agent tools and the
+System Operations boundary), `runtime/` (sequential Agent Runtime foundation),
+and `storage/` (interface-first persistence).
 
 ## Prerequisites
 
@@ -46,22 +52,32 @@ adjust values. Never commit `.env` or real secret values.
 Endpoints:
 
 - `GET http://127.0.0.1:8000/api/health` — process liveness.
-- `GET http://127.0.0.1:8000/api/readiness` — foundation readiness (storage only;
-  integrations report `not_configured`).
+- `GET http://127.0.0.1:8000/api/readiness` — foundation readiness, integration
+  configuration, cached LLM capability, and `execution_launch` status.
 - `GET /api/worker` — Worker availability and the caller's busy issue/phase.
 - `POST /api/executions`, `GET /api/executions`, `GET /api/executions/{id}`,
   `GET /api/executions/{id}/history`, `POST /api/executions/{id}/cancel` —
   launch, status, History, and cancellation. Launch requires a connected GitHub
-  account and creates one `Running` Execution with a fresh clone; a busy Worker
-  rejects the launch with no queued record.
+  account and an LLM capability check with status `ok`; otherwise it returns
+  `409 llm_unavailable`. A busy Worker rejects the launch with no queued record.
+- `GET /api/integrations/llm/readiness` — cached system readiness, not a live
+  probe.
 
 Backend checks:
 
 ```powershell
 cd backend
-uv run ruff check src tests
+uv run ruff check src tests scripts
 uv run ruff format --check src tests
 uv run pytest
+```
+
+Run the live LLM capability probe (sends fixed probe text only; requires the
+configured key and your approval):
+
+```powershell
+cd backend
+uv run python scripts/llm_capability_probe.py
 ```
 
 Run a single test:
@@ -153,14 +169,21 @@ All backend settings use the `CODE_FACTORY_` environment-variable prefix.
 | `CODE_FACTORY_SECRET_KEY` | unset | Secret value masked in logs and settings output |
 
 Phase 2 adds identity/session, token-encryption, Atlassian, GitHub, and LLM
-keys. Phase 3 adds Workspace, Git CLI, clone-timeout, and clone-base keys. The
-full commented inventory is in `backend/.env.example`.
+keys. Phase 3 adds Workspace, Git CLI, clone-timeout, and clone-base keys.
+Phase 4 adds `CODE_FACTORY_LLM_CAPABILITY_CHECK_ENABLED`,
+`CODE_FACTORY_LLM_READINESS_REFRESH_SECONDS`, `CODE_FACTORY_LLM_CA_BUNDLE`,
+`CODE_FACTORY_AGENTS_ROOT`, the Agent tool/context limits, and
+`CODE_FACTORY_TOOL_COMMAND_ALLOWLIST`. The full commented inventory is in
+`backend/.env.example`.
 
 Execution storage uses `storage/executions/`, `storage/history/`,
 `storage/workspaces/`, `storage/worker/`, and `storage/locks/worker.lock`.
-Business logic depends on storage interfaces, not this layout. Workspace trees
-live under `workspace_root/<owner_hash>/<execution_id>/repo/`. Cleanup never
-deletes active or pending Workspaces, and History survives Workspace deletion.
+Phase 4 adds `storage/system/llm_readiness.json` (system readiness only, never
+credentials) and `storage/runtime/<owner_hash>/<execution_id>/<run_id>.json`
+(final agent results only, never prompts or tool transcripts). Business logic
+depends on storage interfaces, not this layout. Workspace trees live under
+`workspace_root/<owner_hash>/<execution_id>/repo/`. Cleanup never deletes active
+or pending Workspaces, and History survives Workspace deletion.
 
 Logs are emitted as single-line JSON. Sensitive keys and configured secret
 values are redacted before output.

@@ -67,6 +67,16 @@ async def launch_execution(request: Request, body: LaunchRequest) -> dict[str, o
             status_code=409,
         ) from exc
 
+    llm_readiness = request.app.state.llm_readiness
+    if not llm_readiness.available:
+        state = llm_readiness.state
+        raise AppError(
+            "The LLM endpoint is not available; new Executions are disabled.",
+            code="llm_unavailable",
+            status_code=409,
+            details={"status": state.status, "reason": state.reason},
+        )
+
     try:
         record = _manager(request).launch(
             owner=UserIdentity(

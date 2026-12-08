@@ -1,247 +1,223 @@
-# Phase 3 Handover — Execution Infrastructure and Persistence
+# Phase 4 Handover — LLM Provider, Tool Registry, and Agent Runtime Foundation
 
-**Phase:** 3 — Execution Infrastructure and Persistence
+**Phase:** 4 — LLM Provider, Tool Registry, and Agent Runtime Foundation
 **Date:** 2026-12-08
 **Branch:** `create-initial-code`
-**Base commit:** `106eece` ("phase 2 completed")
-**Phase 3 commit:** none (working tree uncommitted; no Phase 3 commit was authorized)
+**Base commit:** `b188dd5` ("phase 3 completion")
+**Phase 4 commit:** none (working tree uncommitted; no commit was explicitly authorized)
 **Authority:** `ai-specs/CODE_FACTORY_MASTER_ARCHITECTURE.md` and
-`ai-specs/PHASE_3_EXECUTION_PERSISTENCE.md`
+`ai-specs/PHASE_4_LLM_TOOL_RUNTIME.md`
 
 ## Status
 
-Phase 3 backend implementation is complete and locally verified. No live Git
-clone, GitHub, Atlassian, or LLM call was made. No agent Runtime, INIT, or LLM
-orchestration was introduced. Phase 4 has not been started.
+Phase 4 is complete and locally verified. The user approved a full live
+capability probe; it succeeded against the configured DeepSeek endpoint. No
+Jira, GitHub, or Git mutation was performed. The full engineering agent workflow
+is not implemented, Phase 5 has not started, and production agent role
+definitions remain Phase 7 work.
 
-The detailed design, decisions, and evidence are in
-`PHASE_3_IMPLEMENTATION_REPORT.md`.
+Detailed design, decisions, and evidence are in
+`PHASE_4_IMPLEMENTATION_REPORT.md`.
 
 ## Delivered
 
-- Durable Execution records (`schema_version: 1`) with exactly five states:
-  `Running`, `Completed`, `Failed`, `Cancelled`, `Interrupted`. No `Queued`.
-- Atomic cross-process global Worker lock (`msvcrt.locking` / `fcntl.flock`) with
-  durable claim metadata and automatic OS release on crash.
-- Atomic launch: busy/duplicate/invalid launches create no Execution record.
-- Busy response with the caller's Jira issue key and phase; other users' details
-  are not disclosed.
-- Duplicate active Jira issue + repository classification.
-- Validated state transitions; new attempts get new IDs and fresh Workspaces.
-- Cancellation signalling with terminate→wait→kill child-process handling;
-  cancellation is idempotent.
-- Startup recovery: `Running` → `Interrupted`; no auto-resume.
-- Isolated Workspace per stable user key + Execution ID; fresh ordinary
-  `git clone` (never `git worktree`); source branch and base commit SHA recorded.
-- Append-only History independent of Workspaces; 14-day cleanup eligibility that
-  never deletes active or pending Workspaces.
-- Server-side ownership authorization on every new execution/history route.
-- 69 new backend tests (192 total, all passing).
+- **Capability check:** reachability, native Tool Calling, JSON Schema
+  arguments, structured tool calls, multiple calls, tool-result follow-up, and a
+  safe end-to-end sample using registry-supplied no-op tools.
+- **System readiness:** persisted at `system/llm_readiness.json`, refreshed in
+  the background, never stored in `CODE_FACTORY.md`; honest `ok` /
+  `unavailable` / `unknown` / `not_configured`.
+- **Honest launch gate:** `409 llm_unavailable` for new Executions until
+  readiness is `ok`; server, UI, history, and cancellation remain usable.
+- **Tool Registry:** per-agent allowlists, Draft 2020-12 JSON Schema validation,
+  execution-context checks, timeouts, redaction, bounded results, and audit-safe
+  errors.
+- **Coarse agent tools:** `list_files`, `read_file`, `search_text`,
+  `write_file`, and allowlisted `run_command` (no shell, empty default
+  allowlist, minimal environment, cancellation).
+- **System Operations boundary:** Worker/lifecycle, Workspace, secrets, Git
+  commit/push, Jira publication/transitions, and privileged persistence can
+  never be registered or called as agent tools.
+- **Agent Registry:** loads only `.claude/agents/*.md`; schema v1 requires
+  `name` and `description`; omitted tools mean no tools; model must be
+  inherit/configured; invalid definitions are reported without blocking startup.
+- **Runtime foundation:** sequential-only, explicit artifact context, validated
+  JSON envelope, bounded tool loop, max 5 attempts with 2/4/8/16-second delays,
+  no retry for permanent auth/config errors, and minimal persistence of final
+  result/error only.
+- 69 new tests (261 total, all passing), three handover documents, and a
+  reproducible live-probe script.
 
-## State transition table
+## Live capability evidence
 
-| From | To | Trigger |
-|---|---|---|
-| — | `Running` | Launch after global lock claim and durable record creation |
-| `Running` | `Completed` | Runtime quality gates (Phase 4+; unreachable here) |
-| `Running` | `Failed` | Clone or unexpected provisioning failure |
-| `Running` | `Cancelled` | Owner cancel; repeated cancel is idempotent |
-| `Running` | `Interrupted` | Startup recovery only |
-| terminal | any | Rejected (`invalid_transition`) |
-
-## Storage layout
-
-```
-<storage_root>/
-  executions/<execution_id>.json                 # canonical current state
-  history/<owner_hash_24>/<issue_hash_16>/<event_id>.json
-                                                 # immutable History events
-  workspaces/<execution_id>.json                 # workspace metadata
-  worker/current.json                            # active claim metadata
-  locks/worker.lock                              # OS-locked, never deleted
-
-<workspace_root>/
-  <owner_hash>/<execution_id>/repo/              # fresh ordinary clone
+```powershell
+cd backend
+uv run python scripts/llm_capability_probe.py
 ```
 
-`owner_hash` is SHA-256 of the stable user key (local user ID in open-source
-mode; ISID with enterprise SSO). History uses short stable hashes to stay below
-Windows' legacy path limit; event payloads retain full identifiers. Business
-logic uses `ExecutionStore`/`ExecutionHistory` interfaces, not the JSON layout.
-History and Execution records are outside `workspace_root`, so Workspace
-deletion cannot remove History.
+Result on 2026-12-08T13:55:19Z: `status: ok`; all seven checks `ok`
+(reachability, tool calling, JSON Schema arguments, structured tool calls,
+multiple tool calls, tool-result follow-up, safe end-to-end sample). Endpoint
+`https://api.deepseek.com/chat/completions`; configured model `deepseek-chat`;
+provider-reported model `deepseek-flash`. The fixed probe text contained no
+repository, Jira, GitHub, user, or credential data. Full output is in
+`docs/LLM_CAPABILITY_EVIDENCE.md`.
 
-## Lock and recovery explanation
-
-- The OS lock is held for the life of one claimed Execution and is released
-  automatically by the OS on process death. The lock file is never deleted.
-- Claim metadata is written while the lock is held and cleared before release,
-  preventing a new owner from being overwritten.
-- Launch order: validate → acquire lock (fail ⇒ 409, no record) → claim + durable
-  record → fresh clone → `workspace_ready`; the lock stays held.
-- Startup: if the lock is held by another live instance, recovery is skipped and
-  launches are disabled (fail-safe). Otherwise every `Running` record becomes
-  `Interrupted` with reason `server_restart`, History is appended, stale claim is
-  cleared, cleanup runs, and the lock is released before serving.
-- Corrupt records are logged and skipped, never deleted, and never block healthy
-  recovery.
-
-## API contract (new)
-
-- `GET /api/worker` → `idle` / `busy` (own issue + phase) / `unavailable`.
-- `POST /api/executions` → `201` `Running`, or `409` `worker_busy`,
-  `duplicate_execution`, `github_not_connected`; `422` invalid input. Rejections
-  create no record.
-- `GET /api/executions`, `GET /api/executions/{id}`,
-  `GET /api/executions/{id}/history`, `POST /api/executions/{id}/cancel`.
-
-Launch requires CSRF and a connected GitHub account. Cross-user access returns
-`404`. No response contains a token, secret, or authorization value. A launched
-Execution remains `Running` at `workspace_ready` until cancelled or recovered as
-`Interrupted`, because Phase 3 has no agent Runtime.
+A startup smoke through `create_app`/`TestClient` completed the background
+check, persisted readiness, and reported `execution_launch: enabled` while
+`/api/health` remained available.
 
 ## Exact commands and actual results
 
 ```powershell
 cd backend
-uv run ruff check src tests
+uv run ruff check src tests scripts
 # All checks passed!
 
 uv run ruff format --check src tests
-# 81 files already formatted
+# 104 files already formatted
 
 uv run pytest -o addopts="" --tb=short -q
-# 192 passed in 21.80s
-
-uv run pytest -o addopts="" tests/test_worker_lock.py tests/test_execution_service.py tests/test_execution_routes.py -q
-# 29 passed in 12.54s
+# 261 passed in 14.13s
 ```
 
-### In-process smoke test (real wiring, no external calls)
+Targeted commands used during development (all passed):
 
-```text
-HEALTH     {'status': 'ok', 'service': 'code-factory-backend', 'version': '0.1.0', 'environment': 'test'}
-READINESS  200 {'status': 'ready', 'checks': {'storage': {'status': 'ok'}}, 'identity': {'mode': 'local', 'status': 'ok'}, 'integrations': {'atlassian': {'status': 'configured'}, 'github': {'status': 'not_configured'}, 'llm': {'status': 'configured'}}}
-LOGIN      200 {'user_key': 'local-user', 'display_name': None, 'provider': 'local'}
-WORKER     {'status': 'idle'}
-LAUNCH     409 github_not_connected
-EXECUTIONS {'executions': []}
-LOCKFILE   True
+```powershell
+uv run pytest -o addopts="" tests/test_llm_capability.py -q       # 9 passed
+uv run pytest -o addopts="" tests/test_llm_readiness.py -q        # 8 passed
+uv run pytest -o addopts="" tests/test_tool_registry.py -q        # 11 passed
+uv run pytest -o addopts="" tests/test_builtin_tools.py -q        # 8 passed
+uv run pytest -o addopts="" tests/test_agent_registry.py -q       # 12 passed
+uv run pytest -o addopts="" tests/test_agent_runtime.py -q        # 13 passed
+uv run pytest -o addopts="" tests/test_config_phase4.py -q        # 6 passed
 ```
-
-This confirms startup recovery, idle Worker reporting, and honest launch
-rejection without creating an Execution.
 
 ## Git diff and changed files
 
-Tracked changes (base `106eece`):
+Tracked changes (base `b188dd5`): **17 files changed, 595 insertions, 235
+deletions** (the deletions include replacing the Phase 3 handover), plus **28
+new untracked Phase 4 files** listed below. See `git diff --stat` for the final
+count.
+
+New backend modules:
 
 ```text
- CLAUDE.md                                          |   5 +-
- README.md                                          |  37 +++-
- backend/.env.example                               |  11 ++
- backend/README.md                                  |  23 ++-
- backend/src/code_factory/core/config.py            |  22 +++
- backend/src/code_factory/integrations/github/base.py | 8 +
- backend/src/code_factory/main.py                   |  51 +++++-
- backend/tests/fakes.py                             | 203 ++++++++++++++++++++-
- 9 files changed, 346 insertions(+), 17 deletions(-)
+backend/src/code_factory/agents/{__init__,definition,registry}.py
+backend/src/code_factory/tools/{__init__,base,builtin,probes,redaction,registry}.py
+backend/src/code_factory/runtime/{__init__,agent_runtime,context,envelope,store}.py
+backend/src/code_factory/integrations/llm/{capability,readiness}.py
+backend/scripts/llm_capability_probe.py
 ```
 
-New files:
+New tests:
 
 ```text
-backend/src/code_factory/execution/{__init__,models,naming,store,history,
-  worker_lock,cancellation,service}.py
-backend/src/code_factory/workspace/{__init__,git,manager,credentials}.py
-backend/src/code_factory/api/routes/executions.py
-backend/tests/{test_cancellation,test_execution_models,test_execution_routes,
-  test_execution_service,test_git_cli,test_worker_lock,test_workspace_manager}.py
-PHASE_3_IMPLEMENTATION_REPORT.md
-PHASE_HANDOVER.md
+backend/tests/{test_llm_capability,test_llm_readiness,test_tool_registry,
+  test_builtin_tools,test_agent_registry,test_agent_runtime,
+  test_config_phase4}.py
 ```
 
-`ai-specs/` is gitignored; the included specification files are unchanged and
-are present only in the ZIP. `.idea/` metadata is not part of Phase 3 and is
-excluded.
+New documents:
+
+```text
+docs/AGENT_DEFINITION_SCHEMA.md
+docs/TOOL_PERMISSION_MATRIX.md
+docs/LLM_CAPABILITY_EVIDENCE.md
+PHASE_4_IMPLEMENTATION_REPORT.md
+```
+
+Modified: `backend/src/code_factory/core/config.py`, `main.py`,
+`api/routes/{health,integrations,executions}.py`,
+`integrations/llm/__init__.py`, `backend/pyproject.toml`, `backend/uv.lock`,
+`backend/.env.example`, `backend/README.md`, root `README.md`, `CLAUDE.md`,
+and the affected test/fake files.
 
 ## Dependency inventory
 
-No new runtime or development dependencies. Phase 3 uses Python 3.13 standard
-library facilities: `subprocess`, `threading`, `uuid`, `hashlib`, `shutil`,
-`msvcrt`/`fcntl`, `base64`, and existing FastAPI/Pydantic/storage modules.
-Frontend dependencies and source are unchanged.
+Added direct declarations for `jsonschema>=4.26.0` and `pyyaml>=6.0.4`, both
+already present transitively through `mcp`. No LangChain, queue, database,
+additional service, or infrastructure was added. `uv.lock` was regenerated and
+`uv sync` completed.
 
-## Configuration keys added (names only)
+## Configuration added (names only)
 
-`CODE_FACTORY_WORKSPACE_ROOT`, `CODE_FACTORY_WORKSPACE_RETENTION_DAYS`,
-`CODE_FACTORY_GIT_EXECUTABLE`, `CODE_FACTORY_GIT_CLONE_TIMEOUT_SECONDS`,
-`CODE_FACTORY_GITHUB_CLONE_BASE_URL`. Full comments are in
-`backend/.env.example`.
+`CODE_FACTORY_LLM_CAPABILITY_CHECK_ENABLED`,
+`CODE_FACTORY_LLM_READINESS_REFRESH_SECONDS`, `CODE_FACTORY_LLM_CA_BUNDLE`,
+`CODE_FACTORY_AGENTS_ROOT`, `CODE_FACTORY_AGENT_TOOL_TIMEOUT_SECONDS`,
+`CODE_FACTORY_AGENT_TOOL_MAX_RESULT_CHARS`,
+`CODE_FACTORY_AGENT_CONTEXT_MAX_CHARS`,
+`CODE_FACTORY_AGENT_RUNTIME_MAX_TOOL_ROUNDS`,
+`CODE_FACTORY_TOOL_COMMAND_ALLOWLIST`.
+
+Full comments are in `backend/.env.example`.
 
 ## Security notes
 
-- Git credentials are passed only through `GIT_CONFIG_*` environment overrides,
-  never argv, records, diagnostics, or logs. The Git child environment is an
-  allowlist that excludes application secrets.
-- Git stderr/messages are sanitized: URL credentials and `Authorization`
-  headers are redacted and diagnostics are bounded.
-- Execution records and History contain no tokens. Tests scan persisted JSON and
-  logs for a launch token.
-- Cross-user execution/history/cancel access is denied with `404`; ownership is
-  enforced server-side from the session's stable user key.
-- Workspace paths use hashed owner keys and validated UUIDs; deletion is
-  confined to `workspace_root`. Metadata `path` is not trusted for deletion.
-- No secret is written to History, logs, or the handover.
+- Secrets never appear in readiness state, runtime records, logs, errors, or
+  capability evidence.
+- Tool results, artifacts, instructions, and persisted envelopes are redacted.
+- Workspace confinement blocks absolute paths, `..`, symlink escapes, `.git`,
+  and secret-bearing files.
+- Agents cannot register/call System Operations; probe tools are excluded.
+- The command tool is disabled by default, uses no shell, a minimal
+  environment, and an exact argv-prefix allowlist.
+- Runtime persistence excludes prompts, messages, private reasoning, and tool
+  transcripts.
 
 ## External verification still required
 
-1. **Live Git clone:** requires a connected GitHub OAuth account with repository
-   access. Unit tests mock the Git process; live clone success is not claimed.
-2. **Enterprise GitHub:** set `CODE_FACTORY_GITHUB_CLONE_BASE_URL` for a GitHub
-   Enterprise host.
-3. **Branch conventions:** Phase 3 accepts an explicit existing source branch.
-   Task-branch discovery/creation is Phase 5/9.
-4. **Frontend:** Worker/Execution/History UI is Phase 10.
+1. **Live Git/GitHub/Jira mutations:** not performed; unchanged from Phase 3.
+2. **Agent role definitions:** none in the repository until Phase 7; the
+   supplied library was reviewed but not copied as production definitions.
+3. **Runtime workflow:** not invoked by launch; Planner/INIT and role handoffs
+   are later phases.
+4. **Corporate/self-hosted LLM endpoint:** the configurable path and CA bundle
+   are implemented; only the DeepSeek development endpoint was live-tested.
 
 ## Decisions and known issues
 
-1. **Launched Executions remain `Running`** until cancel/restart; there is no
-   Runtime yet. Approved during phase planning; no placeholder completion.
-2. **Synchronous launch** performs the clone inline (timeout configurable,
-   default 300 s). Phase 4 should move execution to a background Worker task.
-3. **Startup lock contention is fail-safe:** if another instance holds the lock,
-   recovery is skipped and launches stay disabled until restart.
-4. **No periodic cleanup scheduler:** cleanup runs at startup and via the service
-   method.
-5. **Local filesystem assumption:** OS locks may not be honored on network
-   filesystems.
-6. **Corrupt records are skipped, not repaired.** History write failures are
-   logged but do not fail the Execution; the canonical record wins.
-7. **No live external verification** was performed.
-8. **No Phase 3 commit.** The working tree is uncommitted; no commit was
-   authorized for this phase.
+1. **No production agents in Phase 4.** The user confirmed agents belong to a
+   later phase; the registry loads and validates native files, and the empty
+   registry is reported honestly.
+2. **No Phase 4 commit.** The working tree is uncommitted because no commit was
+   explicitly authorized. The ZIP captures the working tree.
+3. **Launch gate is route-level** in Phase 4. Later orchestration phases must
+   also respect readiness before starting agent work.
+4. **Command tool default deny.** Operators must curate the allowlist; an
+   allowlisted command can still print unexpected files.
+5. **Windows script launchers are rejected.**
+6. **Capability probing consumes a few tokens** and can be disabled, in which
+   case readiness stays `unknown` and launches are disabled.
+7. **Provider-reported model may differ** from the configured identifier.
+8. **Integration-read agent tools are not implemented yet**; backend adapters
+   remain available for later phases.
+9. **No stale-state shortening:** persisted readiness is used until the next
+   refresh; disabling the check forces `unknown`.
 
 ## Acceptance criteria
 
 | Criterion | Result |
 |---|---|
-| At most one global active Ticket Execution | Yes |
-| Busy launch rejected atomically | Yes — no record created |
-| State transitions validated | Yes |
-| Running records recover as Interrupted | Yes — no auto-resume |
-| New attempts get new IDs and fresh Workspace paths | Yes |
-| History survives Workspace deletion | Yes |
-| No queue or `Queued` state exists | Yes |
-| No secrets written to logs or History | Yes |
+| LLM availability accurately represented | Yes — live `ok`; honest unavailable/unknown/not_configured paths |
+| Only configured provider called | Yes |
+| DeepSeek defaults + configurable base URL | Yes — live DeepSeek; custom-base URL test |
+| Tool calls validated and permission checked | Yes |
+| System Operations inaccessible to agents | Yes |
+| Agent definitions load from Claude Code files | Yes — loader/schema/tests; role files Phase 7 |
+| Runtime invokes one agent at a time | Yes |
+| Secrets/private reasoning not persisted or sent downstream | Yes |
+| Server usable with LLM unavailable | Yes — startup non-blocking; launch disabled |
 
 ## Handover package
 
-`PHASE_3_HANDOVER.zip` contains this handover, the Phase 3 report, the updated
-root/backend documentation and `CLAUDE.md`, `backend/` source/tests/config, the
-unchanged `frontend/` source/config, and `ai-specs/`. It excludes `.git`,
-`.idea`, `.venv`, `node_modules`, `dist`, `var`, `.env`, caches, bytecode, logs,
-and other ZIP archives. No secrets or live tokens are included.
+`PHASE_4_HANDOVER.zip` contains this handover, the Phase 4 implementation
+report, `docs/`, the updated root/backend documentation and `CLAUDE.md`, the
+`backend/` source/tests/scripts/config (including `uv.lock` and
+`.env.example`), the unchanged `frontend/` source/config, `.github/`, and
+`ai-specs/`. It excludes `.git`, `.idea`, `.venv`, `.env`, `node_modules`,
+`dist`, `var`, caches, bytecode, logs, and all ZIP archives. No secrets or live
+credentials are included.
 
-**Stop here. Phase 4 must not begin until this handover is reviewed and
+**Stop here. Phase 5 must not begin until this handover is reviewed and
 approved.**

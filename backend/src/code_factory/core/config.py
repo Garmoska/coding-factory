@@ -1,7 +1,9 @@
 """Validated, environment-driven application settings."""
 
+import shlex
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlsplit
 
 from pydantic import SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -89,6 +91,23 @@ class Settings(BaseSettings):
     llm_max_retries: int = 3
     llm_verify_tls: bool = True
     llm_readiness_timeout_seconds: float = 10.0
+    # Periodic system-level capability refresh. Defaults to enabled outside the
+    # test environment; tests opt in explicitly with a fake provider.
+    llm_capability_check_enabled: bool | None = None
+    llm_readiness_refresh_seconds: float = 300.0
+    # Empty string keeps the platform default trust store. A path selects a
+    # corporate CA bundle for a self-hosted endpoint.
+    llm_ca_bundle: str | None = None
+
+    # Agent Registry, Tool Registry, and Runtime foundation (Phase 4).
+    agents_root: Path = Path(__file__).resolve().parents[4] / ".claude" / "agents"
+    agent_tool_timeout_seconds: float = 30.0
+    agent_tool_max_result_chars: int = 20000
+    agent_context_max_chars: int = 40000
+    agent_runtime_max_tool_rounds: int = 8
+    # Semicolon-separated argv prefixes, e.g. "pytest;ruff check;npm test".
+    # Empty disables the command tool.
+    tool_command_allowlist: str = ""
 
     @field_validator("api_prefix")
     @classmethod
@@ -103,12 +122,37 @@ class Settings(BaseSettings):
         "git_clone_timeout_seconds",
         "llm_timeout_seconds",
         "llm_readiness_timeout_seconds",
+        "llm_readiness_refresh_seconds",
+        "agent_tool_timeout_seconds",
     )
     @classmethod
     def _validate_positive_timeout(cls, value: float) -> float:
         if value <= 0:
             raise ValueError("Timeouts must be positive.")
         return value
+
+    @field_validator(
+        "agent_tool_max_result_chars",
+        "agent_context_max_chars",
+        "agent_runtime_max_tool_rounds",
+    )
+    @classmethod
+    def _validate_positive_agent_limit(cls, value: int) -> int:
+        if value <= 0:
+            raise ValueError("Agent limits must be positive.")
+        return value
+
+    @field_validator("llm_base_url")
+    @classmethod
+    def _validate_llm_base_url(cls, value: str) -> str:
+        if not value.strip():
+            return value
+        parsed = urlsplit(value)
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            raise ValueError("llm_base_url must be an http(s) URL.")
+        if parsed.username or parsed.password:
+            raise ValueError("llm_base_url must not embed credentials.")
+        return value.rstrip("/")
 
     @field_validator("workspace_retention_days")
     @classmethod
@@ -192,6 +236,36 @@ class Settings(BaseSettings):
     def llm_configured(self) -> bool:
         """Whether an LLM endpoint and model are configured."""
         return bool(self.llm_base_url.strip() and self.llm_model.strip())
+
+    @property
+    def llm_capability_check_effective(self) -> bool:
+        """Whether the periodic capability check runs.
+
+        Tests are offline by default; an explicit value always wins.
+        """
+        if self.llm_capability_check_enabled is not None:
+            return self.llm_capability_check_enabled
+        return self.app_env != "test"
+
+    @property
+    def llm_tls_verify(self) -> bool | str:
+        """httpx ``verify`` value: an optional corporate CA bundle or a bool."""
+        return self.llm_ca_bundle or self.llm_verify_tls
+
+    @property
+    def tool_command_prefixes(self) -> tuple[tuple[str, ...], ...]:
+        """Parsed allowlist of argv prefixes for the command tool."""
+        prefixes: list[tuple[str, ...]] = []
+        for raw in self.tool_command_allowlist.split(";"):
+            if not raw.strip():
+                continue
+            try:
+                parts = tuple(shlex.split(raw))
+            except ValueError:
+                continue
+            if parts:
+                prefixes.append(parts)
+        return tuple(prefixes)
 
     @property
     def atlassian_configured(self) -> bool:

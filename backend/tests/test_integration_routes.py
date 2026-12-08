@@ -19,10 +19,10 @@ from code_factory.integrations.github.oauth import (
 from code_factory.integrations.github.oauth import (
     PendingAuthorization as GitHubPending,
 )
-from code_factory.integrations.llm.base import Readiness
 from code_factory.integrations.mcp.tools import IssueView, RepositoryInfo
 from code_factory.integrations.oauth.tokens import OAuthTokens
 from code_factory.main import create_app
+from tests.fakes import FakeReadiness
 
 
 @pytest.fixture
@@ -119,11 +119,6 @@ class FakeGitHubAdapter:
 
     async def get_repository(self, user_key: str, owner: str, repo: str) -> RepositoryInfo:
         return RepositoryInfo(owner=owner, name=repo, default_branch="develop")
-
-
-class FakeLlm:
-    async def check_readiness(self) -> Readiness:
-        return Readiness("ok")
 
 
 def login(client: TestClient) -> dict[str, object]:
@@ -300,13 +295,17 @@ def test_github_connect_requires_configuration(client: TestClient, app) -> None:
     assert response.json()["error"]["code"] == "github_not_configured"
 
 
-def test_llm_readiness_requires_session_and_reports_status(client: TestClient, app) -> None:
+def test_llm_readiness_requires_session_and_reports_cached_status(client: TestClient, app) -> None:
     assert client.get("/api/integrations/llm/readiness").status_code == 401
     login(client)
-    app.state.llm = FakeLlm()
+    app.state.llm_readiness = FakeReadiness()
     response = client.get("/api/integrations/llm/readiness")
     assert response.status_code == 200
-    assert response.json() == {"status": "ok", "reason": None}
+    body = response.json()
+    assert body["status"] == "ok"
+    assert body["available"] is True
+    assert body["reason"] is None
+    assert body["model"] == "deepseek-chat"
 
 
 def test_production_local_auth_opt_in_sets_secure_cookie(integration_settings: Settings) -> None:

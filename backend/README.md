@@ -14,9 +14,12 @@ Python 3.13 / FastAPI modular monolith.
 | `code_factory/integrations/mcp/` | MCP client abstraction plus schema-driven tool selection and result mapping. |
 | `code_factory/integrations/atlassian/` | Atlassian Remote MCP OAuth 2.1/DCR and Jira issue/comment adapter. |
 | `code_factory/integrations/github/` | GitHub OAuth App flow plus REST (default) and optional MCP repository-metadata adapters. |
-| `code_factory/integrations/llm/` | OpenAI-compatible LLM provider (DeepSeek development default, configurable base URL). |
+| `code_factory/integrations/llm/` | OpenAI-compatible LLM provider (DeepSeek development default, configurable base URL), capability probe, and persisted system readiness. |
 | `code_factory/execution/` | Five-state Execution records, atomic global Worker lock/claim, cancellation, startup recovery, append-only History, and the lifecycle service. |
 | `code_factory/workspace/` | Isolated per-user/Execution Workspace directories, ordinary Git CLI clone abstraction, credential injection, metadata, and 14-day cleanup eligibility. |
+| `code_factory/agents/` | Claude Code Agent Definition parser and Agent Registry (`.claude/agents/*.md`). |
+| `code_factory/tools/` | Tool Registry, coarse repository tools, probe tools, redaction, and the closed System Operations boundary. |
+| `code_factory/runtime/` | Sequential Agent Runtime: explicit context assembly, validated output envelopes, bounded tool loop, retry policy, and final-result storage. |
 | `code_factory/storage/` | Persistence contract (`base.py`) and the MVP filesystem JSON adapter (`filesystem.py`). |
 | `code_factory/main.py` | Application factory: wires settings, logging, storage, identity, integrations, execution infrastructure, middleware, and routes. |
 
@@ -59,34 +62,63 @@ uv run uvicorn --factory code_factory.main:create_app --reload --port 8000
 ```powershell
 uv sync
 uv run uvicorn --factory code_factory.main:create_app --reload --port 8000
-uv run ruff check src tests
+uv run ruff check src tests scripts
 uv run ruff format --check src tests
 uv run pytest
 uv run pytest tests/test_integration_routes.py
 uv run pytest tests/test_test_page.py
+# Live capability probe (approved, fixed probe text only; never prints the key)
+uv run python scripts/llm_capability_probe.py
 ```
 
 Configuration uses the `CODE_FACTORY_` environment-variable prefix; see
 `../README.md` and `.env.example`.
 
+## Phase 4 — LLM capability, tools, registry, Runtime
+
+- **Startup capability check:** outside the test environment the server starts a
+  background probe against the one configured OpenAI-compatible endpoint. It
+  verifies reachability, native Tool Calling, JSON Schema arguments, structured
+  tool calls, tool-result follow-up, multiple calls, and a safe end-to-end
+  sample. Results are persisted at `storage/system/llm_readiness.json` and
+  refreshed periodically. The server never blocks startup on the endpoint.
+- **Honest launch gate:** `POST /api/executions` returns `409 llm_unavailable`
+  unless readiness is `ok`. UI, history, and cancellation remain available.
+- **Agent tools vs System Operations:** agents may only receive explicit
+  per-agent allowlists from `code_factory/tools`; Git commit/push, Jira
+  transitions, Workspace lifecycle, secrets, and privileged persistence are
+  Runtime-only and cannot be registered or called by an agent.
+- **Agent Registry:** loads only `.claude/agents/*.md` with YAML frontmatter.
+  Schema v1 requires `name` and `description`; omitted `tools` means no tools;
+  `model` must be absent/`inherit`/the configured model. Invalid definitions are
+  reported and excluded without preventing startup. Phase 7 adds role files.
+- **Runtime foundation:** sequential invocation only, explicit context
+  artifacts (no conversation history), validated output envelope, bounded tool
+  calls, max 5 attempts with 2/4/8/16-second delays, and persistence of final
+  results/errors only. It is not yet wired into the Ticket Execution workflow.
+- Live evidence: `../docs/LLM_CAPABILITY_EVIDENCE.md`. Tool boundary:
+  `../docs/TOOL_PERMISSION_MATRIX.md`. Agent schema:
+  `../docs/AGENT_DEFINITION_SCHEMA.md`.
+
 ## Phase 3 endpoints
 
 - `GET /api/worker` — `idle`, `busy` (with the caller's issue/phase), or
   `unavailable`. Busy details for another user are not disclosed.
-- `POST /api/executions` — launch requires CSRF and a connected GitHub account.
-  Returns `201` with a `Running` Execution after a fresh clone, or `409`
-  `worker_busy` / `duplicate_execution` / `github_not_connected` without creating
-  a record. There is no queue.
+- `POST /api/executions` — launch requires CSRF, a connected GitHub account, and
+  an `ok` LLM readiness state. Returns `201` with a `Running` Execution after a
+  fresh clone, or `409` `worker_busy` / `duplicate_execution` /
+  `github_not_connected` / `llm_unavailable` without creating a record. There is
+  no queue.
 - `GET /api/executions` — the caller's Executions, newest first.
 - `GET /api/executions/{id}` — ownership enforced; other users receive `404`.
 - `GET /api/executions/{id}/history` — Execution plus append-only History events.
 - `POST /api/executions/{id}/cancel` — requires CSRF; idempotent.
 
-Phase 3 has no agent Runtime. A launched Execution remains `Running` at phase
-`workspace_ready` until cancelled or until the server restarts, in which case
-startup recovery marks it `Interrupted` (never auto-resumed). Git clone success
-is not claimed until live credentials/repository access are available; unit
-tests use a mocked Git process.
+The Phase 4 Runtime foundation is not wired into launch. A launched Execution
+remains `Running` at phase `workspace_ready` until cancelled or until the server
+restarts, in which case startup recovery marks it `Interrupted` (never
+auto-resumed). Git clone success is not claimed until live credentials/repository
+access are available; unit tests use a mocked Git process.
 
 ## Phase 2 endpoints
 

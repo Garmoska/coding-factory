@@ -12,6 +12,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from . import __version__
+from .agents.registry import AgentRegistry
 from .api.errors import install_error_handlers
 from .api.routes.auth import router as auth_router
 from .api.routes.executions import router as executions_router
@@ -21,6 +22,7 @@ from .api.routes.test_page import router as test_page_router
 from .core.config import Settings, load_settings
 from .core.logging import configure_logging
 from .execution.history import JsonExecutionHistory
+from .execution.models import utc_now
 from .execution.service import ExecutionManager
 from .execution.store import JsonExecutionStore
 from .execution.worker_lock import WorkerClaimStore, WorkerGuard, WorkerLock
@@ -31,11 +33,20 @@ from .integrations.atlassian.oauth import AtlassianOAuthService
 from .integrations.github.adapter import GitHubMcpAdapter
 from .integrations.github.oauth import GitHubOAuthService
 from .integrations.github.rest_adapter import GitHubRestAdapter
+from .integrations.llm.capability import LlmCapabilityChecker
 from .integrations.llm.openai_compatible import OpenAICompatibleProvider
+from .integrations.llm.readiness import JsonLlmReadinessStore, LlmReadinessService
 from .integrations.mcp.client import sdk_mcp_client_factory
 from .integrations.oauth.crypto import TokenCipher, TokenEncryptionUnavailable
 from .integrations.oauth.token_store import DisabledTokenStore, EncryptedTokenStore
+from .runtime.agent_runtime import AgentRuntime
+from .runtime.context import ContextAssembler
+from .runtime.store import JsonAgentRunStore
 from .storage.filesystem import JsonFileStorage
+from .tools.builtin import default_agent_tools
+from .tools.probes import probe_tools
+from .tools.redaction import SecretRedactor
+from .tools.registry import ToolRegistry
 from .workspace.credentials import GitCredentialProvider, GitHubCredentialProvider
 from .workspace.git import GitCliRunner
 from .workspace.manager import WorkspaceManager
@@ -87,7 +98,7 @@ def create_app(
     )
     llm_http = httpx.AsyncClient(
         timeout=settings.llm_timeout_seconds,
-        verify=settings.llm_verify_tls,
+        verify=settings.llm_tls_verify,
     )
     clients = (atlassian_http, github_http, llm_http)
 
@@ -119,10 +130,64 @@ def create_app(
         clone_base_url=settings.github_clone_base_url,
     )
 
+    secret_values = [
+        value.get_secret_value()
+        for value in (
+            settings.secret_key,
+            settings.token_encryption_key,
+            settings.llm_api_key,
+            settings.atlassian_client_secret,
+            settings.github_client_secret,
+        )
+        if value is not None
+    ]
+    redactor = SecretRedactor(secret_values)
+    tool_registry = ToolRegistry(
+        workspace_root=settings.workspace_root,
+        timeout_seconds=settings.agent_tool_timeout_seconds,
+        max_result_chars=settings.agent_tool_max_result_chars,
+        redactor=redactor,
+        allowed_command_prefixes=settings.tool_command_prefixes,
+    )
+    for tool in default_agent_tools(
+        allowed_command_prefixes=settings.tool_command_prefixes,
+        command_timeout_seconds=settings.agent_tool_timeout_seconds,
+    ):
+        tool_registry.register(tool)
+    for probe in probe_tools():
+        tool_registry.register(probe, probe=True)
+
+    agent_registry = AgentRegistry(
+        settings.agents_root,
+        tools=tool_registry,
+        configured_model=settings.llm_model,
+    )
+    agent_registry.refresh()
+
+    runtime = AgentRuntime(
+        provider=llm,
+        tools=tool_registry,
+        store=JsonAgentRunStore(storage, redactor=redactor),
+        assembler=ContextAssembler(
+            max_chars=settings.agent_context_max_chars,
+            redactor=redactor,
+        ),
+        max_tool_rounds=settings.agent_runtime_max_tool_rounds,
+        now=utc_now,
+    )
+    readiness = LlmReadinessService(
+        settings=settings,
+        provider=llm,
+        checker=LlmCapabilityChecker(settings, tool_registry),
+        store=JsonLlmReadinessStore(storage),
+    )
+
     @asynccontextmanager
     async def lifespan(_: FastAPI):
         executions.recover()
+        await readiness.start()
         yield
+        await readiness.stop()
         executions.shutdown()
         for client in clients:
             await client.aclose()
@@ -144,6 +209,11 @@ def create_app(
         else GitHubRestAdapter(settings, github_oauth, token_store, github_http)
     )
     app.state.llm = llm
+    app.state.llm_readiness = readiness
+    app.state.tools = tool_registry
+    app.state.agents = agent_registry
+    app.state.runtime = runtime
+    app.state.redactor = redactor
     app.state.executions = executions
     app.state.git_credentials = git_credentials or GitHubCredentialProvider(app.state.github)
 

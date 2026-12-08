@@ -17,6 +17,7 @@ from code_factory.main import create_app
 from tests.fakes import (
     FakeCredentialProvider,
     FakeGitRunner,
+    FakeReadiness,
     make_execution_record,
 )
 
@@ -39,6 +40,7 @@ def execution_app(tmp_path: Path):
         git_runner=FakeGitRunner(),
         git_credentials=FakeCredentialProvider(),
     )
+    app.state.llm_readiness = FakeReadiness()
     with TestClient(app) as client:
         yield SimpleNamespace(client=client, app=app)
 
@@ -199,3 +201,23 @@ def test_unconnected_github_prevents_launch(tmp_path: Path) -> None:
 
     assert response.status_code == 409
     assert response.json()["error"]["code"] == "github_not_connected"
+
+
+def test_unavailable_llm_prevents_launch(execution_app) -> None:
+    client = execution_app.client
+    csrf = _login(client)
+    execution_app.app.state.llm_readiness = FakeReadiness(
+        "unknown", "The capability check has not completed."
+    )
+
+    response = client.post(
+        "/api/executions",
+        json=_launch_payload(),
+        headers={"X-CSRF-Token": csrf},
+    )
+
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "llm_unavailable"
+    assert response.json()["error"]["details"]["status"] == "unknown"
+    assert client.get("/api/executions").json()["executions"] == []
+    assert client.get("/api/worker").json() == {"status": "idle"}

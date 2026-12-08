@@ -1,0 +1,419 @@
+"""Sequential Agent Runtime: context, tools, retries, and validated output."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import uuid
+from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any
+
+from ..agents.definition import AgentDefinition
+from ..integrations.llm.base import (
+    LlmAuthenticationError,
+    LlmError,
+    LlmNotConfigured,
+    LlmProvider,
+    LlmResponse,
+)
+from ..tools.base import ToolCancelled, ToolContext, ToolError
+from ..tools.registry import ToolRegistry
+from .context import ContextArtifact, ContextAssembler, ContextAssemblyError
+from .envelope import AgentOutputEnvelope, AgentOutputError, parse_agent_envelope
+from .store import AgentRunRecord, AgentRunStore
+
+logger = logging.getLogger(__name__)
+
+MAX_ATTEMPTS = 5
+RETRY_DELAYS_SECONDS = (2, 4, 8, 16)
+
+
+class AgentRuntimeError(Exception):
+    """A safe, structured Runtime failure."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str,
+        retryable: bool = False,
+        attempts: int = 0,
+    ) -> None:
+        self.message = message
+        self.code = code
+        self.retryable = retryable
+        self.attempts = attempts
+        super().__init__(message)
+
+
+@dataclass(frozen=True)
+class AgentRunRequest:
+    agent: AgentDefinition
+    context: ToolContext
+    artifacts: Sequence[ContextArtifact]
+
+
+@dataclass(frozen=True)
+class AgentRunResult:
+    record: AgentRunRecord
+    envelope: AgentOutputEnvelope
+
+
+class AgentRuntime:
+    """Invoke one agent at a time with explicit context and validated output.
+
+    The Runtime owns tool execution. The model only requests a tool and supplies
+    arguments; the Tool Registry validates the allowlist, schema, context, and
+    timeout before anything runs.
+    """
+
+    def __init__(
+        self,
+        *,
+        provider: LlmProvider,
+        tools: ToolRegistry,
+        store: AgentRunStore,
+        assembler: ContextAssembler,
+        max_tool_rounds: int = 8,
+        now: Callable[[], datetime],
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        run_id_factory: Callable[[], str] | None = None,
+    ) -> None:
+        if max_tool_rounds <= 0:
+            raise ValueError("max_tool_rounds must be positive.")
+        self._provider = provider
+        self._tools = tools
+        self._store = store
+        self._assembler = assembler
+        self._max_tool_rounds = max_tool_rounds
+        self._now = now
+        self._sleep = sleep
+        self._new_run_id = run_id_factory or (lambda: uuid.uuid4().hex)
+        self._lock = asyncio.Lock()
+
+    async def run(self, request: AgentRunRequest) -> AgentRunResult:
+        async with self._lock:
+            return await self._run_locked(request)
+
+    async def run_sequence(self, requests: Sequence[AgentRunRequest]) -> list[AgentRunResult]:
+        """Invoke agents strictly one after another, in order."""
+        results: list[AgentRunResult] = []
+        async with self._lock:
+            for request in requests:
+                results.append(await self._run_locked(request))
+        return results
+
+    # ---- internals ------------------------------------------------------
+
+    async def _run_locked(self, request: AgentRunRequest) -> AgentRunResult:
+        agent = request.agent
+        context = request.context
+        started = self._now()
+        attempts = 0
+        usage: dict[str, int] = {}
+        model: str | None = None
+        last_error: dict[str, str] | None = None
+
+        if context.agent_id.casefold() != agent.agent_id.casefold():
+            return self._fail(
+                request,
+                started,
+                attempts,
+                {
+                    "code": "agent_context_mismatch",
+                    "message": "The tool context belongs to a different agent.",
+                },
+                retryable=False,
+            )
+
+        try:
+            base_messages = self._assembler.assemble(agent, request.artifacts)
+            tool_schemas = self._tools.openai_tools_for(agent.agent_id, agent.tools)
+        except ContextAssemblyError as exc:
+            return self._fail(
+                request,
+                started,
+                attempts,
+                {"code": exc.code, "message": exc.message},
+                retryable=False,
+            )
+        except ToolError as exc:
+            return self._fail(
+                request,
+                started,
+                attempts,
+                {"code": exc.code, "message": exc.message},
+                retryable=False,
+            )
+
+        for attempt in range(1, MAX_ATTEMPTS + 1):
+            attempts = attempt
+            messages = list(base_messages)
+            if attempt > 1 and last_error is not None:
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            "Your previous response could not be accepted: "
+                            f"{last_error['message']} Return exactly one JSON object "
+                            "matching the Runtime contract."
+                        ),
+                    }
+                )
+            tool_rounds = 0
+            try:
+                while True:
+                    if context.is_cancelled:
+                        raise AgentRuntimeError(
+                            "The Execution was cancelled.",
+                            code="cancelled",
+                            retryable=False,
+                            attempts=attempt,
+                        )
+                    response = await self._provider.complete(
+                        messages,
+                        tools=tool_schemas or None,
+                        tool_choice="auto" if tool_schemas else None,
+                    )
+                    self._merge_usage(usage, response)
+                    if response.model:
+                        model = response.model
+
+                    if response.tool_calls:
+                        if tool_rounds >= self._max_tool_rounds:
+                            raise AgentOutputError("The agent exceeded the bounded tool-call loop.")
+                        tool_rounds += 1
+                        calls = self._normalize_tool_calls(response, attempt, tool_rounds)
+                        messages.append(self._assistant_message(response, calls))
+                        for call_id, call in calls:
+                            if context.is_cancelled:
+                                raise AgentRuntimeError(
+                                    "The Execution was cancelled.",
+                                    code="cancelled",
+                                    retryable=False,
+                                    attempts=attempt,
+                                )
+                            try:
+                                result = await self._tools.execute(
+                                    agent_id=agent.agent_id,
+                                    tool_name=call.name,
+                                    arguments=call.arguments,
+                                    context=context,
+                                    allowed_names=agent.tools,
+                                )
+                                content = result.content
+                            except ToolCancelled as exc:
+                                raise AgentRuntimeError(
+                                    exc.message,
+                                    code=exc.code,
+                                    retryable=False,
+                                    attempts=attempt,
+                                ) from exc
+                            except ToolError as exc:
+                                content = json.dumps(
+                                    {"error": exc.code, "message": exc.message},
+                                    sort_keys=True,
+                                )
+                            messages.append(
+                                {
+                                    "role": "tool",
+                                    "tool_call_id": call_id,
+                                    "content": content,
+                                }
+                            )
+                        continue
+
+                    envelope = parse_agent_envelope(
+                        response.content, expected_agent_id=agent.agent_id
+                    )
+                    record = AgentRunRecord(
+                        run_id=self._new_run_id(),
+                        execution_id=context.execution_id,
+                        owner_key=context.owner_key,
+                        agent_id=agent.agent_id,
+                        status="completed",
+                        started_at=started,
+                        finished_at=self._now(),
+                        attempts=attempts,
+                        envelope=envelope.model_dump(mode="json"),
+                        usage=dict(usage),
+                        model=model or agent.model,
+                    )
+                    self._store.save(record)
+                    return AgentRunResult(record=record, envelope=envelope)
+
+            except AgentRuntimeError as exc:
+                self._persist_failure(
+                    request,
+                    started,
+                    attempts,
+                    {"code": exc.code, "message": exc.message},
+                    usage,
+                    model,
+                )
+                raise
+            except AgentOutputError as exc:
+                last_error = {"code": exc.code, "message": exc.message}
+            except LlmNotConfigured as exc:
+                return self._fail(
+                    request,
+                    started,
+                    attempts,
+                    {"code": exc.code, "message": exc.message},
+                    retryable=False,
+                    usage=usage,
+                    model=model,
+                )
+            except LlmAuthenticationError as exc:
+                return self._fail(
+                    request,
+                    started,
+                    attempts,
+                    {"code": exc.code, "message": exc.message},
+                    retryable=False,
+                    usage=usage,
+                    model=model,
+                )
+            except LlmError as exc:
+                last_error = {"code": exc.code, "message": exc.message}
+            except Exception:
+                logger.exception(
+                    "agent_runtime_error",
+                    extra={
+                        "context": {
+                            "execution_id": context.execution_id,
+                            "agent_id": agent.agent_id,
+                        }
+                    },
+                )
+                return self._fail(
+                    request,
+                    started,
+                    attempts,
+                    {
+                        "code": "agent_runtime_error",
+                        "message": "The Runtime encountered an unexpected error.",
+                    },
+                    retryable=False,
+                    usage=usage,
+                    model=model,
+                )
+
+            if attempt < MAX_ATTEMPTS:
+                await self._sleep(RETRY_DELAYS_SECONDS[attempt - 1])
+
+        error = last_error or {
+            "code": "agent_retry_exhausted",
+            "message": "The agent did not produce a valid result.",
+        }
+        self._persist_failure(request, started, attempts, error, usage, model)
+        raise AgentRuntimeError(
+            f"Agent {agent.agent_id!r} failed after {attempts} attempts.",
+            code="agent_retry_exhausted",
+            retryable=False,
+            attempts=attempts,
+        )
+
+    def _fail(
+        self,
+        request: AgentRunRequest,
+        started: datetime,
+        attempts: int,
+        error: dict[str, str],
+        *,
+        retryable: bool,
+        usage: dict[str, int] | None = None,
+        model: str | None = None,
+    ) -> AgentRunResult:
+        self._persist_failure(
+            request,
+            started,
+            attempts,
+            error,
+            usage or {},
+            model,
+        )
+        raise AgentRuntimeError(
+            error["message"],
+            code=error["code"],
+            retryable=retryable,
+            attempts=attempts,
+        )
+
+    def _persist_failure(
+        self,
+        request: AgentRunRequest,
+        started: datetime,
+        attempts: int,
+        error: dict[str, str],
+        usage: dict[str, int],
+        model: str | None,
+    ) -> None:
+        record = AgentRunRecord(
+            run_id=self._new_run_id(),
+            execution_id=request.context.execution_id,
+            owner_key=request.context.owner_key,
+            agent_id=request.agent.agent_id,
+            status="failed",
+            started_at=started,
+            finished_at=self._now(),
+            attempts=attempts,
+            error={"code": error.get("code"), "message": error.get("message")},
+            usage=dict(usage),
+            model=model or request.agent.model,
+        )
+        try:
+            self._store.save(record)
+        except Exception:
+            logger.exception(
+                "agent_result_persist_failed",
+                extra={
+                    "context": {
+                        "execution_id": request.context.execution_id,
+                        "agent_id": request.agent.agent_id,
+                    }
+                },
+            )
+
+    @staticmethod
+    def _merge_usage(usage: dict[str, int], response: LlmResponse) -> None:
+        for key, value in (response.usage or {}).items():
+            if isinstance(value, int) and not isinstance(value, bool):
+                usage[key] = usage.get(key, 0) + value
+
+    @staticmethod
+    def _normalize_tool_calls(
+        response: LlmResponse, attempt: int, tool_round: int
+    ) -> list[tuple[str, Any]]:
+        calls: list[tuple[str, Any]] = []
+        seen: set[str] = set()
+        for index, call in enumerate(response.tool_calls):
+            call_id = call.id or f"call_{attempt}_{tool_round}_{index}"
+            if call_id in seen:
+                call_id = f"{call_id}_{index}"
+            seen.add(call_id)
+            calls.append((call_id, call))
+        return calls
+
+    @staticmethod
+    def _assistant_message(
+        response: LlmResponse, calls: Sequence[tuple[str, Any]]
+    ) -> dict[str, Any]:
+        return {
+            "role": "assistant",
+            "content": response.content,
+            "tool_calls": [
+                {
+                    "id": call_id,
+                    "type": "function",
+                    "function": {
+                        "name": call.name,
+                        "arguments": json.dumps(call.arguments, ensure_ascii=False),
+                    },
+                }
+                for call_id, call in calls
+            ],
+        }

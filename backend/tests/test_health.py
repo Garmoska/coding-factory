@@ -4,6 +4,7 @@ from fastapi.testclient import TestClient
 
 from code_factory.core.config import Settings
 from code_factory.main import create_app
+from tests.fakes import FakeReadiness
 
 
 def test_health_reports_liveness(client: TestClient) -> None:
@@ -16,7 +17,7 @@ def test_health_reports_liveness(client: TestClient) -> None:
     assert body["environment"] == "test"
 
 
-def test_readiness_reports_storage_only(client: TestClient) -> None:
+def test_readiness_reports_storage_and_unverified_llm(client: TestClient) -> None:
     response = client.get("/api/readiness")
 
     assert response.status_code == 200
@@ -26,7 +27,19 @@ def test_readiness_reports_storage_only(client: TestClient) -> None:
     assert body["identity"] == {"mode": "local", "status": "ok"}
     assert body["integrations"]["atlassian"]["status"] == "configured"
     assert body["integrations"]["github"]["status"] == "not_configured"
-    assert body["integrations"]["llm"]["status"] == "configured"
+    assert body["integrations"]["llm"]["status"] == "unknown"
+    assert body["execution_launch"]["status"] == "disabled"
+
+
+def test_readiness_reports_verified_llm_and_launch_enabled(app) -> None:
+    app.state.llm_readiness = FakeReadiness()
+    with TestClient(app) as client:
+        response = client.get("/api/readiness")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["integrations"]["llm"]["status"] == "ok"
+    assert body["execution_launch"]["status"] == "enabled"
 
 
 def test_readiness_is_unavailable_when_storage_fails(settings: Settings) -> None:

@@ -274,7 +274,7 @@ async def github_repository(owner: str, repo: str, request: Request) -> dict[str
 
 
 @router.get("/integrations/llm/readiness")
-async def llm_readiness(request: Request) -> dict[str, str | None]:
+def llm_readiness(request: Request) -> dict[str, object]:
+    """Return the persisted system readiness state; never the API key."""
     require_session(request)
-    readiness = await request.app.state.llm.check_readiness()
-    return {"status": readiness.status, "reason": readiness.reason}
+    return request.app.state.llm_readiness.state.to_dict()

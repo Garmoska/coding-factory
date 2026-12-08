@@ -1,0 +1,176 @@
+"""Built-in tool tests: path confinement, secret denial, search, and commands."""
+
+from __future__ import annotations
+
+import asyncio
+import sys
+import uuid
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from code_factory.execution.cancellation import CancellationController
+from code_factory.tools.base import (
+    ToolCancelled,
+    ToolContext,
+    ToolExecutionError,
+    ToolNotAllowedError,
+    ToolTimeoutError,
+)
+from code_factory.tools.builtin import (
+    ListFilesTool,
+    ReadFileTool,
+    RunCommandTool,
+    SearchTextTool,
+    WriteFileTool,
+    default_agent_tools,
+)
+
+
+@pytest.fixture
+def repo(tmp_path: Path) -> Path:
+    path = tmp_path / "workspaces" / "alice" / str(uuid.uuid4()) / "repo"
+    path.mkdir(parents=True)
+    (path / "src").mkdir()
+    (path / "src" / "app.py").write_text("print('hello')\n", encoding="utf-8")
+    (path / ".env").write_text("SECRET=leaked\n", encoding="utf-8")
+    (path / ".env.example").write_text("SECRET=placeholder\n", encoding="utf-8")
+    (path / "notes.txt").write_text("Alpha\nbeta\nALPHA\n", encoding="utf-8")
+    (path / ".git").mkdir()
+    (path / ".git" / "config").write_text("[core]\n", encoding="utf-8")
+    (path / "node_modules").mkdir()
+    (path / "node_modules" / "pkg.js").write_text("hidden", encoding="utf-8")
+    return path
+
+
+def context(repo: Path, **overrides: Any) -> ToolContext:
+    values: dict[str, Any] = {
+        "execution_id": str(uuid.uuid4()),
+        "owner_key": "alice",
+        "workspace_path": repo,
+        "agent_id": "developer",
+    }
+    values.update(overrides)
+    return ToolContext(**values)
+
+
+async def test_list_files_excludes_vcs_build_and_secret_paths(repo: Path) -> None:
+    result = await ListFilesTool().execute({"max_entries": 100}, context(repo))
+
+    assert "src/app.py" in result.content
+    assert "notes.txt" in result.content
+    assert ".git/config" not in result.content
+    assert "node_modules" not in result.content
+    assert '".env"' not in result.content
+    assert ".env.example" in result.content
+
+
+async def test_read_file_confines_paths_and_denies_secrets(repo: Path) -> None:
+    tool = ReadFileTool()
+    result = await tool.execute({"path": "src/app.py"}, context(repo))
+    assert "print('hello')" in result.content
+
+    with pytest.raises(ToolExecutionError):
+        await tool.execute({"path": ".env"}, context(repo))
+    with pytest.raises(ToolExecutionError):
+        await tool.execute({"path": ".git/config"}, context(repo))
+    with pytest.raises(ToolExecutionError):
+        await tool.execute({"path": "../outside.txt"}, context(repo))
+    with pytest.raises(ToolExecutionError):
+        await tool.execute({"path": "src/missing.py"}, context(repo))
+
+    example = await tool.execute({"path": ".env.example"}, context(repo))
+    assert "placeholder" in example.content
+
+
+async def test_write_file_confines_paths_and_denies_secrets(repo: Path) -> None:
+    tool = WriteFileTool()
+    result = await tool.execute(
+        {"path": "src/new.py", "content": "value = 1\n"},
+        context(repo),
+    )
+    assert "bytes_written" in result.content
+    assert (repo / "src" / "new.py").read_text(encoding="utf-8") == "value = 1\n"
+
+    with pytest.raises(ToolExecutionError):
+        await tool.execute({"path": ".env", "content": "x"}, context(repo))
+    with pytest.raises(ToolExecutionError):
+        await tool.execute({"path": "../escape.txt", "content": "x"}, context(repo))
+
+
+async def test_search_text_is_literal_and_scoped(repo: Path) -> None:
+    tool = SearchTextTool()
+    insensitive = await tool.execute({"query": "alpha"}, context(repo))
+    assert insensitive.content.count("notes.txt") == 2
+    assert "app.py" not in insensitive.content
+    assert "leaked" not in insensitive.content
+
+    sensitive = await tool.execute({"query": "Alpha", "case_sensitive": True}, context(repo))
+    assert sensitive.content.count('"line"') == 1
+
+
+async def test_command_requires_allowlist_and_uses_no_shell(repo: Path) -> None:
+    disabled = RunCommandTool(allowed_prefixes=())
+    with pytest.raises(ToolNotAllowedError):
+        await disabled.execute({"command": sys.executable}, context(repo))
+
+    tool = RunCommandTool(allowed_prefixes=(("python",),))
+    result = await tool.execute(
+        {"command": "python", "args": ["-c", "print('command-ok')"]},
+        context(repo),
+    )
+    assert '"exit_code": 0' in result.content
+    assert "command-ok" in result.content
+    assert result.is_error is False
+
+    with pytest.raises(ToolNotAllowedError):
+        await tool.execute({"command": "pip", "args": ["--version"]}, context(repo))
+
+
+async def test_command_environment_excludes_application_secrets(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CODE_FACTORY_LLM_API_KEY", "must-not-leak")
+    tool = RunCommandTool(allowed_prefixes=(("python",),))
+    result = await tool.execute(
+        {
+            "command": "python",
+            "args": [
+                "-c",
+                "import os; print(os.environ.get('CODE_FACTORY_LLM_API_KEY', 'absent'))",
+            ],
+        },
+        context(repo),
+    )
+    assert "must-not-leak" not in result.content
+    assert "absent" in result.content
+
+
+async def test_command_timeout_and_cancellation(repo: Path) -> None:
+    tool = RunCommandTool(allowed_prefixes=(("python",),), timeout_seconds=0.2)
+    with pytest.raises(ToolTimeoutError):
+        await tool.execute(
+            {"command": "python", "args": ["-c", "import time; time.sleep(5)"]},
+            context(repo),
+        )
+
+    controller = CancellationController()
+    loop = asyncio.get_running_loop()
+    loop.call_later(0.2, controller.request_cancel)
+    with pytest.raises(ToolCancelled):
+        await RunCommandTool(allowed_prefixes=(("python",),), timeout_seconds=10).execute(
+            {"command": "python", "args": ["-c", "import time; time.sleep(5)"]},
+            context(repo, cancellation=controller),
+        )
+
+
+def test_default_tool_set_has_coarse_agent_tools() -> None:
+    names = {tool.spec.name for tool in default_agent_tools()}
+    assert names == {
+        "list_files",
+        "read_file",
+        "search_text",
+        "write_file",
+        "run_command",
+    }

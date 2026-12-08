@@ -42,12 +42,33 @@ def readiness(request: Request) -> JSONResponse:
         "mode": "local" if identity_configured else "sso",
         "status": "ok" if identity_configured else "not_configured",
     }
+    readiness_service = getattr(request.app.state, "llm_readiness", None)
+    if readiness_service is not None:
+        llm_state = readiness_service.state
+        llm = {
+            "status": llm_state.status,
+            "reason": llm_state.reason,
+            "checked_at": llm_state.checked_at,
+        }
+    else:
+        llm = {
+            "status": "configured" if settings.llm_configured else "not_configured",
+            "reason": None,
+            "checked_at": None,
+        }
     integrations = {
         "atlassian": {
             "status": "configured" if settings.atlassian_configured else "not_configured"
         },
         "github": {"status": "configured" if settings.github_configured else "not_configured"},
-        "llm": {"status": "configured" if settings.llm_configured else "not_configured"},
+        "llm": llm,
+    }
+    launch_enabled = llm["status"] == "ok"
+    execution_launch = {
+        "status": "enabled" if launch_enabled else "disabled",
+        "reason": None
+        if launch_enabled
+        else "New Executions require a verified LLM capability check.",
     }
 
     ready = all(check["status"] == "ok" for check in checks.values()) and identity_configured
@@ -56,5 +77,6 @@ def readiness(request: Request) -> JSONResponse:
         "checks": checks,
         "identity": identity,
         "integrations": integrations,
+        "execution_launch": execution_launch,
     }
     return JSONResponse(status_code=200 if ready else 503, content=body)

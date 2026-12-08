@@ -23,6 +23,12 @@ from code_factory.execution.service import ExecutionManager
 from code_factory.execution.store import JsonExecutionStore
 from code_factory.execution.worker_lock import WorkerClaimStore, WorkerGuard, WorkerLock
 from code_factory.identity.base import UserIdentity
+from code_factory.integrations.llm.base import (
+    LlmResponse,
+    LlmToolCall,
+    Readiness,
+)
+from code_factory.integrations.llm.readiness import LlmReadinessState
 from code_factory.integrations.mcp.client import McpTool, McpToolResult
 from code_factory.storage.filesystem import JsonFileStorage
 from code_factory.workspace.git import GitError, auth_env
@@ -257,3 +263,72 @@ def launch_execution(
         source_branch=branch or f"feature/{issue}",
         github_token=token,
     )
+
+
+class FakeLlmProvider:
+    """LLM provider double driven by a synchronous or async handler.
+
+    The handler receives ``(messages, tools, tool_choice, call_number)`` and
+    returns an ``LlmResponse`` or an exception instance.
+    """
+
+    def __init__(
+        self,
+        handler: Callable[..., Any] | None = None,
+        *,
+        readiness: Readiness | None = None,
+    ) -> None:
+        self.calls: list[SimpleNamespace] = []
+        self.handler = handler
+        self.readiness = readiness or Readiness("ok")
+
+    async def complete(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: str | dict[str, Any] | None = None,
+    ) -> LlmResponse:
+        self.calls.append(
+            SimpleNamespace(messages=list(messages), tools=tools, tool_choice=tool_choice)
+        )
+        if self.handler is None:
+            raise AssertionError("FakeLlmProvider has no handler.")
+        result = self.handler(messages, tools, tool_choice, len(self.calls))
+        if hasattr(result, "__await__"):
+            result = await result
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    async def check_readiness(self) -> Readiness:
+        return self.readiness
+
+
+def llm_tool_call(name: str, arguments: dict[str, Any], call_id: str = "call-1") -> LlmToolCall:
+    return LlmToolCall(id=call_id, name=name, arguments=arguments)
+
+
+class FakeReadiness:
+    """Minimal readiness service surface used by API routes."""
+
+    def __init__(
+        self,
+        status: str = "ok",
+        reason: str | None = None,
+        *,
+        checks: dict[str, dict[str, str | None]] | None = None,
+        checked_at: str | None = "2026-01-01T00:00:00+00:00",
+        model: str | None = "deepseek-chat",
+    ) -> None:
+        self.state = LlmReadinessState(
+            status=status,
+            reason=reason,
+            checks=checks or {},
+            model=model,
+            checked_at=checked_at,
+        )
+
+    @property
+    def available(self) -> bool:
+        return self.state.available
