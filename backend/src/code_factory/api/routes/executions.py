@@ -81,7 +81,7 @@ async def launch_execution(request: Request, body: LaunchRequest) -> dict[str, o
         )
 
     try:
-        record = _manager(request).launch(
+        record = await _manager(request).launch_with_planning(
             owner=UserIdentity(
                 user_key=session.user_key,
                 display_name=session.display_name,
@@ -141,6 +141,17 @@ def get_execution_init(request: Request, execution_id: str) -> dict[str, object]
     except ExecutionServiceError as exc:
         _fail(exc)
     return init_record.to_public_dict()
+
+
+@router.get("/executions/{execution_id}/plan")
+def get_execution_plan(request: Request, execution_id: str) -> dict[str, object]:
+    """Return the current validated Execution Plan for an owned Execution."""
+    _, session = require_session(request)
+    try:
+        plan = _manager(request).plan_for_user(session.user_key, execution_id)
+    except ExecutionServiceError as exc:
+        _fail(exc)
+    return plan.to_public_dict()
 
 
 @router.post("/executions/{execution_id}/cancel")

@@ -2,22 +2,20 @@
 
 A tool that creates source code based on Jira tickets.
 
-> **Current status:** Phase 5 backend implementation is complete and awaiting
-> review. It adds remote default-branch discovery, repository-convention task
-> branch selection, create-only task branch creation with race recovery, and the
-> INIT operation that regenerates a root `CODE_FACTORY.md` in the same fresh
-> Workspace before the Ticket Execution handoff. INIT has its own persisted
-> status/result and never creates a commit. Phase 4 delivered the startup LLM
-> capability check (verified live against the configured DeepSeek endpoint on
-> 2026-12-08), system-level persisted readiness, a Tool Registry with Runtime-only
-> System Operations, the Claude Code Agent Registry, and a sequential Agent
-> Runtime foundation. The server starts with the LLM unavailable and disables new
-> Executions until capability is verified. Production agent role definitions are
-> Phase 7; the Agent Registry is intentionally empty until then. There is still
-> no end-to-end agent workflow: a launched Execution remains `Running` at
-> `ticket_execution_ready` until cancelled or recovered as `Interrupted`. Live
-> Git clone/push success against real GitHub credentials and live Jira
-> publication remain unverified. Corporate OIDC/SSO remains unimplemented.
+> **Current status:** Phase 6 backend implementation is complete and awaiting
+> review. It adds the versioned Execution Plan schema, a `PLANNER_AGENT`
+> definition, semantic plan validation against the Agent Registry, the bounded
+> 5-attempt planning loop with structured error feedback, plan persistence, and
+> the agent-requested revision path. The API launch now runs INIT and then
+> planning, ending at `plan_ready`. Phase 5 delivered remote default-branch
+> discovery, task branch selection/creation, and INIT. Phase 4 delivered the
+> startup LLM capability check (verified live against DeepSeek on 2026-12-08),
+> persisted readiness, the Tool Registry, the Agent Registry, and the sequential
+> Runtime foundation. Production engineering role definitions are Phase 7; only
+> the Planner is registered, so a real Phase 6 launch fails fast with
+> `no_plan_agents` until Phase 7 adds the roles. There is still no end-to-end
+> agent workflow. Live Git/Jira/GitHub verification remains outstanding.
+> Corporate OIDC/SSO remains unimplemented.
 
 ## Repository layout
 
@@ -32,9 +30,11 @@ Within the backend, `src/code_factory/` separates `api/` (HTTP), `core/`
 sessions), `integrations/` (OAuth, MCP, Atlassian, GitHub, LLM capability),
 `execution/` (records, Worker lock, History), `workspace/` (fresh clones, branch
 selection, and cleanup), `project_profile/` (root `CODE_FACTORY.md` generation
-and the INIT operation), `agents/` (Claude Code Agent Registry), `tools/` (agent
-tools and the System Operations boundary), `runtime/` (sequential Agent Runtime
-foundation), and `storage/` (interface-first persistence).
+and the INIT operation), `planner/` (versioned Execution Plan schema, validation,
+Planner, and plan persistence), `agents/` (Claude Code Agent Registry), `tools/`
+(agent tools and the System Operations boundary), `runtime/` (sequential Agent
+Runtime foundation), and `storage/` (interface-first persistence). The Planner
+definition lives in `.claude/agents/planner.md`.
 
 ## Prerequisites
 
@@ -62,12 +62,14 @@ Endpoints:
 - `GET /api/worker` — Worker availability and the caller's busy issue/phase.
 - `POST /api/executions`, `GET /api/executions`, `GET /api/executions/{id}`,
   `GET /api/executions/{id}/history`, `GET /api/executions/{id}/init`,
-  `POST /api/executions/{id}/cancel` — launch, status, History, INIT result, and
-  cancellation. Launch requires a connected GitHub account and an LLM capability
-  check with status `ok`; otherwise it returns `409 llm_unavailable`. The task
-  branch is derived from the Jira key/title and repository conventions;
-  `source_branch` is an optional explicit override. A busy Worker rejects the
-  launch with no queued record.
+  `GET /api/executions/{id}/plan`, `POST /api/executions/{id}/cancel` — launch,
+  status, History, INIT, the current Execution Plan, and cancellation. Launch
+  requires a connected GitHub account and an LLM capability check with status
+  `ok`; otherwise it returns `409 llm_unavailable`. The task branch is derived
+  from the Jira key/title and repository conventions; `source_branch` is an
+  optional explicit override. After INIT, the Planner validates a plan before
+  the `plan_ready` handoff. A busy Worker rejects the launch with no queued
+  record.
 - `GET /api/integrations/llm/readiness` — cached system readiness, not a live
   probe.
 
@@ -183,7 +185,8 @@ Phase 4 adds `CODE_FACTORY_LLM_CAPABILITY_CHECK_ENABLED`,
 `CODE_FACTORY_AGENTS_ROOT`, the Agent tool/context limits, and
 `CODE_FACTORY_TOOL_COMMAND_ALLOWLIST`. Phase 5 adds no new configuration; the
 14-day profile threshold and documented branch rule are fixed by the
-architecture. The full commented inventory is in `backend/.env.example`.
+architecture. Phase 6 adds `CODE_FACTORY_PLANNER_CONTEXT_MAX_CHARS` (default
+`120000`). The full commented inventory is in `backend/.env.example`.
 
 Execution storage uses `storage/executions/`, `storage/history/`,
 `storage/workspaces/`, `storage/worker/`, and `storage/locks/worker.lock`.
@@ -191,7 +194,10 @@ Phase 4 adds `storage/system/llm_readiness.json` (system readiness only, never
 credentials) and `storage/runtime/<owner_hash>/<execution_id>/<run_id>.json`
 (final agent results only, never prompts or tool transcripts). Phase 5 adds
 `storage/init/<owner_hash>/<execution_id>.json` for the separate INIT
-status/result. Business logic depends on storage interfaces, not this layout.
+status/result. Phase 6 adds
+`storage/plans/<owner_hash>/<execution_id>.json` for the current validated
+Execution Plan (no plan-version history). Business logic depends on storage
+interfaces, not this layout.
 Workspace trees live under `workspace_root/<owner_hash>/<execution_id>/repo/`.
 Cleanup never deletes active or pending Workspaces, and History survives
 Workspace deletion.
@@ -211,6 +217,25 @@ Workspace deletion.
 - INIT failure fails the Execution with `init_failed` and prevents the Ticket
   Execution from starting. The same Workspace is handed off on success.
 - See `docs/BRANCH_SELECTION.md` and `docs/PROJECT_PROFILE_FORMAT.md`.
+
+## Phase 6 — Planner and Execution Plan
+
+- Schema v1 defines the task identity, agents/order, dependencies, tools,
+  inputs, outputs, handoffs, quality gates, task-specific stop conditions, and
+  retry policies. Full contract: `docs/EXECUTION_PLAN_SCHEMA.md`.
+- `PLANNER_AGENT` has no tools. It works from the task, the `CODE_FACTORY.md`
+  profile, and the available-agent catalog.
+- Runtime validates every referenced agent/tool, dependencies/cycles, handoffs,
+  inputs/outputs and JSON schemas, quality gates, stop conditions, and retry
+  policies; invalid plans are returned with structured errors.
+- Planning retries at most 5 times with 2/4/8/16-second delays. Exhaustion fails
+  the Execution (`plan_invalid`) and releases the Worker. No user approval is
+  required for a valid plan.
+- Only the Planner edits a plan. An agent may request a revision through
+  Runtime; the requester cannot supply a replacement plan. The current plan is
+  replaced in place with an incremented revision and change note.
+- Phase 6 registers only the Planner; the engineering roles are Phase 7. Until
+  then a real launch stops with `no_plan_agents` after INIT.
 
 Logs are emitted as single-line JSON. Sensitive keys and configured secret
 values are redacted before output.

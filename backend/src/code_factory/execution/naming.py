@@ -45,6 +45,11 @@ def init_key(*, user_key: str, execution_id: str) -> str:
     return f"init/{grouped_owner_hash(user_key)}/{canonical_execution_id(execution_id)}.json"
 
 
+def plan_key(*, user_key: str, execution_id: str) -> str:
+    """One current Execution Plan per Execution, grouped by owner."""
+    return f"plans/{grouped_owner_hash(user_key)}/{canonical_execution_id(execution_id)}.json"
+
+
 def history_event_key(
     *,
     user_key: str,

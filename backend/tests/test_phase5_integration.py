@@ -25,7 +25,7 @@ from code_factory.storage.filesystem import JsonFileStorage
 from code_factory.workspace.branches import BranchSelector
 from code_factory.workspace.git import GitCliRunner
 from code_factory.workspace.manager import WorkspaceManager
-from tests.fakes import FakeClock
+from tests.fakes import FakeClock, FakePlannerService
 
 _TASK_BRANCH = "feature/ABC-123-fix-login"
 
@@ -125,6 +125,7 @@ def _build_manager(
         worker=worker,
         branch_selector=BranchSelector(runner),
         init_service=init,
+        planner_service=FakePlannerService(),  # type: ignore[arg-type]
         clone_base_url=str(tmp_path / "remotes").replace("\\", "/"),
         now=clock,
     )

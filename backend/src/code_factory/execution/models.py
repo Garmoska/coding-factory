@@ -46,6 +46,8 @@ class ExecutionPhase(StrEnum):
     WORKSPACE_READY = "workspace_ready"
     INIT = "init"
     TICKET_EXECUTION_READY = "ticket_execution_ready"
+    PLANNING = "planning"
+    PLAN_READY = "plan_ready"
 
 
 ISSUE_KEY_PATTERN = re.compile(r"^[A-Z][A-Z0-9_]{0,63}-\d{1,9}$")
@@ -160,6 +162,10 @@ class ExecutionRecord:
     branch_created: bool = False
     init_id: str | None = None
     init_status: str | None = None
+    jira_issue_summary: str | None = None
+    plan_id: str | None = None
+    plan_revision: int | None = None
+    plan_status: str | None = None
     error: dict[str, Any] | None = None
     diagnostics: list[str] = field(default_factory=list)
     schema_version: int = SCHEMA_VERSION
@@ -224,6 +230,10 @@ class ExecutionRecord:
             "branch_created": self.branch_created,
             "init_id": self.init_id,
             "init_status": self.init_status,
+            "jira_issue_summary": self.jira_issue_summary,
+            "plan_id": self.plan_id,
+            "plan_revision": self.plan_revision,
+            "plan_status": self.plan_status,
             "error": self.error,
             "diagnostics": list(self.diagnostics),
         }
@@ -259,6 +269,10 @@ class ExecutionRecord:
                 branch_created=bool(raw.get("branch_created", False)),
                 init_id=raw.get("init_id"),
                 init_status=raw.get("init_status"),
+                jira_issue_summary=raw.get("jira_issue_summary"),
+                plan_id=raw.get("plan_id"),
+                plan_revision=raw.get("plan_revision"),
+                plan_status=raw.get("plan_status"),
                 error=raw.get("error"),
                 diagnostics=[str(item) for item in (raw.get("diagnostics") or [])],
                 schema_version=schema_version,
@@ -290,6 +304,10 @@ class ExecutionRecord:
             "branch_created": self.branch_created,
             "init_id": self.init_id,
             "init_status": self.init_status,
+            "jira_issue_summary": self.jira_issue_summary,
+            "plan_id": self.plan_id,
+            "plan_revision": self.plan_revision,
+            "plan_status": self.plan_status,
             "error": self.error,
             "diagnostics": list(self.diagnostics),
         }

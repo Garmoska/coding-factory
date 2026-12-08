@@ -105,6 +105,7 @@ class Settings(BaseSettings):
     agent_tool_max_result_chars: int = 20000
     agent_context_max_chars: int = 40000
     agent_runtime_max_tool_rounds: int = 8
+    planner_context_max_chars: int = 120000
     # Semicolon-separated argv prefixes, e.g. "pytest;ruff check;npm test".
     # Empty disables the command tool.
     tool_command_allowlist: str = ""
@@ -135,6 +136,7 @@ class Settings(BaseSettings):
         "agent_tool_max_result_chars",
         "agent_context_max_chars",
         "agent_runtime_max_tool_rounds",
+        "planner_context_max_chars",
     )
     @classmethod
     def _validate_positive_agent_limit(cls, value: int) -> int:

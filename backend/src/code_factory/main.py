@@ -39,6 +39,8 @@ from .integrations.llm.readiness import JsonLlmReadinessStore, LlmReadinessServi
 from .integrations.mcp.client import sdk_mcp_client_factory
 from .integrations.oauth.crypto import TokenCipher, TokenEncryptionUnavailable
 from .integrations.oauth.token_store import DisabledTokenStore, EncryptedTokenStore
+from .planner.service import PlannerService
+from .planner.store import JsonPlanStore
 from .project_profile.service import InitService
 from .project_profile.store import JsonInitStore
 from .runtime.agent_runtime import AgentRuntime
@@ -62,11 +64,13 @@ def create_app(
     *,
     git_runner: GitCliRunner | None = None,
     git_credentials: GitCredentialProvider | None = None,
+    planner_service: PlannerService | None = None,
 ) -> FastAPI:
     """Build the application; kept as a factory to avoid import-time side effects.
 
-    ``git_runner`` and ``git_credentials`` are injectable test seams. Production
-    uses the real Git CLI and the connected GitHub adapter.
+    ``git_runner``, ``git_credentials``, and ``planner_service`` are injectable
+    test seams. Production uses the real Git CLI, the connected GitHub adapter,
+    and the Planner backed by the configured LLM provider.
     """
     settings = settings or load_settings()
     configure_logging(settings)
@@ -127,15 +131,6 @@ def create_app(
         WorkerLock(Path(settings.storage_root) / "locks" / "worker.lock"),
         WorkerClaimStore(storage),
     )
-    executions = ExecutionManager(
-        store=execution_store,
-        history=execution_history,
-        workspace=workspace_manager,
-        worker=worker_guard,
-        branch_selector=branch_selector,
-        init_service=init_service,
-        clone_base_url=settings.github_clone_base_url,
-    )
 
     secret_values = [
         value.get_secret_value()
@@ -182,6 +177,25 @@ def create_app(
         max_tool_rounds=settings.agent_runtime_max_tool_rounds,
         now=utc_now,
     )
+    plan_store = JsonPlanStore(storage, redactor=redactor)
+    planner = planner_service or PlannerService(
+        provider=llm,
+        registry=agent_registry,
+        store=plan_store,
+        max_context_chars=settings.planner_context_max_chars,
+        redactor=redactor,
+        now=utc_now,
+    )
+    executions = ExecutionManager(
+        store=execution_store,
+        history=execution_history,
+        workspace=workspace_manager,
+        worker=worker_guard,
+        branch_selector=branch_selector,
+        init_service=init_service,
+        planner_service=planner,
+        clone_base_url=settings.github_clone_base_url,
+    )
     readiness = LlmReadinessService(
         settings=settings,
         provider=llm,
@@ -223,6 +237,8 @@ def create_app(
     app.state.redactor = redactor
     app.state.executions = executions
     app.state.init_service = init_service
+    app.state.planner = planner
+    app.state.plans = plan_store
     app.state.git_credentials = git_credentials or GitHubCredentialProvider(app.state.github)
 
     app.add_middleware(

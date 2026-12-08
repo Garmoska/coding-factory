@@ -18,6 +18,7 @@ Python 3.13 / FastAPI modular monolith.
 | `code_factory/execution/` | Five-state Execution records, atomic global Worker lock/claim, cancellation, startup recovery, append-only History, and the lifecycle service. |
 | `code_factory/workspace/` | Isolated per-user/Execution Workspace directories, ordinary Git CLI clone abstraction, remote branch discovery/convention selection, create-only task-branch creation with race recovery, credential injection, metadata, and 14-day cleanup eligibility. |
 | `code_factory/project_profile/` | Root `CODE_FACTORY.md` format/freshness rules, deterministic repository analysis, the separate INIT operation/store, and atomic regeneration. |
+| `code_factory/planner/` | Versioned Execution Plan schema, semantic validation, Planner prompt/retry loop, current-plan persistence, and revision. |
 | `code_factory/agents/` | Claude Code Agent Definition parser and Agent Registry (`.claude/agents/*.md`). |
 | `code_factory/tools/` | Tool Registry, coarse repository tools, probe tools, redaction, and the closed System Operations boundary. |
 | `code_factory/runtime/` | Sequential Agent Runtime: explicit context assembly, validated output envelopes, bounded tool loop, retry policy, and final-result storage. |
@@ -70,6 +71,8 @@ uv run pytest tests/test_integration_routes.py
 uv run pytest tests/test_test_page.py
 uv run pytest tests/test_phase5_integration.py
 uv run pytest tests/test_branch_selection.py tests/test_project_profile.py
+uv run pytest tests/test_plan_schema.py tests/test_planner_service.py
+uv run pytest tests/test_phase6_integration.py
 # Live capability probe (approved, fixed probe text only; never prints the key)
 uv run python scripts/llm_capability_probe.py
 ```
@@ -94,7 +97,8 @@ Configuration uses the `CODE_FACTORY_` environment-variable prefix; see
 - **Agent Registry:** loads only `.claude/agents/*.md` with YAML frontmatter.
   Schema v1 requires `name` and `description`; omitted `tools` means no tools;
   `model` must be absent/`inherit`/the configured model. Invalid definitions are
-  reported and excluded without preventing startup. Phase 7 adds role files.
+  reported and excluded without preventing startup. Phase 6 adds the Planner
+  definition; Phase 7 adds the engineering role files.
 - **Runtime foundation:** sequential invocation only, explicit context
   artifacts (no conversation history), validated output envelope, bounded tool
   calls, max 5 attempts with 2/4/8/16-second delays, and persistence of final
@@ -102,6 +106,32 @@ Configuration uses the `CODE_FACTORY_` environment-variable prefix; see
 - Live evidence: `../docs/LLM_CAPABILITY_EVIDENCE.md`. Tool boundary:
   `../docs/TOOL_PERMISSION_MATRIX.md`. Agent schema:
   `../docs/AGENT_DEFINITION_SCHEMA.md`.
+
+## Phase 6 — Planner and Execution Plan
+
+- **Schema v1:** task identity, agents/order, dependencies, tools, inputs,
+  outputs, handoffs, quality gates, stop conditions, and retry policies. Full
+  contract: `../docs/EXECUTION_PLAN_SCHEMA.md`.
+- **Planner:** `.claude/agents/planner.md` (`PLANNER_AGENT`, no tools). The
+  dedicated `PlannerService` uses the configured LLM provider, the task, the
+  `CODE_FACTORY.md` profile, and the available-agent catalog. It does not use
+  `AgentRuntime` because the plan is not the generic agent envelope.
+- **Validation:** every referenced agent/tool, dependency/cycle, handoff,
+  input/output and JSON schema, quality gate, stop condition, and retry policy.
+  Invalid plans are returned with structured `{code, path, message}` issues.
+- **Retry:** max 5 attempts, 2/4/8/16-second delays; exhaustion fails the
+  Execution (`plan_invalid`), releases the Worker, and preserves the Workspace.
+  Authentication/config failures and cancellation are not retried.
+- **Persistence:** `storage/plans/<owner_hash>/<execution_id>.json`; one current
+  plan with a revision number and change note, no plan-version history.
+- **Revision:** an agent in the current plan may request a revision through
+  Runtime with a reason. Only the Planner rewrites the plan; Runtime validates
+  before replacement. An invalid revision leaves the current plan in force.
+- **API:** `GET /api/executions/{id}/plan`; launch responses include
+  `plan_id`, `plan_revision`, and `plan_status`.
+- **Phase 6 registry:** only `PLANNER_AGENT` is registered. A real launch fails
+  fast with `no_plan_agents` until Phase 7 adds the engineering roles; the tests
+  use temporary fixture agents to exercise valid planning.
 
 ## Phase 5 — task branch selection and INIT
 
@@ -140,14 +170,16 @@ Configuration uses the `CODE_FACTORY_` environment-variable prefix; see
 - `GET /api/executions/{id}` — ownership enforced; other users receive `404`.
 - `GET /api/executions/{id}/history` — Execution plus append-only History events.
 - `GET /api/executions/{id}/init` — separate Phase 5 INIT status/result.
+- `GET /api/executions/{id}/plan` — current validated Phase 6 Execution Plan.
 - `POST /api/executions/{id}/cancel` — requires CSRF; idempotent.
 
-The Phase 4 Runtime foundation and Phase 6 Planner are not wired into launch. A
-launched Execution remains `Running` at phase `ticket_execution_ready` until
-cancelled or until the server restarts, in which case startup recovery marks it
-`Interrupted` (never auto-resumed). Git clone/push and INIT are tested against
-isolated local Git fixtures; live GitHub credential verification is still
-outstanding.
+The API launch runs the Phase 5 Workspace/INIT path and then the Phase 6 Planner,
+ending at phase `plan_ready`. Agent execution is Phase 7. Until the engineering
+roles are registered, a real launch fails with `no_plan_agents` after INIT. A
+launched Execution remains `Running` until cancelled or until the server
+restarts, in which case startup recovery marks it `Interrupted` (never
+auto-resumed). Git clone/push and INIT are tested against isolated local Git
+fixtures; live GitHub credential verification is still outstanding.
 
 ## Phase 2 endpoints
 

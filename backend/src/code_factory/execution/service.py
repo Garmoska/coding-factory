@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import threading
 import uuid
 from collections.abc import Callable, Mapping
 from datetime import datetime
+from pathlib import Path
 from typing import Any, NoReturn
 
 from ..identity.base import UserIdentity
+from ..planner.service import PlannerContext, PlannerService, PlanningError
+from ..planner.store import PlanRecord
 from ..project_profile.service import InitFailure, InitService
 from ..project_profile.store import InitRecord
 from ..workspace.branches import BranchPlan, BranchSelectionError, BranchSelector
@@ -65,6 +69,7 @@ class ExecutionManager:
         worker: WorkerGuard,
         branch_selector: BranchSelector,
         init_service: InitService,
+        planner_service: PlannerService,
         clone_base_url: str,
         now: Callable[[], datetime] = utc_now,
     ) -> None:
@@ -74,6 +79,7 @@ class ExecutionManager:
         self._worker = worker
         self._branch_selector = branch_selector
         self._init_service = init_service
+        self._planner_service = planner_service
         self._clone_base_url = clone_base_url
         self._now = now
         self._controllers: dict[str, CancellationController] = {}
@@ -152,6 +158,7 @@ class ExecutionManager:
             source_branch=source_branch or "",
             status=ExecutionStatus.RUNNING,
             phase=ExecutionPhase.PROVISIONING.value,
+            jira_issue_summary=jira_issue_summary,
             created_at=now,
             started_at=now,
             finished_at=None,
@@ -262,6 +269,249 @@ class ExecutionManager:
                 "execution_launch_error",
                 "The Execution failed during launch.",
             )
+
+    async def launch_with_planning(
+        self,
+        *,
+        owner: UserIdentity,
+        jira_issue_key: str,
+        repository_owner: str,
+        repository_name: str,
+        source_branch: str | None = None,
+        jira_issue_summary: str | None = None,
+        github_token: str,
+    ) -> ExecutionRecord:
+        """Run the synchronous Workspace/INIT launch, then plan before handoff.
+
+        The Git/INIT phase is blocking, so it runs in a thread. Planning stays on
+        the application event loop because the LLM provider's async HTTP client
+        belongs to that loop.
+        """
+        record = await asyncio.to_thread(
+            self.launch,
+            owner=owner,
+            jira_issue_key=jira_issue_key,
+            repository_owner=repository_owner,
+            repository_name=repository_name,
+            source_branch=source_branch,
+            jira_issue_summary=jira_issue_summary,
+            github_token=github_token,
+        )
+        execution_id = record.execution_id
+        self._start_planning(execution_id)
+        controller = self._controller_for(execution_id)
+        context = PlannerContext(
+            execution_id=execution_id,
+            owner_key=record.owner.user_key,
+            jira_issue_key=record.jira_issue_key,
+            jira_issue_summary=record.jira_issue_summary,
+            repository_full_name=record.repository.full_name,
+            task_branch=record.task_branch or "",
+            workspace_path=Path(record.workspace_path or ""),
+            cancellation=controller,
+        )
+        try:
+            plan = await self._planner_service.create_plan(context)
+        except PlanningError as exc:
+            self._planning_failed(execution_id, controller, exc)
+        except Exception:
+            logger.exception(
+                "planning_error",
+                extra={"context": {"execution_id": execution_id}},
+            )
+            self._unexpected_after_start(
+                execution_id,
+                controller,
+                "planner_error",
+                "The Planner failed unexpectedly.",
+            )
+        return self._record_plan_ready(execution_id, record, plan)
+
+    def _start_planning(self, execution_id: str) -> None:
+        with self._lock_for(execution_id):
+            current = self._store.get(execution_id)
+            if current is None or current.status is not ExecutionStatus.RUNNING:
+                self._release_for(execution_id)
+                raise ExecutionServiceError(
+                    "The Execution was cancelled before planning started.",
+                    code="execution_cancelled",
+                    status_code=409,
+                    details={"execution_id": execution_id},
+                )
+            current.update_phase(ExecutionPhase.PLANNING.value, at=self._now())
+            self._store.save(current)
+            self._append_history(
+                current,
+                "planning_started",
+                at=current.last_used_at,
+                details={},
+            )
+        self._update_worker_phase(execution_id, ExecutionPhase.PLANNING.value)
+
+    def _planning_failed(
+        self,
+        execution_id: str,
+        controller: CancellationController | None,
+        failure: PlanningError,
+    ) -> NoReturn:
+        cancelled = failure.cancelled or bool(controller is not None and controller.is_cancelled)
+        try:
+            with self._lock_for(execution_id):
+                current = self._store.get(execution_id)
+                if current is not None and current.status is ExecutionStatus.RUNNING:
+                    error = {
+                        "code": "cancelled" if cancelled else failure.code,
+                        "message": ("Cancelled by the user." if cancelled else failure.message),
+                    }
+                    current.transition(
+                        ExecutionStatus.CANCELLED if cancelled else ExecutionStatus.FAILED,
+                        at=self._now(),
+                        error=error,
+                    )
+                    current.plan_status = "cancelled" if cancelled else "failed"
+                    if failure.issues:
+                        current.diagnostics = [
+                            f"{issue.code}: {issue.message}" for issue in failure.issues[:10]
+                        ]
+                    self._store.save(current)
+                    self._append_history(
+                        current,
+                        "status_changed",
+                        at=current.last_used_at,
+                        details={
+                            "error_code": error["code"],
+                            "attempts": failure.attempts,
+                            "issue_codes": [issue.code for issue in failure.issues[:10]],
+                        },
+                    )
+        finally:
+            self._release_for(execution_id)
+        if cancelled:
+            raise ExecutionServiceError(
+                "The Execution was cancelled.",
+                code="execution_cancelled",
+                status_code=409,
+                details={"execution_id": execution_id},
+            )
+        raise ExecutionServiceError(
+            failure.message,
+            code=failure.code,
+            status_code=500,
+            details={
+                "execution_id": execution_id,
+                "attempts": failure.attempts,
+                "issues": failure.issue_dicts(),
+            },
+        )
+
+    def _record_plan_ready(
+        self,
+        execution_id: str,
+        fallback: ExecutionRecord,
+        plan: PlanRecord,
+    ) -> ExecutionRecord:
+        with self._lock_for(execution_id):
+            current = self._load_or_record(execution_id, fallback)
+            if current.status is not ExecutionStatus.RUNNING:
+                self._release_for(execution_id)
+                raise ExecutionServiceError(
+                    "The Execution was cancelled before the plan handoff.",
+                    code="execution_cancelled",
+                    status_code=409,
+                    details={"execution_id": execution_id},
+                )
+            current.plan_id = plan.plan_id
+            current.plan_revision = plan.revision
+            current.plan_status = plan.status
+            current.update_phase(ExecutionPhase.PLAN_READY.value, at=self._now())
+            self._store.save(current)
+            self._append_history(
+                current,
+                "plan_ready",
+                at=current.last_used_at,
+                details={
+                    "plan_id": plan.plan_id,
+                    "revision": plan.revision,
+                },
+            )
+        self._update_worker_phase(execution_id, ExecutionPhase.PLAN_READY.value)
+        return current
+
+    async def request_plan_revision(
+        self,
+        *,
+        user_key: str,
+        execution_id: str,
+        requester_agent_id: str,
+        reason: str,
+    ) -> PlanRecord:
+        """Runtime entry point for an agent-requested plan revision."""
+        record = self.get_for_user(user_key, execution_id)
+        if record.status is not ExecutionStatus.RUNNING:
+            raise ExecutionServiceError(
+                f"A {record.status.value} Execution cannot revise its plan.",
+                code="invalid_transition",
+                status_code=409,
+                details={"status": record.status.value},
+            )
+        current = self._planner_service.get(
+            user_key=record.owner.user_key,
+            execution_id=record.execution_id,
+        )
+        if current is None:
+            raise ExecutionServiceError(
+                "No Execution Plan has been generated for this Execution.",
+                code="plan_not_found",
+                status_code=404,
+                details={"execution_id": execution_id},
+            )
+        controller = self._controller_for(execution_id)
+        context = PlannerContext(
+            execution_id=execution_id,
+            owner_key=record.owner.user_key,
+            jira_issue_key=record.jira_issue_key,
+            jira_issue_summary=record.jira_issue_summary,
+            repository_full_name=record.repository.full_name,
+            task_branch=record.task_branch or "",
+            workspace_path=Path(record.workspace_path or ""),
+            cancellation=controller,
+        )
+        try:
+            revised = await self._planner_service.request_revision(
+                context,
+                current=current,
+                requester_agent_id=requester_agent_id,
+                reason=reason,
+            )
+        except PlanningError as exc:
+            raise ExecutionServiceError(
+                "The plan revision was rejected; the current plan remains in force.",
+                code=("execution_cancelled" if exc.cancelled else "plan_revision_rejected"),
+                status_code=409 if exc.cancelled else 422,
+                details={
+                    "execution_id": execution_id,
+                    "reason": exc.code,
+                    "issues": exc.issue_dicts(),
+                },
+            ) from exc
+        with self._lock_for(execution_id):
+            current_record = self._store.get(execution_id) or record
+            current_record.plan_id = revised.plan_id
+            current_record.plan_revision = revised.revision
+            current_record.plan_status = revised.status
+            current_record.last_used_at = self._now()
+            self._store.save(current_record)
+            self._append_history(
+                current_record,
+                "plan_revised",
+                at=current_record.last_used_at,
+                details={
+                    "plan_id": revised.plan_id,
+                    "revision": revised.revision,
+                    "change_note": revised.change_note,
+                },
+            )
+        return revised
 
     def _record_branch_selection(
         self,
@@ -738,6 +988,22 @@ class ExecutionManager:
                 details={"execution_id": record.execution_id},
             )
         return init_record
+
+    def plan_for_user(self, user_key: str, execution_id: str) -> PlanRecord:
+        """Return the current validated plan for an owned Execution."""
+        record = self.get_for_user(user_key, execution_id)
+        plan = self._planner_service.get(
+            user_key=record.owner.user_key,
+            execution_id=record.execution_id,
+        )
+        if plan is None:
+            raise ExecutionServiceError(
+                "No Execution Plan has been generated for this Execution.",
+                code="plan_not_found",
+                status_code=404,
+                details={"execution_id": record.execution_id},
+            )
+        return plan
 
     def history_for_user(
         self, user_key: str, execution_id: str

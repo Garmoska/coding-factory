@@ -1,57 +1,58 @@
-# Phase 5 Handover — Project Intelligence and INIT
+# Phase 6 Handover — Planner and Execution Plan
 
-**Phase:** 5 — Project Intelligence and INIT
+**Phase:** 6 — Planner and Execution Plan
 **Date:** 2026-12-08
 **Branch:** `create-initial-code`
-**Base commit:** `bcde1cf` ("phase 4 completed")
-**Phase 5 commit:** none (working tree uncommitted; no commit was explicitly
+**Base commit:** `ca95019` ("phase 5 completed")
+**Phase 6 commit:** none (working tree uncommitted; no commit was explicitly
 authorized)
-**Authority:** `ai-specs/CODE_FACTORY_MASTER_ARCHITECTURE.md` §8–§9 and
-`ai-specs/PHASE_5_PROJECT_PROFILE_INIT.md`
+**Authority:** `ai-specs/CODE_FACTORY_MASTER_ARCHITECTURE.md` §10–§11 and
+`ai-specs/PHASE_6_PLANNER_EXECUTION_PLAN.md`
 
 ## Status
 
-Phase 5 is complete and locally verified. A launch now discovers the actual
-default branch, selects or creates the task branch, provisions the fresh
-Workspace on that branch, and runs INIT before the Ticket Execution handoff.
-INIT has its own persisted status/result and never creates a commit. The
-backend suite passes 315 tests, including 6 real isolated local-Git integration
-tests. No live GitHub, Jira, GitHub API, or LLM call was made. Phase 6 has not
-started.
+Phase 6 is complete and locally verified. The API launch now runs the Phase 5
+Workspace/INIT path and then a bounded Planner loop that produces a validated,
+persisted Execution Plan before the `plan_ready` handoff. Schema v1, semantic
+validation, retry feedback, plan persistence, and the agent-requested revision
+path are covered by deterministic tests. The backend suite passes 376 tests
+(61 new); no live LLM, Jira, GitHub, or remote Git call was made. Phase 7 has
+not started.
+
+**Approved Option A:** only `PLANNER_AGENT` is registered. A real launch fails
+fast with `no_plan_agents` after INIT until Phase 7 adds the engineering role
+definitions. Tests use temporary fixture agents to prove valid planning. No
+placeholder plan or placeholder engineering agents were created.
 
 Detailed design, decisions, and evidence are in
-`PHASE_5_IMPLEMENTATION_REPORT.md`.
+`PHASE_6_IMPLEMENTATION_REPORT.md`. Full schema:
+`docs/EXECUTION_PLAN_SCHEMA.md`.
 
 ## Delivered
 
-- **Default branch discovery:** `git ls-remote --symref`; `main`/`develop` are
-  never assumed.
-- **Branch convention and naming:** existing heads determine the prefix/key
-  shape; documented default `feature/<JIRA-KEY>-<slug>`; existing key-bearing
-  branches are reused; ambiguous cases fail instead of guessing.
-- **Create-only task branch:** when absent, the default branch is cloned and the
-  task branch is created with
-  `git push --force-with-lease=refs/heads/<task>: ...`. A race re-queries the
-  remote, fetches, and checks out the branch that already exists. Existing
-  branches are never moved, merged, or rebased.
-- **INIT:** root `CODE_FACTORY.md`; freshness only from `Last Updated` (>14
-  calendar days stale; 14 fresh); missing/invalid/future dates regenerate; full
-  regeneration; format validation; atomic write; no commit.
-- **Separate INIT operation:** `not_required` / `running` / `completed` /
-  `failed` / `cancelled`, persisted under
-  `storage/init/<owner_hash>/<execution_id>.json` and exposed at
-  `GET /api/executions/{id}/init`.
-- **Failure behavior:** INIT failure fails the Execution with `init_failed`,
-  releases the Worker, preserves the Workspace and diagnostics, and does not
-  start the Ticket Execution. Retry is a new Execution with a fresh clone.
-- **Handoff:** the same Workspace path and task branch proceed to
-  `ticket_execution_ready`; Phase 6 continues from there.
-- **API:** `source_branch` is now optional (explicit override);
-  `jira_issue_summary` supplies the slug. Execution responses add
-  `default_branch`, `task_branch`, `base_branch`, `branch_created`, `init_id`,
-  and `init_status`.
-- **Windows long paths:** `-c core.longpaths=true` is applied to every Git
-  invocation, not only clone.
+- Versioned Execution Plan JSON Schema v1: task identity, agents/order,
+  dependencies, tools, inputs, outputs, permitted handoffs, quality gates,
+  task-specific stop conditions, and retry policies.
+- Draft 2020-12 structural validation plus semantic validation against the
+  Agent Registry and tool allowlists.
+- `.claude/agents/planner.md` (`PLANNER_AGENT`, no tools).
+- Dedicated async `PlannerService` using the configured OpenAI-compatible
+  provider, the task, the `CODE_FACTORY.md` profile, and the available-agent
+  catalog. It does not use `AgentRuntime` because the plan is not the generic
+  agent envelope.
+- Maximum 5 attempts with 2/4/8/16-second delays; structured errors fed back;
+  no retry for authentication/config failures or cancellation.
+- One current `PlanRecord` at
+  `storage/plans/<owner_hash>/<execution_id>.json`, with revision and change
+  note and no plan-version history.
+- Planner-alone revision through a Runtime entry point; the requester supplies a
+  reason, never a replacement plan; Runtime validates before replacement.
+- API launch planning after INIT; final phase `plan_ready`;
+  owner-authorized `GET /api/executions/{id}/plan`; Execution responses include
+  `plan_id`, `plan_revision`, and `plan_status`.
+- Failure behavior: `plan_invalid` after five attempts; `no_plan_agents` and
+  `planner_not_registered` fail fast before any LLM call; the Worker is released
+  and the Workspace is preserved. Jira reporting is Phase 9 work.
 
 ## Exact commands and actual results
 
@@ -61,13 +62,13 @@ uv run ruff check src tests scripts
 # All checks passed!
 
 uv run ruff format --check src tests
-# 113 files already formatted
+# 120 files already formatted
 
-uv run pytest -o addopts="" --tb=short -q tests/test_branch_selection.py tests/test_project_profile.py tests/test_phase5_integration.py
-# 53 passed in 7.61s
+uv run pytest -o addopts="" --tb=short -q tests/test_plan_schema.py tests/test_planner_service.py tests/test_phase6_integration.py
+# 60 passed in 0.83s
 
 uv run pytest -o addopts="" --tb=short -q
-# 315 passed in 24.86s
+# 376 passed in 21.97s
 ```
 
 Frontend baseline (unchanged by this phase):
@@ -82,106 +83,108 @@ npm run build       # built successfully
 
 ## Git diff and changed files
 
-Tracked changes against base `bcde1cf`: **15 files changed, 1041 insertions, 99
-deletions**. New untracked files: **11** (5 source modules, 3 test files, 2
-format/decision docs, plus this handover and the implementation report in the
-package).
+Tracked changes against base `ca95019`: **15 files changed, 709 insertions, 162
+deletions** (the deletions include replacing the Phase 5 handover). New
+untracked files: 4 planner modules, 3 test files, 1 schema doc,
+`.claude/agents/planner.md`, this handover, and the implementation report.
 
 New backend modules:
 
 ```text
-backend/src/code_factory/project_profile/{__init__,analyzer,profile,service,store}.py
-backend/src/code_factory/workspace/branches.py
+backend/src/code_factory/planner/{__init__,schema,service,store}.py
+.claude/agents/planner.md
 ```
 
 New tests:
 
 ```text
-backend/tests/test_branch_selection.py
-backend/tests/test_project_profile.py
-backend/tests/test_phase5_integration.py
+backend/tests/test_plan_schema.py
+backend/tests/test_planner_service.py
+backend/tests/test_phase6_integration.py
 ```
 
 New documents:
 
 ```text
-docs/BRANCH_SELECTION.md
-docs/PROJECT_PROFILE_FORMAT.md
-PHASE_5_IMPLEMENTATION_REPORT.md
+docs/EXECUTION_PLAN_SCHEMA.md
+PHASE_6_IMPLEMENTATION_REPORT.md
 ```
 
-Modified: `CLAUDE.md`, `README.md`, `backend/README.md`,
-`api/routes/executions.py`, `execution/{models,naming,service}.py`, `main.py`,
-`workspace/{__init__,git,manager}.py`, and the affected
-`backend/tests/{fakes,test_execution_routes,test_execution_service,test_workspace_manager}.py`.
+Modified: `CLAUDE.md`, `README.md`, `backend/.env.example`, `backend/README.md`,
+`api/routes/executions.py`, `core/config.py`, `execution/{models,naming,service}.py`,
+`main.py`, and the affected
+`backend/tests/{fakes,test_config_phase4,test_execution_routes,test_phase5_integration}.py`.
 
 ## Dependency and configuration inventory
 
-No new dependencies and no new configuration keys. New storage:
-`storage/init/<owner_hash>/<execution_id>.json` behind the `InitStore`
+No new dependencies; `jsonschema` was already present. New configuration:
+`CODE_FACTORY_PLANNER_CONTEXT_MAX_CHARS` (default `120000`). New storage:
+`storage/plans/<owner_hash>/<execution_id>.json` behind the `PlanStore`
 interface.
 
 ## Security notes
 
-- Git credentials stay in the Git configuration environment; never in command
-  arguments, records, diagnostics, logs, or History.
-- Git diagnostics are sanitized before persistence.
-- INIT reads file/directory names and well-known manifests only; no file
-  contents enter the profile.
-- The INIT endpoint enforces Execution ownership.
-- The create-only task push introduces no task changes and cannot move an
-  existing branch. Final task publication remains Phase 9.
+- The Planner receives no credentials, tools, conversation history, or private
+  reasoning; its prompt is redacted and size-capped.
+- Plan content and change notes are redacted before persistence; numeric usage
+  counts are preserved.
+- No prompt text or raw model output is persisted; validation issues contain
+  only codes, paths, and safe messages.
+- Authentication/config failures and cancellation are not retried.
+- Plan and revision access is ownership-checked.
+- The Planner cannot select itself, invent agents, expand tools, or change the
+  task block.
+- No Git commit/push, Jira mutation, or PR creation is performed.
 
 ## External verification still required
 
-1. Live GitHub branch discovery/creation/reuse (local bare-repository fixtures
-   only in this phase).
-2. Live Jira title lookup (the caller supplies `jira_issue_summary` in Phase 5).
-3. Planner and agent workflow (Phase 6+; launch stops at
-   `ticket_execution_ready`).
-4. Protected-branch push policy behavior.
-5. Crash recovery of an in-flight INIT record (Execution becomes `Interrupted`;
-   the INIT record may remain `running`).
+1. Real engineering agents (Phase 7); until then real launches end with
+   `no_plan_agents` after INIT.
+2. Live LLM planning against the configured endpoint (deterministic fakes used
+   here).
+3. Jira reporting after plan exhaustion (Phase 9).
+4. Phase 7 agent execution wiring for revision requests.
+5. Protected/restricted repository behavior (unchanged from Phase 5).
 
 ## Decisions and known issues
 
-1. **Single-clone branch creation:** approved; clone the default branch and
-   create the task branch in the same Workspace.
-2. **Deterministic profile analysis:** approved; structural, not LLM semantic.
-3. **Invalid/future `Last Updated` is stale:** approved.
-4. **`source_branch` optional:** explicit operator override; normal clients
-   derive the branch.
-5. **Ambiguous key-bearing branches fail** rather than guessing.
-6. **No INIT commit:** profile remains uncommitted for the eventual common task
-   commit.
-7. **No live Git/Jira/GitHub/LLM verification.**
-8. **INIT record may remain `running` after a crash;** the Execution becomes
-   `Interrupted`, and retry creates a new INIT record.
+1. **Option A approved:** planning is wired into the API launch; with only the
+   Planner registered, real launches stop with `no_plan_agents`.
+2. **Dedicated PlannerService** rather than AgentRuntime.
+3. **Async wrapper:** blocking Git/INIT runs in a thread; planning stays on the
+   application event loop for the async LLM client.
+4. **Task block is required and exact-matched** to prevent requirement changes.
+5. **Backward handoffs allowed** for the Phase 7 Review–Fix loop.
+6. **No plan-version history;** one current plan with revision/change note.
+7. **Invalid revision preserves the current plan;** the Execution is not failed
+   solely for a rejected revision.
+8. **No live LLM/Jira/GitHub verification.**
 
 ## Acceptance criteria
 
 | Criterion | Result |
 |---|---|
-| Default branch discovered; conventions inspected | Yes |
-| Existing task branch reused; absent branch created from default | Yes |
-| Branch creation race handled; no merge/rebase | Yes |
-| INIT runs in the same fresh Workspace/task branch | Yes |
-| Freshness only from `Last Updated`; >14 days stale | Yes; 14 fresh, 15 stale |
-| Full regeneration and format validation | Yes |
-| Separate INIT status/result; no commit | Yes |
-| INIT failure prevents Ticket Execution | Yes |
-| Same Workspace handoff | Yes |
-| Isolated local Git fixtures and deterministic tests | Yes |
+| Versioned JSON Execution Plan schema | Yes — schema v1 + docs |
+| Agents/order, dependencies, handoffs, inputs, outputs, gates, stop conditions, retry policies | Yes |
+| Planner selects only registered/available agents | Yes |
+| Runtime validates agents, tools, dependencies, schemas, invariants | Yes |
+| Valid plan needs no user approval; Runtime continues | Yes — `plan_ready` |
+| Structured invalid-plan feedback; max 5 attempts with 2/4/8/16 s | Yes |
+| Fifth invalid plan fails the Execution | Yes — `plan_invalid` |
+| Agent revision through Runtime; Planner alone edits | Yes |
+| No plan-version history; current plan + change note retained | Yes |
+| Deterministic planner mocking | Yes — 61 new Phase 6 tests |
+| No live Jira mutation or real repository push | Yes |
 
 ## Handover package
 
-`PHASE_5_HANDOVER.zip` contains this handover, the implementation report,
-`docs/`, the updated root/backend documentation and `CLAUDE.md`, the
-`backend/` source/tests/scripts/config (including `uv.lock` and
-`.env.example`), the unchanged `frontend/` source/config, `.github/`, and
-`ai-specs/`. It excludes `.git`, `.idea`, `.venv`, `.env`, `node_modules`,
-`dist`, `var`, caches, bytecode, logs, and all ZIP archives. No secrets or live
-credentials are included.
+`PHASE_6_HANDOVER.zip` contains this handover, the implementation report,
+`docs/`, the updated root/backend documentation and `CLAUDE.md`,
+`.claude/agents/planner.md`, the `backend/` source/tests/scripts/config
+(including `uv.lock` and `.env.example`), the unchanged `frontend/`
+source/config, `.github/`, and `ai-specs/`. It excludes `.git`, `.idea`, `.venv`,
+`.env`, `node_modules`, `dist`, `var`, caches, bytecode, logs, and all ZIP
+archives. No secrets or live credentials are included.
 
-**Stop here. Phase 6 must not begin until this handover is reviewed and
+**Stop here. Phase 7 must not begin until this handover is reviewed and
 approved.**

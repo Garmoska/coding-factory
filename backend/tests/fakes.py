@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import uuid
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
@@ -18,6 +19,7 @@ from code_factory.execution.models import (
     ExecutionRecord,
     ExecutionStatus,
     RepositoryRef,
+    utc_now,
 )
 from code_factory.execution.service import ExecutionManager
 from code_factory.execution.store import JsonExecutionStore
@@ -30,6 +32,8 @@ from code_factory.integrations.llm.base import (
 )
 from code_factory.integrations.llm.readiness import LlmReadinessState
 from code_factory.integrations.mcp.client import McpTool, McpToolResult
+from code_factory.planner.service import PlannerContext
+from code_factory.planner.store import PlanRecord
 from code_factory.project_profile.service import InitService
 from code_factory.project_profile.store import JsonInitStore
 from code_factory.storage.filesystem import JsonFileStorage
@@ -279,6 +283,116 @@ class FakeCredentialProvider:
         return self.token
 
 
+class FakePlannerService:
+    """Return a valid plan record without calling an LLM."""
+
+    def __init__(
+        self,
+        *,
+        plan: dict[str, Any] | None = None,
+        error: Exception | None = None,
+        revision_error: Exception | None = None,
+    ) -> None:
+        self.plan = plan
+        self.error = error
+        self.revision_error = revision_error
+        self.records: dict[tuple[str, str], PlanRecord] = {}
+        self.create_calls: list[PlannerContext] = []
+        self.revision_calls: list[SimpleNamespace] = []
+
+    async def create_plan(self, context: PlannerContext) -> PlanRecord:
+        self.create_calls.append(context)
+        if self.error is not None:
+            raise self.error
+        now = utc_now()
+        record = PlanRecord(
+            plan_id=str(uuid.uuid4()),
+            execution_id=context.execution_id,
+            owner_key=context.owner_key,
+            revision=1,
+            plan=copy.deepcopy(self.plan or self._build_plan(context)),
+            status="valid",
+            created_at=now,
+            updated_at=now,
+            change_note="Initial plan.",
+            attempts=1,
+            model="fake-planner",
+            usage={"total_tokens": 1},
+        )
+        self.records[(context.owner_key, context.execution_id)] = record
+        return record
+
+    async def request_revision(
+        self,
+        context: PlannerContext,
+        *,
+        current: PlanRecord,
+        requester_agent_id: str,
+        reason: str,
+    ) -> PlanRecord:
+        self.revision_calls.append(
+            SimpleNamespace(
+                context=context,
+                current=current,
+                requester_agent_id=requester_agent_id,
+                reason=reason,
+            )
+        )
+        if self.revision_error is not None:
+            raise self.revision_error
+        now = utc_now()
+        revised = PlanRecord(
+            plan_id=current.plan_id,
+            execution_id=current.execution_id,
+            owner_key=current.owner_key,
+            revision=current.revision + 1,
+            plan=copy.deepcopy(self.plan or current.plan),
+            status="valid",
+            created_at=current.created_at,
+            updated_at=now,
+            change_note=f"Revision requested by {requester_agent_id}: {reason}",
+            attempts=1,
+            model="fake-planner",
+            usage={},
+        )
+        self.records[(current.owner_key, current.execution_id)] = revised
+        return revised
+
+    def get(self, *, user_key: str, execution_id: str) -> PlanRecord | None:
+        return self.records.get((user_key, execution_id))
+
+    @staticmethod
+    def _build_plan(context: PlannerContext) -> dict[str, Any]:
+        return {
+            "schema_version": 1,
+            "task": context.task,
+            "agents": [
+                {
+                    "agent_id": "ANALYST_AGENT",
+                    "order": 1,
+                    "depends_on": [],
+                    "tools": [],
+                    "inputs": [{"name": "profile", "source": "runtime:code_factory_profile"}],
+                    "outputs": [{"name": "specification", "kind": "markdown"}],
+                    "allowed_handoffs": [],
+                    "quality_gates": [
+                        {
+                            "id": "spec_complete",
+                            "description": "The specification is complete.",
+                            "blocking": True,
+                        }
+                    ],
+                    "retry_policy": {
+                        "max_attempts": 5,
+                        "delays_seconds": [2, 4, 8, 16],
+                    },
+                }
+            ],
+            "stop_conditions": ["requirements_contradictory"],
+            "notes": "Fake plan.",
+        }
+
+
 @dataclass
 class ExecutionHarness:
     storage: JsonFileStorage
@@ -291,6 +405,7 @@ class ExecutionHarness:
     clock: FakeClock
     branch_selector: FakeBranchSelector
     init_service: InitService
+    planner: FakePlannerService
 
 
 def build_execution_harness(
@@ -301,6 +416,7 @@ def build_execution_harness(
     retention_days: int = 14,
     branch_selector: FakeBranchSelector | None = None,
     init_service: InitService | None = None,
+    planner_service: FakePlannerService | None = None,
 ) -> ExecutionHarness:
     storage = JsonFileStorage(tmp_path / "storage")
     runner = git or FakeGitRunner()
@@ -316,6 +432,7 @@ def build_execution_harness(
     )
     selector = branch_selector or FakeBranchSelector()
     init = init_service or InitService(JsonInitStore(storage), now=test_clock)
+    planner = planner_service or FakePlannerService()
     worker = WorkerGuard(
         WorkerLock(tmp_path / "storage" / "locks" / "worker.lock"),
         WorkerClaimStore(storage),
@@ -327,6 +444,7 @@ def build_execution_harness(
         worker=worker,
         branch_selector=selector,  # type: ignore[arg-type]
         init_service=init,
+        planner_service=planner,  # type: ignore[arg-type]
         clone_base_url="https://github.com",
         now=test_clock,
     )
@@ -341,6 +459,7 @@ def build_execution_harness(
         clock=test_clock,
         branch_selector=selector,
         init_service=init,
+        planner=planner,
     )
 
 
@@ -382,6 +501,28 @@ def launch_execution(
     token: str = "fake-github-token",
 ) -> ExecutionRecord:
     return harness.manager.launch(
+        owner=UserIdentity(user_key=owner),
+        jira_issue_key=issue,
+        repository_owner=repo_owner,
+        repository_name=repo_name,
+        source_branch=branch,
+        jira_issue_summary=summary,
+        github_token=token,
+    )
+
+
+async def launch_execution_with_planning(
+    harness: ExecutionHarness,
+    *,
+    owner: str = "alice",
+    issue: str = "ABC-1",
+    repo_owner: str = "org",
+    repo_name: str = "repo",
+    branch: str | None = None,
+    summary: str | None = None,
+    token: str = "fake-github-token",
+) -> ExecutionRecord:
+    return await harness.manager.launch_with_planning(
         owner=UserIdentity(user_key=owner),
         jira_issue_key=issue,
         repository_owner=repo_owner,

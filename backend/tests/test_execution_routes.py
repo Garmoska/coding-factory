@@ -17,6 +17,7 @@ from code_factory.main import create_app
 from tests.fakes import (
     FakeCredentialProvider,
     FakeGitRunner,
+    FakePlannerService,
     FakeReadiness,
     make_execution_record,
 )
@@ -39,6 +40,7 @@ def execution_app(tmp_path: Path):
         _settings(tmp_path),
         git_runner=FakeGitRunner(),
         git_credentials=FakeCredentialProvider(),
+        planner_service=FakePlannerService(),  # type: ignore[arg-type]
     )
     app.state.llm_readiness = FakeReadiness()
     with TestClient(app) as client:
@@ -88,9 +90,12 @@ def test_launch_status_history_and_cancel(execution_app) -> None:
     body = launched.json()
     execution_id = body["execution_id"]
     assert body["status"] == "Running"
-    assert body["phase"] == "ticket_execution_ready"
+    assert body["phase"] == "plan_ready"
     assert body["task_branch"] == "feature/ABC-1"
     assert body["init_status"] == "completed"
+    assert body["plan_status"] == "valid"
+    assert body["plan_revision"] == 1
+    assert body["plan_id"]
     assert body["base_commit_sha"] == "a" * 40
     assert "fake-github-token" not in launched.text
 
@@ -116,6 +121,8 @@ def test_launch_status_history_and_cancel(execution_app) -> None:
         "workspace_provisioned",
         "init_started",
         "init_completed",
+        "planning_started",
+        "plan_ready",
     } <= event_types
 
     init = client.get(f"/api/executions/{execution_id}/init")
@@ -123,6 +130,13 @@ def test_launch_status_history_and_cancel(execution_app) -> None:
     assert init.json()["execution_id"] == execution_id
     assert init.json()["status"] == "completed"
     assert init.json()["profile_last_updated"] is not None
+
+    plan = client.get(f"/api/executions/{execution_id}/plan")
+    assert plan.status_code == 200, plan.text
+    assert plan.json()["execution_id"] == execution_id
+    assert plan.json()["revision"] == 1
+    assert plan.json()["status"] == "valid"
+    assert plan.json()["plan"]["task"]["jira_issue_key"] == "ABC-1"
 
     cancelled = client.post(
         f"/api/executions/{execution_id}/cancel",
@@ -174,6 +188,9 @@ def test_cross_user_execution_access_is_denied(execution_app) -> None:
 
     init = client.get(f"/api/executions/{bob_record.execution_id}/init")
     assert init.status_code == 404
+
+    plan = client.get(f"/api/executions/{bob_record.execution_id}/plan")
+    assert plan.status_code == 404
 
     cancelled = client.post(
         f"/api/executions/{bob_record.execution_id}/cancel",
