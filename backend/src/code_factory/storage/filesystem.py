@@ -1,0 +1,91 @@
+"""Filesystem JSON storage with atomic writes and path-safety checks."""
+
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+from pathlib import Path
+from typing import Any
+
+from .base import (
+    StorageBackend,
+    StorageCorruptionError,
+    StorageNotFoundError,
+    StoragePathError,
+)
+
+
+class JsonFileStorage(StorageBackend):
+    """Store JSON documents as files beneath a single root directory."""
+
+    def __init__(self, root: Path | str) -> None:
+        self._root = Path(root).expanduser().resolve()
+        self._root.mkdir(parents=True, exist_ok=True)
+
+    def _path(self, key: str) -> Path:
+        if not key or not key.strip():
+            raise StoragePathError("Storage key must not be empty.")
+        if "\x00" in key:
+            raise StoragePathError("Storage key must not contain null bytes.")
+
+        key_path = Path(key)
+        if key_path.is_absolute():
+            raise StoragePathError(f"Storage key must be relative: {key!r}")
+
+        candidate = (self._root / f"{key}.json").resolve()
+        try:
+            candidate.relative_to(self._root)
+        except ValueError as exc:
+            raise StoragePathError(f"Storage key escapes the storage root: {key!r}") from exc
+        return candidate
+
+    def read_json(self, key: str) -> Any:
+        path = self._path(key)
+        try:
+            raw = path.read_text(encoding="utf-8")
+        except FileNotFoundError as exc:
+            raise StorageNotFoundError(f"No value stored for key {key!r}.") from exc
+
+        try:
+            return json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise StorageCorruptionError(f"Value for key {key!r} is not valid JSON.") from exc
+
+    def write_json(self, key: str, value: Any) -> None:
+        path = self._path(key)
+        path.parent.mkdir(parents=True, exist_ok=True)
+
+        descriptor, temporary_name = tempfile.mkstemp(
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+        )
+        temporary_path = Path(temporary_name)
+        try:
+            with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+                json.dump(value, handle, ensure_ascii=False, indent=2, sort_keys=True)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary_path, path)
+        except Exception:
+            temporary_path.unlink(missing_ok=True)
+            raise
+
+    def delete(self, key: str) -> None:
+        path = self._path(key)
+        try:
+            path.unlink()
+        except FileNotFoundError as exc:
+            raise StorageNotFoundError(f"No value stored for key {key!r}.") from exc
+
+    def exists(self, key: str) -> bool:
+        return self._path(key).is_file()
+
+    def list_keys(self) -> list[str]:
+        keys = (
+            path.relative_to(self._root).with_suffix("").as_posix()
+            for path in self._root.rglob("*.json")
+            if path.is_file()
+        )
+        return sorted(keys)

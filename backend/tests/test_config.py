@@ -1,0 +1,52 @@
+"""Configuration loading and validation tests."""
+
+from pathlib import Path
+
+import pytest
+from pydantic import SecretStr, ValidationError
+
+from code_factory.core.config import Settings
+
+
+def test_defaults_are_safe_for_development() -> None:
+    settings = Settings(_env_file=None)
+    assert settings.app_env == "development"
+    assert settings.api_prefix == "/api"
+    assert settings.log_level == "INFO"
+    assert settings.secret_key is None
+
+
+def test_invalid_log_level_is_rejected() -> None:
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, log_level="verbose")
+
+
+def test_api_prefix_requires_leading_slash() -> None:
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, api_prefix="api")
+
+
+def test_api_prefix_is_normalized() -> None:
+    assert Settings(_env_file=None, api_prefix="/api/").api_prefix == "/api"
+
+
+def test_cors_origins_are_split() -> None:
+    settings = Settings(_env_file=None, cors_origins="http://a.test, http://b.test")
+    assert settings.cors_origin_list == ["http://a.test", "http://b.test"]
+
+
+def test_secret_key_is_masked_in_representation() -> None:
+    settings = Settings(_env_file=None, secret_key="super-secret")
+    assert isinstance(settings.secret_key, SecretStr)
+    assert "super-secret" not in repr(settings)
+    assert settings.secret_key.get_secret_value() == "super-secret"
+
+
+def test_environment_override(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("CODE_FACTORY_LOG_LEVEL", "DEBUG")
+    assert Settings(_env_file=None).log_level == "DEBUG"
+
+
+def test_storage_root_is_path(tmp_path: Path) -> None:
+    settings = Settings(_env_file=None, storage_root=tmp_path / "data")
+    assert isinstance(settings.storage_root, Path)
