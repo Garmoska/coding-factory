@@ -7,9 +7,12 @@ import threading
 import uuid
 from collections.abc import Callable, Mapping
 from datetime import datetime
-from typing import Any
+from typing import Any, NoReturn
 
 from ..identity.base import UserIdentity
+from ..project_profile.service import InitFailure, InitService
+from ..project_profile.store import InitRecord
+from ..workspace.branches import BranchPlan, BranchSelectionError, BranchSelector
 from ..workspace.git import build_clone_url
 from ..workspace.manager import WorkspaceManager, WorkspaceProvisionError
 from .cancellation import CancellationController
@@ -60,6 +63,8 @@ class ExecutionManager:
         history: ExecutionHistory,
         workspace: WorkspaceManager,
         worker: WorkerGuard,
+        branch_selector: BranchSelector,
+        init_service: InitService,
         clone_base_url: str,
         now: Callable[[], datetime] = utc_now,
     ) -> None:
@@ -67,6 +72,8 @@ class ExecutionManager:
         self._history = history
         self._workspace = workspace
         self._worker = worker
+        self._branch_selector = branch_selector
+        self._init_service = init_service
         self._clone_base_url = clone_base_url
         self._now = now
         self._controllers: dict[str, CancellationController] = {}
@@ -83,12 +90,15 @@ class ExecutionManager:
         jira_issue_key: str,
         repository_owner: str,
         repository_name: str,
-        source_branch: str,
+        source_branch: str | None = None,
+        jira_issue_summary: str | None = None,
         github_token: str,
     ) -> ExecutionRecord:
-        """Claim the global Worker, create the record, and provision a clone.
+        """Claim the Worker, select the task branch, provision, and run INIT.
 
         Any rejection before the claim succeeds creates no Execution record.
+        Once the record exists, failures are persisted as terminal states and
+        the Worker is released.
         """
         if not self._worker_available:
             raise ExecutionServiceError(
@@ -139,7 +149,7 @@ class ExecutionManager:
                 name=repository_name,
                 clone_url=clone_url,
             ),
-            source_branch=source_branch,
+            source_branch=source_branch or "",
             status=ExecutionStatus.RUNNING,
             phase=ExecutionPhase.PROVISIONING.value,
             created_at=now,
@@ -160,35 +170,137 @@ class ExecutionManager:
             self._locks[execution_id] = threading.RLock()
 
         try:
-            metadata = self._workspace.provision(
-                owner_key=owner.user_key,
-                execution_id=execution_id,
-                clone_url=clone_url,
-                source_branch=source_branch,
-                token=github_token,
-                cancellation=controller,
+            try:
+                branch_plan = self._branch_selector.resolve(
+                    clone_url=clone_url,
+                    token=github_token,
+                    issue_key=jira_issue_key,
+                    summary=jira_issue_summary,
+                    explicit_branch=source_branch,
+                    cancellation=controller,
+                )
+            except BranchSelectionError as exc:
+                self._branch_failed(execution_id, controller, exc)
+
+            self._record_branch_selection(execution_id, record, branch_plan)
+
+            try:
+                metadata = self._workspace.provision(
+                    owner_key=owner.user_key,
+                    execution_id=execution_id,
+                    clone_url=clone_url,
+                    branch_plan=branch_plan,
+                    token=github_token,
+                    cancellation=controller,
+                )
+            except WorkspaceProvisionError as exc:
+                raise self._provisioning_failed(
+                    execution_id=execution_id,
+                    controller=controller,
+                    metadata=exc.metadata,
+                ) from exc
+            except Exception as exc:
+                logger.exception(
+                    "workspace_provision_error",
+                    extra={"context": {"execution_id": execution_id}},
+                )
+                self._provisioning_crashed(execution_id, controller)
+                raise ExecutionServiceError(
+                    "Workspace provisioning failed.",
+                    code="workspace_provision_failed",
+                    status_code=500,
+                    details={"execution_id": execution_id},
+                ) from exc
+
+            self._record_workspace_ready(execution_id, record, metadata)
+
+            self._start_init(execution_id)
+            try:
+                init_record = self._init_service.run_if_needed(
+                    workspace_path=metadata.path,
+                    owner_key=owner.user_key,
+                    execution_id=execution_id,
+                    repository_full_name=full_name,
+                    issue_key=jira_issue_key,
+                    default_branch=branch_plan.default_branch,
+                    task_branch=branch_plan.task_branch,
+                    branch_created=metadata.branch_created,
+                    convention_description=branch_plan.convention.describe(),
+                    convention_source=branch_plan.convention.source,
+                    cancellation=controller,
+                )
+            except InitFailure as exc:
+                self._init_failed(execution_id, controller, exc)
+            except Exception:
+                logger.exception(
+                    "init_error",
+                    extra={"context": {"execution_id": execution_id}},
+                )
+                self._unexpected_after_start(
+                    execution_id,
+                    controller,
+                    "init_error",
+                    "The INIT operation failed unexpectedly.",
+                )
+
+            return self._record_ticket_ready(
+                execution_id,
+                record,
+                init_record,
+                controller,
             )
-        except WorkspaceProvisionError as exc:
-            raise self._provisioning_failed(
-                execution_id=execution_id,
-                controller=controller,
-                metadata=exc.metadata,
-            ) from exc
-        except Exception as exc:
+        except ExecutionServiceError:
+            raise
+        except Exception:
             logger.exception(
-                "workspace_provision_error",
+                "execution_launch_error",
                 extra={"context": {"execution_id": execution_id}},
             )
-            self._provisioning_crashed(execution_id, controller)
-            raise ExecutionServiceError(
-                "Workspace provisioning failed.",
-                code="workspace_provision_failed",
-                status_code=500,
-                details={"execution_id": execution_id},
-            ) from exc
+            self._unexpected_after_start(
+                execution_id,
+                controller,
+                "execution_launch_error",
+                "The Execution failed during launch.",
+            )
 
+    def _record_branch_selection(
+        self,
+        execution_id: str,
+        fallback: ExecutionRecord,
+        branch_plan: BranchPlan,
+    ) -> None:
         with self._lock_for(execution_id):
-            current = self._load_or_record(execution_id, record)
+            current = self._load_or_record(execution_id, fallback)
+            if current.status is not ExecutionStatus.RUNNING:
+                self._release_for(execution_id)
+                raise ExecutionServiceError(
+                    "The Execution was cancelled before the task branch was selected.",
+                    code="execution_cancelled",
+                    status_code=409,
+                    details={"execution_id": execution_id},
+                )
+            current.default_branch = branch_plan.default_branch
+            current.task_branch = branch_plan.task_branch
+            current.source_branch = branch_plan.task_branch
+            current.base_branch = branch_plan.clone_branch
+            current.update_phase(ExecutionPhase.BRANCH_SELECTED.value, at=self._now())
+            self._store.save(current)
+            self._append_history(
+                current,
+                "branch_selected",
+                at=current.last_used_at,
+                details=branch_plan.to_dict(),
+            )
+        self._update_worker_phase(execution_id, ExecutionPhase.BRANCH_SELECTED.value)
+
+    def _record_workspace_ready(
+        self,
+        execution_id: str,
+        fallback: ExecutionRecord,
+        metadata: Any,
+    ) -> None:
+        with self._lock_for(execution_id):
+            current = self._load_or_record(execution_id, fallback)
             if current.status is not ExecutionStatus.RUNNING:
                 self._release_for(execution_id)
                 raise ExecutionServiceError(
@@ -201,6 +313,11 @@ class ExecutionManager:
             current.update_phase(ExecutionPhase.WORKSPACE_READY.value, at=finished_at)
             current.base_commit_sha = metadata.base_commit_sha
             current.workspace_path = metadata.path
+            current.default_branch = metadata.default_branch or current.default_branch
+            current.task_branch = metadata.task_branch or current.task_branch
+            current.base_branch = metadata.base_branch or current.base_branch
+            current.branch_created = metadata.branch_created
+            current.source_branch = current.task_branch or current.source_branch
             current.last_used_at = finished_at
             try:
                 self._store.save(current)
@@ -214,16 +331,236 @@ class ExecutionManager:
                 current,
                 "workspace_provisioned",
                 at=finished_at,
-                details={"base_commit_sha": metadata.base_commit_sha},
+                details={
+                    "base_commit_sha": metadata.base_commit_sha,
+                    "task_branch": metadata.task_branch,
+                    "branch_created": metadata.branch_created,
+                },
             )
+        self._update_worker_phase(execution_id, ExecutionPhase.WORKSPACE_READY.value)
+
+    def _start_init(self, execution_id: str) -> None:
+        with self._lock_for(execution_id):
+            current = self._store.get(execution_id)
+            if current is None or current.status is not ExecutionStatus.RUNNING:
+                self._release_for(execution_id)
+                raise ExecutionServiceError(
+                    "The Execution was cancelled before INIT started.",
+                    code="execution_cancelled",
+                    status_code=409,
+                    details={"execution_id": execution_id},
+                )
+            current.update_phase(ExecutionPhase.INIT.value, at=self._now())
+            self._store.save(current)
+            self._append_history(
+                current,
+                "init_started",
+                at=current.last_used_at,
+                details={},
+            )
+        self._update_worker_phase(execution_id, ExecutionPhase.INIT.value)
+
+    def _record_ticket_ready(
+        self,
+        execution_id: str,
+        fallback: ExecutionRecord,
+        init_record: InitRecord,
+        controller: CancellationController,
+    ) -> ExecutionRecord:
+        if controller.is_cancelled:
+            self._unexpected_after_start(
+                execution_id,
+                controller,
+                "cancelled",
+                "The Execution was cancelled during INIT.",
+            )
+        with self._lock_for(execution_id):
+            current = self._load_or_record(execution_id, fallback)
+            if current.status is not ExecutionStatus.RUNNING:
+                self._release_for(execution_id)
+                raise ExecutionServiceError(
+                    "The Execution was cancelled before the Ticket Execution handoff.",
+                    code="execution_cancelled",
+                    status_code=409,
+                    details={"execution_id": execution_id},
+                )
+            current.init_id = init_record.init_id
+            current.init_status = init_record.status.value
+            current.update_phase(
+                ExecutionPhase.TICKET_EXECUTION_READY.value,
+                at=self._now(),
+            )
+            self._store.save(current)
+            self._append_history(
+                current,
+                "init_completed",
+                at=current.last_used_at,
+                details={
+                    "init_id": init_record.init_id,
+                    "status": init_record.status.value,
+                    "profile_last_updated": init_record.profile_last_updated,
+                },
+            )
+        self._update_worker_phase(
+            execution_id,
+            ExecutionPhase.TICKET_EXECUTION_READY.value,
+        )
+        return current
+
+    def _update_worker_phase(self, execution_id: str, phase: str) -> None:
         try:
-            self._worker.update_phase(execution_id, ExecutionPhase.WORKSPACE_READY.value)
+            self._worker.update_phase(execution_id, phase)
         except Exception:
             logger.warning(
                 "worker_claim_phase_update_failed",
                 extra={"context": {"execution_id": execution_id}},
             )
-        return current
+
+    def _branch_failed(
+        self,
+        execution_id: str,
+        controller: CancellationController,
+        exc: BranchSelectionError,
+    ) -> NoReturn:
+        cancelled = controller.is_cancelled
+        try:
+            with self._lock_for(execution_id):
+                current = self._store.get(execution_id)
+                if current is not None and current.status is ExecutionStatus.RUNNING:
+                    error = (
+                        {"code": "cancelled", "message": "Cancelled by the user."}
+                        if cancelled
+                        else {"code": exc.code, "message": exc.message}
+                    )
+                    current.transition(
+                        ExecutionStatus.CANCELLED if cancelled else ExecutionStatus.FAILED,
+                        at=self._now(),
+                        error=error,
+                    )
+                    current.diagnostics = list(exc.diagnostics)
+                    self._store.save(current)
+                    self._append_history(
+                        current,
+                        "status_changed",
+                        at=current.last_used_at,
+                        details={"error_code": error["code"]},
+                    )
+        finally:
+            self._release_for(execution_id)
+        if cancelled:
+            raise ExecutionServiceError(
+                "The Execution was cancelled.",
+                code="execution_cancelled",
+                status_code=409,
+                details={"execution_id": execution_id},
+            )
+        details: dict[str, Any] = {"execution_id": execution_id}
+        details.update(exc.details)
+        raise ExecutionServiceError(
+            "Could not determine the task branch; the Ticket Execution was not started.",
+            code=exc.code,
+            status_code=500,
+            details=details,
+        )
+
+    def _init_failed(
+        self,
+        execution_id: str,
+        controller: CancellationController,
+        failure: InitFailure,
+    ) -> NoReturn:
+        cancelled = controller.is_cancelled or failure.cancelled
+        try:
+            with self._lock_for(execution_id):
+                current = self._store.get(execution_id)
+                if current is not None and current.status is ExecutionStatus.RUNNING:
+                    error = {
+                        "code": "cancelled" if cancelled else "init_failed",
+                        "message": (
+                            "Cancelled by the user." if cancelled else "The INIT operation failed."
+                        ),
+                    }
+                    current.transition(
+                        ExecutionStatus.CANCELLED if cancelled else ExecutionStatus.FAILED,
+                        at=self._now(),
+                        error=error,
+                    )
+                    current.init_id = failure.record.init_id
+                    current.init_status = failure.record.status.value
+                    current.diagnostics = list(failure.record.diagnostics)
+                    self._store.save(current)
+                    self._append_history(
+                        current,
+                        "status_changed",
+                        at=current.last_used_at,
+                        details={
+                            "error_code": error["code"],
+                            "init_id": failure.record.init_id,
+                        },
+                    )
+        finally:
+            self._release_for(execution_id)
+        if cancelled:
+            raise ExecutionServiceError(
+                "The Execution was cancelled.",
+                code="execution_cancelled",
+                status_code=409,
+                details={"execution_id": execution_id},
+            )
+        raise ExecutionServiceError(
+            "The INIT operation failed; the Ticket Execution was not started. "
+            "Retry with a new Execution.",
+            code="init_failed",
+            status_code=500,
+            details={
+                "execution_id": execution_id,
+                "init_id": failure.record.init_id,
+            },
+        )
+
+    def _unexpected_after_start(
+        self,
+        execution_id: str,
+        controller: CancellationController,
+        code: str,
+        message: str,
+    ) -> NoReturn:
+        cancelled = controller.is_cancelled
+        try:
+            with self._lock_for(execution_id):
+                current = self._store.get(execution_id)
+                if current is not None and current.status is ExecutionStatus.RUNNING:
+                    error = {
+                        "code": "cancelled" if cancelled else code,
+                        "message": "Cancelled by the user." if cancelled else message,
+                    }
+                    current.transition(
+                        ExecutionStatus.CANCELLED if cancelled else ExecutionStatus.FAILED,
+                        at=self._now(),
+                        error=error,
+                    )
+                    self._store.save(current)
+                    self._append_history(
+                        current,
+                        "status_changed",
+                        at=current.last_used_at,
+                        details={"error_code": error["code"]},
+                    )
+        finally:
+            self._release_for(execution_id)
+        if cancelled:
+            raise ExecutionServiceError(
+                "The Execution was cancelled.",
+                code="execution_cancelled",
+                status_code=409,
+                details={"execution_id": execution_id},
+            )
+        raise ExecutionServiceError(
+            message,
+            code=code,
+            status_code=500,
+            details={"execution_id": execution_id},
+        )
 
     def _busy_error(
         self,
@@ -292,10 +629,12 @@ class ExecutionManager:
                         }
                         if cancelled
                         else {
-                            "code": "clone_failed",
+                            "code": str(metadata.error.get("code", "clone_failed"))
+                            if metadata.error
+                            else "clone_failed",
                             "message": str(metadata.error.get("message"))
                             if metadata.error
-                            else "Workspace clone failed.",
+                            else "Workspace provisioning failed.",
                         }
                     )
                     current.transition(target, at=self._now(), error=error)
@@ -383,6 +722,22 @@ class ExecutionManager:
 
     def list_for_user(self, user_key: str) -> list[ExecutionRecord]:
         return self._store.list_for_owner(user_key)
+
+    def init_for_user(self, user_key: str, execution_id: str) -> InitRecord:
+        """Return the separate INIT operation result for an owned Execution."""
+        record = self.get_for_user(user_key, execution_id)
+        init_record = self._init_service.get(
+            user_key=record.owner.user_key,
+            execution_id=record.execution_id,
+        )
+        if init_record is None:
+            raise ExecutionServiceError(
+                "No INIT operation has run for this Execution.",
+                code="init_not_found",
+                status_code=404,
+                details={"execution_id": record.execution_id},
+            )
+        return init_record
 
     def history_for_user(
         self, user_key: str, execution_id: str

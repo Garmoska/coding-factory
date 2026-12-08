@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Repository state
 
-Phases 0–3 are complete and accepted as implementation baselines. Phase 4 (LLM capability, Tool Registry, Agent Registry, and sequential Runtime foundation) is implemented and locally verified (261 backend tests), including a live DeepSeek capability probe on 2026-12-08; its handover awaits review. Phase 5 has not started. Production agent role definitions remain Phase 7 work; the Agent Registry is intentionally empty until then. The repository contains the Phase 1–4 backend/frontend foundation plus documentation.
+Phases 0–3 are complete and accepted as implementation baselines. Phase 4 (LLM capability, Tool Registry, Agent Registry, and sequential Runtime foundation) is implemented and locally verified, including a live DeepSeek capability probe on 2026-12-08. Phase 5 (task branch selection and INIT) is implemented and locally verified with 315 backend tests, including real isolated local Git fixtures; its handover awaits review. Phase 6 has not started. Production agent role definitions remain Phase 7 work; the Agent Registry is intentionally empty until then. The repository contains the Phase 1–5 backend/frontend foundation plus documentation.
 
 Do not assume any code path, file, or command exists. Inspect the tree before referencing one.
 
@@ -70,7 +70,8 @@ MVP agent roles (§10): Analyst, Codebase Analyst, Planner, Developer, Tester (r
 End-to-end target flow (§23): Jira ticket → fresh Workspace → INIT if needed → Analysis → Plan → Development → Testing → Review → Runtime commit → Git push → Jira comment/status update.
 
 Per-execution flow details:
-- **INIT** is separate but, when auto-triggered at launch, runs in the same new Workspace and hands it to the Ticket Execution. It fully regenerates root `CODE_FACTORY.md`; staleness is determined solely by the file's `Last Updated` date (>14 days). INIT does not commit.
+- **Task branch selection:** discover the actual default branch from the remote (`git ls-remote --symref`), derive the task branch from the Jira key/title and existing branch conventions (documented default `feature/<JIRA-KEY>-<slug>`), reuse an existing branch containing the key, or create it from the default with a create-only push. A creation race re-queries and uses the branch that already exists; never merge/rebase a task branch. `source_branch` is an optional explicit override.
+- **INIT** is separate but, when auto-triggered at launch, runs in the same new Workspace and hands it to the Ticket Execution. It fully regenerates root `CODE_FACTORY.md`; staleness is determined solely by the file's `Last Updated` date (>14 days); invalid/future dates are treated as stale. INIT has its own persisted status/result, validates the format, writes atomically, and does not commit. Failure fails the Execution (`init_failed`) and prevents the Ticket Execution.
 - **Tool Calling** is split into Agent Tools (coarse-grained, per-agent allowlists, validated by Runtime) and System Operations (Runtime-only, inaccessible to agents). The LLM never executes operations directly.
 - **Push retries:** 5 attempts total, delays 2/4/8/16s, transient errors only. Auth failures and Git conflicts are not retried; reconcile uncertain pushes by remote SHA.
 - **Jira publication** is separate from Git publication and retryable: comment as the authenticated user, discover transitions semantically (never hardcode IDs), transition to Review/On Hold where available. Jira failure never rolls back Git.
@@ -86,7 +87,7 @@ Reimplement integration behavior in Python; do not mechanically port the Java Po
 
 ## Commands
 
-Verified Phase 1–3 commands (Windows/PowerShell; see `PHASE_HANDOVER.md`):
+Verified Phase 1–5 commands (Windows/PowerShell; see `PHASE_HANDOVER.md`):
 
 Backend:
 
@@ -98,6 +99,8 @@ uv run ruff check src tests scripts
 uv run ruff format --check src tests
 uv run pytest -o addopts="" --tb=short -q
 uv run pytest -o addopts="" tests/test_agent_runtime.py tests/test_tool_registry.py -q
+uv run pytest tests/test_phase5_integration.py
+uv run pytest tests/test_branch_selection.py tests/test_project_profile.py
 uv run pytest tests/test_config.py::test_invalid_log_level_is_rejected
 # Live capability probe (approved; fixed probe text only, never prints the key)
 uv run python scripts/llm_capability_probe.py

@@ -7,9 +7,20 @@ from pathlib import Path
 
 import pytest
 
+from code_factory.workspace.branches import BranchConvention, BranchPlan
 from code_factory.workspace.git import GitError
 from code_factory.workspace.manager import WorkspaceProvisionError
 from tests.fakes import FakeClock, FakeGitRunner, build_execution_harness
+
+
+def _existing_plan() -> BranchPlan:
+    return BranchPlan(
+        default_branch="main",
+        task_branch="feature/ABC-1",
+        task_exists=True,
+        convention=BranchConvention("feature/", "key-first", True, "default"),
+        matched_existing=True,
+    )
 
 
 def test_workspace_path_is_isolated_by_owner_and_execution(tmp_path: Path) -> None:
@@ -43,12 +54,13 @@ def test_provision_records_base_sha_and_ready_metadata(tmp_path: Path) -> None:
         owner_key="alice",
         execution_id=execution_id,
         clone_url="https://github.com/org/repo.git",
-        source_branch="feature/ABC-1",
+        branch_plan=_existing_plan(),
         token="secret-token",
     )
 
     assert metadata.state == "ready"
     assert metadata.base_commit_sha == "c" * 40
+    assert metadata.task_branch == "feature/ABC-1"
     assert Path(metadata.path).is_dir()
     stored = harness.workspace.get_metadata(execution_id)
     assert stored is not None
@@ -71,7 +83,7 @@ def test_clone_failure_cleans_partial_workspace_and_preserves_diagnostics(
             owner_key="alice",
             execution_id=execution_id,
             clone_url="https://github.com/org/repo.git",
-            source_branch="feature/ABC-1",
+            branch_plan=_existing_plan(),
         )
 
     metadata = exc_info.value.metadata
@@ -95,7 +107,7 @@ def test_cleanup_respects_retention_pending_and_active(tmp_path: Path) -> None:
             owner_key="alice",
             execution_id=execution_id,
             clone_url="https://github.com/org/repo.git",
-            source_branch="feature/ABC-1",
+            branch_plan=_existing_plan(),
         )
     harness.workspace.set_pending(pending_id, True)
 
@@ -135,7 +147,7 @@ def test_metadata_for_unsafe_path_is_never_removed_outside_root(tmp_path: Path) 
         owner_key="alice",
         execution_id=execution_id,
         clone_url="https://github.com/org/repo.git",
-        source_branch="feature/ABC-1",
+        branch_plan=_existing_plan(),
     )
     metadata = harness.workspace.get_metadata(execution_id)
     assert metadata is not None

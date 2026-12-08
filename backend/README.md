@@ -16,7 +16,8 @@ Python 3.13 / FastAPI modular monolith.
 | `code_factory/integrations/github/` | GitHub OAuth App flow plus REST (default) and optional MCP repository-metadata adapters. |
 | `code_factory/integrations/llm/` | OpenAI-compatible LLM provider (DeepSeek development default, configurable base URL), capability probe, and persisted system readiness. |
 | `code_factory/execution/` | Five-state Execution records, atomic global Worker lock/claim, cancellation, startup recovery, append-only History, and the lifecycle service. |
-| `code_factory/workspace/` | Isolated per-user/Execution Workspace directories, ordinary Git CLI clone abstraction, credential injection, metadata, and 14-day cleanup eligibility. |
+| `code_factory/workspace/` | Isolated per-user/Execution Workspace directories, ordinary Git CLI clone abstraction, remote branch discovery/convention selection, create-only task-branch creation with race recovery, credential injection, metadata, and 14-day cleanup eligibility. |
+| `code_factory/project_profile/` | Root `CODE_FACTORY.md` format/freshness rules, deterministic repository analysis, the separate INIT operation/store, and atomic regeneration. |
 | `code_factory/agents/` | Claude Code Agent Definition parser and Agent Registry (`.claude/agents/*.md`). |
 | `code_factory/tools/` | Tool Registry, coarse repository tools, probe tools, redaction, and the closed System Operations boundary. |
 | `code_factory/runtime/` | Sequential Agent Runtime: explicit context assembly, validated output envelopes, bounded tool loop, retry policy, and final-result storage. |
@@ -67,6 +68,8 @@ uv run ruff format --check src tests
 uv run pytest
 uv run pytest tests/test_integration_routes.py
 uv run pytest tests/test_test_page.py
+uv run pytest tests/test_phase5_integration.py
+uv run pytest tests/test_branch_selection.py tests/test_project_profile.py
 # Live capability probe (approved, fixed probe text only; never prints the key)
 uv run python scripts/llm_capability_probe.py
 ```
@@ -100,25 +103,51 @@ Configuration uses the `CODE_FACTORY_` environment-variable prefix; see
   `../docs/TOOL_PERMISSION_MATRIX.md`. Agent schema:
   `../docs/AGENT_DEFINITION_SCHEMA.md`.
 
+## Phase 5 — task branch selection and INIT
+
+- **Default branch:** read from `git ls-remote --symref`; never hardcoded.
+- **Convention and naming:** existing remote heads determine the prefix/key
+  shape; the documented default is `feature/<JIRA-KEY>-<slug>`. An existing
+  branch containing the Jira key is reused. Otherwise the branch is created from
+  the default branch with a create-only push
+  (`--force-with-lease=refs/heads/<task>:`), so an existing branch can never be
+  moved. A creation race re-queries the remote and checks out the branch that
+  already exists. Task branches are never merged or rebased.
+- **Launch input:** `source_branch` is optional (explicit operator override);
+  `jira_issue_summary` supplies the slug. Normal clients omit `source_branch`.
+- **INIT:** after the fresh clone, INIT checks the root `CODE_FACTORY.md`
+  `Last Updated` date. Missing/stale (>14 calendar days)/invalid/future profiles
+  are fully regenerated from filenames and manifests, validated, and written
+  atomically. INIT has its own persisted status/result, does not commit, and
+  hands the exact same Workspace to the Ticket Execution on success. A failure
+  fails the Execution (`init_failed`) and never starts the Ticket Execution.
+- **Endpoints:** `GET /api/executions/{id}/init` returns the separate INIT
+  result; ownership is enforced. Execution responses include `default_branch`,
+  `task_branch`, `base_branch`, `branch_created`, `init_id`, and `init_status`.
+- **Tests:** `tests/test_branch_selection.py`, `tests/test_project_profile.py`,
+  and `tests/test_phase5_integration.py` (real isolated local Git fixtures).
+
 ## Phase 3 endpoints
 
 - `GET /api/worker` — `idle`, `busy` (with the caller's issue/phase), or
   `unavailable`. Busy details for another user are not disclosed.
 - `POST /api/executions` — launch requires CSRF, a connected GitHub account, and
-  an `ok` LLM readiness state. Returns `201` with a `Running` Execution after a
-  fresh clone, or `409` `worker_busy` / `duplicate_execution` /
-  `github_not_connected` / `llm_unavailable` without creating a record. There is
-  no queue.
+  an `ok` LLM readiness state. Returns `201` with a `Running` Execution after
+  branch selection, a fresh clone, and INIT, or `409` `worker_busy` /
+  `duplicate_execution` / `github_not_connected` / `llm_unavailable` without
+  creating a record. There is no queue.
 - `GET /api/executions` — the caller's Executions, newest first.
 - `GET /api/executions/{id}` — ownership enforced; other users receive `404`.
 - `GET /api/executions/{id}/history` — Execution plus append-only History events.
+- `GET /api/executions/{id}/init` — separate Phase 5 INIT status/result.
 - `POST /api/executions/{id}/cancel` — requires CSRF; idempotent.
 
-The Phase 4 Runtime foundation is not wired into launch. A launched Execution
-remains `Running` at phase `workspace_ready` until cancelled or until the server
-restarts, in which case startup recovery marks it `Interrupted` (never
-auto-resumed). Git clone success is not claimed until live credentials/repository
-access are available; unit tests use a mocked Git process.
+The Phase 4 Runtime foundation and Phase 6 Planner are not wired into launch. A
+launched Execution remains `Running` at phase `ticket_execution_ready` until
+cancelled or until the server restarts, in which case startup recovery marks it
+`Interrupted` (never auto-resumed). Git clone/push and INIT are tested against
+isolated local Git fixtures; live GitHub credential verification is still
+outstanding.
 
 ## Phase 2 endpoints
 

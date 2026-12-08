@@ -39,6 +39,8 @@ from .integrations.llm.readiness import JsonLlmReadinessStore, LlmReadinessServi
 from .integrations.mcp.client import sdk_mcp_client_factory
 from .integrations.oauth.crypto import TokenCipher, TokenEncryptionUnavailable
 from .integrations.oauth.token_store import DisabledTokenStore, EncryptedTokenStore
+from .project_profile.service import InitService
+from .project_profile.store import JsonInitStore
 from .runtime.agent_runtime import AgentRuntime
 from .runtime.context import ContextAssembler
 from .runtime.store import JsonAgentRunStore
@@ -47,6 +49,7 @@ from .tools.builtin import default_agent_tools
 from .tools.probes import probe_tools
 from .tools.redaction import SecretRedactor
 from .tools.registry import ToolRegistry
+from .workspace.branches import BranchSelector
 from .workspace.credentials import GitCredentialProvider, GitHubCredentialProvider
 from .workspace.git import GitCliRunner
 from .workspace.manager import WorkspaceManager
@@ -108,16 +111,18 @@ def create_app(
 
     execution_store = JsonExecutionStore(storage)
     execution_history = JsonExecutionHistory(storage)
+    active_git = git_runner or GitCliRunner(
+        settings.git_executable,
+        timeout_seconds=settings.git_clone_timeout_seconds,
+    )
     workspace_manager = WorkspaceManager(
         storage,
         settings.workspace_root,
-        git_runner
-        or GitCliRunner(
-            settings.git_executable,
-            timeout_seconds=settings.git_clone_timeout_seconds,
-        ),
+        active_git,
         retention_days=settings.workspace_retention_days,
     )
+    branch_selector = BranchSelector(active_git)
+    init_service = InitService(JsonInitStore(storage), now=utc_now)
     worker_guard = WorkerGuard(
         WorkerLock(Path(settings.storage_root) / "locks" / "worker.lock"),
         WorkerClaimStore(storage),
@@ -127,6 +132,8 @@ def create_app(
         history=execution_history,
         workspace=workspace_manager,
         worker=worker_guard,
+        branch_selector=branch_selector,
+        init_service=init_service,
         clone_base_url=settings.github_clone_base_url,
     )
 
@@ -215,6 +222,7 @@ def create_app(
     app.state.runtime = runtime
     app.state.redactor = redactor
     app.state.executions = executions
+    app.state.init_service = init_service
     app.state.git_credentials = git_credentials or GitHubCredentialProvider(app.state.github)
 
     app.add_middleware(

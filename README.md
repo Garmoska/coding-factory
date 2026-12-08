@@ -2,18 +2,22 @@
 
 A tool that creates source code based on Jira tickets.
 
-> **Current status:** Phase 4 backend implementation is complete and awaiting
-> review. It adds the startup LLM capability check (verified live against the
-> configured DeepSeek endpoint on 2026-12-08), system-level persisted readiness,
-> a Tool Registry with Runtime-only System Operations, the Claude Code Agent
-> Registry, and a sequential Agent Runtime foundation with the 5-attempt
-> 2/4/8/16-second retry policy. The server starts with the LLM unavailable and
-> disables new Executions until capability is verified. Production agent role
-> definitions are Phase 7; the Agent Registry is intentionally empty until then.
-> There is still no end-to-end agent workflow: a launched Execution remains
-> `Running` until cancelled or recovered as `Interrupted`. Live Git clone success
-> has not been verified without real GitHub credentials. Corporate OIDC/SSO
-> remains unimplemented.
+> **Current status:** Phase 5 backend implementation is complete and awaiting
+> review. It adds remote default-branch discovery, repository-convention task
+> branch selection, create-only task branch creation with race recovery, and the
+> INIT operation that regenerates a root `CODE_FACTORY.md` in the same fresh
+> Workspace before the Ticket Execution handoff. INIT has its own persisted
+> status/result and never creates a commit. Phase 4 delivered the startup LLM
+> capability check (verified live against the configured DeepSeek endpoint on
+> 2026-12-08), system-level persisted readiness, a Tool Registry with Runtime-only
+> System Operations, the Claude Code Agent Registry, and a sequential Agent
+> Runtime foundation. The server starts with the LLM unavailable and disables new
+> Executions until capability is verified. Production agent role definitions are
+> Phase 7; the Agent Registry is intentionally empty until then. There is still
+> no end-to-end agent workflow: a launched Execution remains `Running` at
+> `ticket_execution_ready` until cancelled or recovered as `Interrupted`. Live
+> Git clone/push success against real GitHub credentials and live Jira
+> publication remain unverified. Corporate OIDC/SSO remains unimplemented.
 
 ## Repository layout
 
@@ -26,10 +30,11 @@ ai-specs/  Authoritative architecture and phase instructions
 Within the backend, `src/code_factory/` separates `api/` (HTTP), `core/`
 (configuration and logging), `identity/` (local identity and server-side
 sessions), `integrations/` (OAuth, MCP, Atlassian, GitHub, LLM capability),
-`execution/` (records, Worker lock, History), `workspace/` (fresh clones and
-cleanup), `agents/` (Claude Code Agent Registry), `tools/` (agent tools and the
-System Operations boundary), `runtime/` (sequential Agent Runtime foundation),
-and `storage/` (interface-first persistence).
+`execution/` (records, Worker lock, History), `workspace/` (fresh clones, branch
+selection, and cleanup), `project_profile/` (root `CODE_FACTORY.md` generation
+and the INIT operation), `agents/` (Claude Code Agent Registry), `tools/` (agent
+tools and the System Operations boundary), `runtime/` (sequential Agent Runtime
+foundation), and `storage/` (interface-first persistence).
 
 ## Prerequisites
 
@@ -56,10 +61,13 @@ Endpoints:
   configuration, cached LLM capability, and `execution_launch` status.
 - `GET /api/worker` — Worker availability and the caller's busy issue/phase.
 - `POST /api/executions`, `GET /api/executions`, `GET /api/executions/{id}`,
-  `GET /api/executions/{id}/history`, `POST /api/executions/{id}/cancel` —
-  launch, status, History, and cancellation. Launch requires a connected GitHub
-  account and an LLM capability check with status `ok`; otherwise it returns
-  `409 llm_unavailable`. A busy Worker rejects the launch with no queued record.
+  `GET /api/executions/{id}/history`, `GET /api/executions/{id}/init`,
+  `POST /api/executions/{id}/cancel` — launch, status, History, INIT result, and
+  cancellation. Launch requires a connected GitHub account and an LLM capability
+  check with status `ok`; otherwise it returns `409 llm_unavailable`. The task
+  branch is derived from the Jira key/title and repository conventions;
+  `source_branch` is an optional explicit override. A busy Worker rejects the
+  launch with no queued record.
 - `GET /api/integrations/llm/readiness` — cached system readiness, not a live
   probe.
 
@@ -173,17 +181,36 @@ keys. Phase 3 adds Workspace, Git CLI, clone-timeout, and clone-base keys.
 Phase 4 adds `CODE_FACTORY_LLM_CAPABILITY_CHECK_ENABLED`,
 `CODE_FACTORY_LLM_READINESS_REFRESH_SECONDS`, `CODE_FACTORY_LLM_CA_BUNDLE`,
 `CODE_FACTORY_AGENTS_ROOT`, the Agent tool/context limits, and
-`CODE_FACTORY_TOOL_COMMAND_ALLOWLIST`. The full commented inventory is in
-`backend/.env.example`.
+`CODE_FACTORY_TOOL_COMMAND_ALLOWLIST`. Phase 5 adds no new configuration; the
+14-day profile threshold and documented branch rule are fixed by the
+architecture. The full commented inventory is in `backend/.env.example`.
 
 Execution storage uses `storage/executions/`, `storage/history/`,
 `storage/workspaces/`, `storage/worker/`, and `storage/locks/worker.lock`.
 Phase 4 adds `storage/system/llm_readiness.json` (system readiness only, never
 credentials) and `storage/runtime/<owner_hash>/<execution_id>/<run_id>.json`
-(final agent results only, never prompts or tool transcripts). Business logic
-depends on storage interfaces, not this layout. Workspace trees live under
-`workspace_root/<owner_hash>/<execution_id>/repo/`. Cleanup never deletes active
-or pending Workspaces, and History survives Workspace deletion.
+(final agent results only, never prompts or tool transcripts). Phase 5 adds
+`storage/init/<owner_hash>/<execution_id>.json` for the separate INIT
+status/result. Business logic depends on storage interfaces, not this layout.
+Workspace trees live under `workspace_root/<owner_hash>/<execution_id>/repo/`.
+Cleanup never deletes active or pending Workspaces, and History survives
+Workspace deletion.
+
+## Phase 5 — branch selection and INIT
+
+- The default branch is discovered from `git ls-remote --symref`; `main` and
+  `develop` are never assumed.
+- Existing remote branch names determine the convention; the documented default
+  is `feature/<JIRA-KEY>-<slug>`. An existing branch containing the Jira key is
+  reused. Otherwise the branch is created from the default branch with a
+  create-only push; a creation race re-queries the remote and uses the branch
+  that already exists. Task branches are never merged or rebased.
+- INIT checks only the root `CODE_FACTORY.md` `Last Updated` date (>14 calendar
+  days is stale). It regenerates the file deterministically from filenames and
+  manifests, validates the format, and writes atomically. It does not commit.
+- INIT failure fails the Execution with `init_failed` and prevents the Ticket
+  Execution from starting. The same Workspace is handed off on success.
+- See `docs/BRANCH_SELECTION.md` and `docs/PROJECT_PROFILE_FORMAT.md`.
 
 Logs are emitted as single-line JSON. Sensitive keys and configured secret
 values are redacted before output.

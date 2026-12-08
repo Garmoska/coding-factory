@@ -40,6 +40,11 @@ def workspace_metadata_key(execution_id: str) -> str:
     return f"workspaces/{canonical_execution_id(execution_id)}"
 
 
+def init_key(*, user_key: str, execution_id: str) -> str:
+    """One INIT operation record per Execution, grouped by owner."""
+    return f"init/{grouped_owner_hash(user_key)}/{canonical_execution_id(execution_id)}.json"
+
+
 def history_event_key(
     *,
     user_key: str,

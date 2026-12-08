@@ -14,8 +14,10 @@ from code_factory.execution.models import (
 from code_factory.execution.service import ExecutionServiceError
 from code_factory.execution.store import ExecutionStoreError
 from code_factory.execution.worker_lock import WorkerLock
+from code_factory.workspace.branches import BranchSelectionError
 from code_factory.workspace.git import GitError
 from tests.fakes import (
+    FakeBranchSelector,
     FakeClock,
     FakeGitRunner,
     build_execution_harness,
@@ -34,12 +36,14 @@ def test_launch_creates_running_execution_and_workspace(tmp_path: Path) -> None:
     record = launch_execution(harness, token="s3cr3t-token")
 
     assert record.status is ExecutionStatus.RUNNING
-    assert record.phase == "workspace_ready"
+    assert record.phase == "ticket_execution_ready"
     assert record.base_commit_sha == "a" * 40
+    assert record.task_branch == "feature/ABC-1"
+    assert record.init_status == "completed"
     assert record.workspace_path is not None
     assert Path(record.workspace_path).is_dir()
     assert harness.worker.current() is not None
-    assert harness.worker.current().phase == "workspace_ready"
+    assert harness.worker.current().phase == "ticket_execution_ready"
     events = harness.history.list_events(
         user_key="alice",
         jira_issue_key=record.jira_issue_key,
@@ -47,9 +51,12 @@ def test_launch_creates_running_execution_and_workspace(tmp_path: Path) -> None:
     )
     assert {event["event_type"] for event in events} == {
         "execution_created",
+        "branch_selected",
         "workspace_provisioned",
+        "init_started",
+        "init_completed",
     }
-    assert len(events) == 2
+    assert len(events) == 5
     assert "s3cr3t-token" not in _json_text(tmp_path / "storage")
     assert "s3cr3t-token" not in str(events)
     assert harness.git.last_env["GIT_CONFIG_VALUE_0"]
@@ -69,7 +76,7 @@ def test_busy_and_duplicate_launches_are_rejected_without_new_record(
     assert busy.value.status_code == 409
     assert busy.value.details is not None
     assert busy.value.details["jira_issue_key"] == "ABC-1"
-    assert busy.value.details["phase"] == "workspace_ready"
+    assert busy.value.details["phase"] == "ticket_execution_ready"
 
     with pytest.raises(ExecutionServiceError) as duplicate:
         launch_execution(harness)
@@ -314,6 +321,36 @@ def test_cancellation_during_provisioning_marks_cancelled(tmp_path: Path) -> Non
     assert harness.worker.observe() is None
 
 
+def test_branch_selection_failure_fails_the_execution_without_a_clone(
+    tmp_path: Path,
+) -> None:
+    selector = FakeBranchSelector(
+        error=BranchSelectionError(
+            "ambiguous_task_branch",
+            "Multiple branches contain the key.",
+            details={"candidates": ["feature/ABC-1-one", "feature/ABC-1-two"]},
+        )
+    )
+    harness = build_execution_harness(tmp_path, branch_selector=selector)
+
+    with pytest.raises(ExecutionServiceError) as exc_info:
+        launch_execution(harness)
+
+    assert exc_info.value.code == "ambiguous_task_branch"
+    assert exc_info.value.status_code == 500
+    [record] = harness.store.list_all()
+    assert record.status is ExecutionStatus.FAILED
+    assert record.error is not None and record.error["code"] == "ambiguous_task_branch"
+    assert harness.git.clones == []
+    assert harness.worker.observe() is None
+    events = harness.history.list_events(
+        user_key="alice",
+        jira_issue_key=record.jira_issue_key,
+        execution_id=record.execution_id,
+    )
+    assert "branch_selected" not in {event["event_type"] for event in events}
+
+
 def test_worker_view_hides_other_users_issue_details(tmp_path: Path) -> None:
     harness = build_execution_harness(tmp_path)
     assert harness.manager.worker_view("alice") == {"status": "idle"}
@@ -323,7 +360,7 @@ def test_worker_view_hides_other_users_issue_details(tmp_path: Path) -> None:
     own = harness.manager.worker_view("alice")
     assert own["status"] == "busy"
     assert own["execution"]["jira_issue_key"] == "ABC-1"
-    assert own["execution"]["phase"] == "workspace_ready"
+    assert own["execution"]["phase"] == "ticket_execution_ready"
     assert harness.manager.worker_view("bob") == {"status": "busy"}
 
     harness.manager.cancel("alice", record.execution_id)

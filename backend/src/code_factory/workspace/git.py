@@ -15,7 +15,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 from ..execution.cancellation import CancellationController
-from ..execution.models import validate_repository_component
+from ..execution.models import validate_repository_component, validate_source_branch
 
 _URL_CREDENTIAL_PATTERN = re.compile(r"(https?://)[^/@\s]+@", re.IGNORECASE)
 _AUTH_HEADER_PATTERN = re.compile(r"(authorization\s*:\s*)(?:basic|bearer)\s+\S+", re.IGNORECASE)
@@ -162,6 +162,136 @@ class GitCliRunner:
             raise GitError("Git did not return a valid commit SHA.")
         return sha
 
+    def ls_remote(
+        self,
+        clone_url: str,
+        *,
+        env_overrides: Mapping[str, str] | None = None,
+        cancellation: CancellationController | None = None,
+    ) -> str:
+        """Inspect remote HEAD and heads without cloning.
+
+        ``--symref`` makes Git report the remote HEAD's symbolic target, which
+        is how the actual default branch is discovered. The caller parses the
+        output; no branch name is assumed.
+        """
+        command = [self._executable]
+        if sys.platform == "win32":
+            command += ["-c", "core.longpaths=true"]
+        command += ["ls-remote", "--symref", clone_url]
+        return self.run(
+            command,
+            env_overrides=env_overrides,
+            cancellation=cancellation,
+        )
+
+    def current_branch(self, destination: Path) -> str:
+        """Return the checked-out branch, rejecting a detached HEAD."""
+        output = self.run(
+            [
+                self._executable,
+                "-C",
+                str(destination),
+                "symbolic-ref",
+                "--quiet",
+                "--short",
+                "HEAD",
+            ]
+        )
+        branch = output.strip()
+        if not branch or "\n" in branch:
+            raise GitError("Git did not report the checked-out branch.")
+        validate_source_branch(branch)
+        return branch
+
+    def push_create_branch(
+        self,
+        *,
+        destination: Path,
+        branch: str,
+        env_overrides: Mapping[str, str] | None = None,
+        cancellation: CancellationController | None = None,
+    ) -> None:
+        """Create a remote branch without ever moving an existing one.
+
+        ``--force-with-lease`` with an empty expected value gives create-only
+        semantics: an absent ref is created, an existing ref at the same commit
+        is a no-op, and an existing ref at a different commit is rejected
+        (``stale info``). A rejected push is the branch-creation race signal.
+        """
+        validate_source_branch(branch)
+        command = [
+            self._executable,
+            "-C",
+            str(destination),
+            "push",
+            f"--force-with-lease=refs/heads/{branch}:",
+            "origin",
+            f"HEAD:refs/heads/{branch}",
+        ]
+        self.run(
+            command,
+            env_overrides=env_overrides,
+            cancellation=cancellation,
+        )
+
+    def fetch_branch(
+        self,
+        *,
+        destination: Path,
+        branch: str,
+        env_overrides: Mapping[str, str] | None = None,
+        cancellation: CancellationController | None = None,
+    ) -> None:
+        """Fetch one remote task branch without fetching the default branch."""
+        validate_source_branch(branch)
+        # A single-branch clone does not track other remote branches, so fetch
+        # with an explicit refspec to create ``origin/<branch>``.
+        command = [
+            self._executable,
+            "-C",
+            str(destination),
+            "fetch",
+            "--no-tags",
+            "origin",
+            f"{branch}:refs/remotes/origin/{branch}",
+        ]
+        self.run(
+            command,
+            env_overrides=env_overrides,
+            cancellation=cancellation,
+        )
+
+    def checkout_tracking_branch(
+        self,
+        *,
+        destination: Path,
+        branch: str,
+        env_overrides: Mapping[str, str] | None = None,
+        cancellation: CancellationController | None = None,
+    ) -> None:
+        """Check out the remote task branch.
+
+        ``-B`` is safe here: the workspace has no task work yet, and this
+        points the local branch at the remote branch instead of merging or
+        rebasing anything.
+        """
+        validate_source_branch(branch)
+        command = [
+            self._executable,
+            "-C",
+            str(destination),
+            "checkout",
+            "-B",
+            branch,
+            f"origin/{branch}",
+        ]
+        self.run(
+            command,
+            env_overrides=env_overrides,
+            cancellation=cancellation,
+        )
+
     def run(
         self,
         args: Sequence[str],
@@ -170,12 +300,22 @@ class GitCliRunner:
         env_overrides: Mapping[str, str] | None = None,
         cancellation: CancellationController | None = None,
     ) -> str:
+        command = list(args)
+        if (
+            sys.platform == "win32"
+            and command
+            and Path(command[0]).name.lower() in {"git", "git.exe"}
+            and "core.longpaths=true" not in command
+        ):
+            # Workspace paths routinely exceed Windows' legacy MAX_PATH. Apply
+            # the setting to every invocation, not only clone.
+            command[1:1] = ["-c", "core.longpaths=true"]
         creation_flags = 0
         if sys.platform == "win32":
             creation_flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
         try:
             process = subprocess.Popen(
-                list(args),
+                command,
                 cwd=str(cwd) if cwd else None,
                 env=_child_environment(env_overrides),
                 stdout=subprocess.PIPE,

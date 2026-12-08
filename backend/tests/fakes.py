@@ -30,7 +30,10 @@ from code_factory.integrations.llm.base import (
 )
 from code_factory.integrations.llm.readiness import LlmReadinessState
 from code_factory.integrations.mcp.client import McpTool, McpToolResult
+from code_factory.project_profile.service import InitService
+from code_factory.project_profile.store import JsonInitStore
 from code_factory.storage.filesystem import JsonFileStorage
+from code_factory.workspace.branches import BranchConvention, BranchPlan
 from code_factory.workspace.git import GitError, auth_env
 from code_factory.workspace.manager import WorkspaceManager
 
@@ -108,17 +111,41 @@ class FakeGitRunner:
         sha: str = "a" * 40,
         error: GitError | None = None,
         on_clone: Callable[[CancellationController | None], None] | None = None,
+        remote_default: str = "main",
+        remote_heads: tuple[str, ...] = ("main",),
+        push_error: GitError | None = None,
     ) -> None:
         self.sha = sha
         self.error = error
         self.on_clone = on_clone
+        self.remote_default = remote_default
+        self.remote_heads = tuple(remote_heads)
+        self.push_error = push_error
         self.clones: list[SimpleNamespace] = []
         self.tokens: list[str] = []
         self.last_env: dict[str, str] = {}
+        self.current_branch_name = remote_default
+        self.pushes: list[str] = []
+        self.fetches: list[str] = []
+        self.checkouts: list[str] = []
 
     def auth_env(self, token: str) -> dict[str, str]:
         self.tokens.append(token)
         return auth_env(token)
+
+    def ls_remote(
+        self,
+        clone_url: str,
+        *,
+        env_overrides: dict[str, str] | None = None,
+        cancellation: CancellationController | None = None,
+    ) -> str:
+        lines = [
+            f"ref: refs/heads/{self.remote_default}\tHEAD",
+            f"{'0' * 40}\tHEAD",
+        ]
+        lines.extend(f"{'0' * 40}\trefs/heads/{head}" for head in self.remote_heads)
+        return "\n".join(lines) + "\n"
 
     def clone(
         self,
@@ -138,6 +165,7 @@ class FakeGitRunner:
             )
         )
         self.last_env = dict(env_overrides or {})
+        self.current_branch_name = branch
         if self.on_clone is not None:
             self.on_clone(cancellation)
         if self.error is not None:
@@ -145,8 +173,95 @@ class FakeGitRunner:
         destination.mkdir(parents=True, exist_ok=True)
         (destination / ".git").mkdir(exist_ok=True)
 
+    def current_branch(self, destination: Path) -> str:
+        return self.current_branch_name
+
+    def push_create_branch(
+        self,
+        *,
+        destination: Path,
+        branch: str,
+        env_overrides: dict[str, str] | None = None,
+        cancellation: CancellationController | None = None,
+    ) -> None:
+        self.pushes.append(branch)
+        if self.push_error is not None:
+            raise self.push_error
+        self.remote_heads = tuple(sorted(set(self.remote_heads) | {branch}))
+
+    def fetch_branch(
+        self,
+        *,
+        destination: Path,
+        branch: str,
+        env_overrides: dict[str, str] | None = None,
+        cancellation: CancellationController | None = None,
+    ) -> None:
+        self.fetches.append(branch)
+
+    def checkout_tracking_branch(
+        self,
+        *,
+        destination: Path,
+        branch: str,
+        env_overrides: dict[str, str] | None = None,
+        cancellation: CancellationController | None = None,
+    ) -> None:
+        self.checkouts.append(branch)
+        self.current_branch_name = branch
+
     def head_sha(self, destination: Path) -> str:
         return self.sha
+
+
+class FakeBranchSelector:
+    """Return a fixed or caller-derived branch plan."""
+
+    def __init__(
+        self,
+        *,
+        default_branch: str = "main",
+        task_branch: str | None = None,
+        task_exists: bool = True,
+        error: Exception | None = None,
+        convention: BranchConvention | None = None,
+    ) -> None:
+        self.default_branch = default_branch
+        self.task_branch = task_branch
+        self.task_exists = task_exists
+        self.error = error
+        self.convention = convention or BranchConvention("feature/", "key-first", True, "default")
+        self.calls: list[SimpleNamespace] = []
+
+    def resolve(
+        self,
+        *,
+        clone_url: str,
+        token: str | None,
+        issue_key: str,
+        summary: str | None,
+        explicit_branch: str | None = None,
+        cancellation: CancellationController | None = None,
+    ) -> BranchPlan:
+        self.calls.append(
+            SimpleNamespace(
+                clone_url=clone_url,
+                token=token,
+                issue_key=issue_key,
+                summary=summary,
+                explicit_branch=explicit_branch,
+            )
+        )
+        if self.error is not None:
+            raise self.error
+        task = explicit_branch or self.task_branch or f"feature/{issue_key}"
+        return BranchPlan(
+            default_branch=self.default_branch,
+            task_branch=task,
+            task_exists=self.task_exists,
+            convention=self.convention,
+            matched_existing=self.task_exists,
+        )
 
 
 class FakeCredentialProvider:
@@ -174,6 +289,8 @@ class ExecutionHarness:
     manager: ExecutionManager
     git: FakeGitRunner
     clock: FakeClock
+    branch_selector: FakeBranchSelector
+    init_service: InitService
 
 
 def build_execution_harness(
@@ -182,6 +299,8 @@ def build_execution_harness(
     git: FakeGitRunner | None = None,
     clock: FakeClock | None = None,
     retention_days: int = 14,
+    branch_selector: FakeBranchSelector | None = None,
+    init_service: InitService | None = None,
 ) -> ExecutionHarness:
     storage = JsonFileStorage(tmp_path / "storage")
     runner = git or FakeGitRunner()
@@ -195,6 +314,8 @@ def build_execution_harness(
         retention_days=retention_days,
         now=test_clock,
     )
+    selector = branch_selector or FakeBranchSelector()
+    init = init_service or InitService(JsonInitStore(storage), now=test_clock)
     worker = WorkerGuard(
         WorkerLock(tmp_path / "storage" / "locks" / "worker.lock"),
         WorkerClaimStore(storage),
@@ -204,6 +325,8 @@ def build_execution_harness(
         history=history,
         workspace=workspace,
         worker=worker,
+        branch_selector=selector,  # type: ignore[arg-type]
+        init_service=init,
         clone_base_url="https://github.com",
         now=test_clock,
     )
@@ -216,6 +339,8 @@ def build_execution_harness(
         manager=manager,
         git=runner,
         clock=test_clock,
+        branch_selector=selector,
+        init_service=init,
     )
 
 
@@ -253,6 +378,7 @@ def launch_execution(
     repo_owner: str = "org",
     repo_name: str = "repo",
     branch: str | None = None,
+    summary: str | None = None,
     token: str = "fake-github-token",
 ) -> ExecutionRecord:
     return harness.manager.launch(
@@ -260,7 +386,8 @@ def launch_execution(
         jira_issue_key=issue,
         repository_owner=repo_owner,
         repository_name=repo_name,
-        source_branch=branch or f"feature/{issue}",
+        source_branch=branch,
+        jira_issue_summary=summary,
         github_token=token,
     )
 

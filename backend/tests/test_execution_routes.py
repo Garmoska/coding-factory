@@ -88,7 +88,9 @@ def test_launch_status_history_and_cancel(execution_app) -> None:
     body = launched.json()
     execution_id = body["execution_id"]
     assert body["status"] == "Running"
-    assert body["phase"] == "workspace_ready"
+    assert body["phase"] == "ticket_execution_ready"
+    assert body["task_branch"] == "feature/ABC-1"
+    assert body["init_status"] == "completed"
     assert body["base_commit_sha"] == "a" * 40
     assert "fake-github-token" not in launched.text
 
@@ -108,7 +110,19 @@ def test_launch_status_history_and_cancel(execution_app) -> None:
     history = client.get(f"/api/executions/{execution_id}/history")
     assert history.status_code == 200
     event_types = {event["event_type"] for event in history.json()["events"]}
-    assert {"execution_created", "workspace_provisioned"} <= event_types
+    assert {
+        "execution_created",
+        "branch_selected",
+        "workspace_provisioned",
+        "init_started",
+        "init_completed",
+    } <= event_types
+
+    init = client.get(f"/api/executions/{execution_id}/init")
+    assert init.status_code == 200, init.text
+    assert init.json()["execution_id"] == execution_id
+    assert init.json()["status"] == "completed"
+    assert init.json()["profile_last_updated"] is not None
 
     cancelled = client.post(
         f"/api/executions/{execution_id}/cancel",
@@ -157,6 +171,9 @@ def test_cross_user_execution_access_is_denied(execution_app) -> None:
 
     detail = client.get(f"/api/executions/{bob_record.execution_id}")
     assert detail.status_code == 404
+
+    init = client.get(f"/api/executions/{bob_record.execution_id}/init")
+    assert init.status_code == 404
 
     cancelled = client.post(
         f"/api/executions/{bob_record.execution_id}/cancel",

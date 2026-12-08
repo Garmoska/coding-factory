@@ -42,7 +42,10 @@ class ExecutionPhase(StrEnum):
     """
 
     PROVISIONING = "provisioning"
+    BRANCH_SELECTED = "branch_selected"
     WORKSPACE_READY = "workspace_ready"
+    INIT = "init"
+    TICKET_EXECUTION_READY = "ticket_execution_ready"
 
 
 ISSUE_KEY_PATTERN = re.compile(r"^[A-Z][A-Z0-9_]{0,63}-\d{1,9}$")
@@ -151,6 +154,12 @@ class ExecutionRecord:
     last_used_at: datetime
     base_commit_sha: str | None = None
     workspace_path: str | None = None
+    default_branch: str | None = None
+    task_branch: str | None = None
+    base_branch: str | None = None
+    branch_created: bool = False
+    init_id: str | None = None
+    init_status: str | None = None
     error: dict[str, Any] | None = None
     diagnostics: list[str] = field(default_factory=list)
     schema_version: int = SCHEMA_VERSION
@@ -209,6 +218,12 @@ class ExecutionRecord:
             "finished_at": as_iso(self.finished_at) if self.finished_at else None,
             "last_used_at": as_iso(self.last_used_at),
             "workspace_path": self.workspace_path,
+            "default_branch": self.default_branch,
+            "task_branch": self.task_branch,
+            "base_branch": self.base_branch,
+            "branch_created": self.branch_created,
+            "init_id": self.init_id,
+            "init_status": self.init_status,
             "error": self.error,
             "diagnostics": list(self.diagnostics),
         }
@@ -238,6 +253,12 @@ class ExecutionRecord:
                 last_used_at=parse_iso(raw["last_used_at"]),
                 base_commit_sha=raw.get("base_commit_sha"),
                 workspace_path=raw.get("workspace_path"),
+                default_branch=raw.get("default_branch"),
+                task_branch=raw.get("task_branch"),
+                base_branch=raw.get("base_branch"),
+                branch_created=bool(raw.get("branch_created", False)),
+                init_id=raw.get("init_id"),
+                init_status=raw.get("init_status"),
                 error=raw.get("error"),
                 diagnostics=[str(item) for item in (raw.get("diagnostics") or [])],
                 schema_version=schema_version,
@@ -263,6 +284,12 @@ class ExecutionRecord:
             "finished_at": as_iso(self.finished_at) if self.finished_at else None,
             "last_used_at": as_iso(self.last_used_at),
             "workspace_path": self.workspace_path,
+            "default_branch": self.default_branch,
+            "task_branch": self.task_branch,
+            "base_branch": self.base_branch,
+            "branch_created": self.branch_created,
+            "init_id": self.init_id,
+            "init_status": self.init_status,
             "error": self.error,
             "diagnostics": list(self.diagnostics),
         }
@@ -305,10 +332,16 @@ def validate_launch_input(
     jira_issue_key: str,
     repository_owner: str,
     repository_name: str,
-    source_branch: str,
+    source_branch: str | None = None,
 ) -> None:
-    """Validate launch input before any Execution record is created."""
+    """Validate launch input before any Execution record is created.
+
+    ``source_branch`` is optional: Phase 5 derives the task branch from the
+    Jira issue and repository conventions, but an explicit operator override is
+    still validated when supplied.
+    """
     validate_issue_key(jira_issue_key)
     validate_repository_component(repository_owner, label="owner")
     validate_repository_component(repository_name, label="name")
-    validate_source_branch(source_branch)
+    if source_branch is not None:
+        validate_source_branch(source_branch)

@@ -29,7 +29,10 @@ class RepositoryRequest(BaseModel):
 class LaunchRequest(BaseModel):
     jira_issue_key: str = Field(min_length=1, max_length=80)
     repository: RepositoryRequest
-    source_branch: str = Field(min_length=1, max_length=255)
+    # Optional explicit operator override; normal clients omit it and let
+    # Code Factory derive the task branch from the Jira issue and conventions.
+    source_branch: str | None = Field(default=None, max_length=255)
+    jira_issue_summary: str | None = Field(default=None, max_length=500)
 
 
 def _fail(exc: ExecutionServiceError) -> NoReturn:
@@ -88,6 +91,7 @@ async def launch_execution(request: Request, body: LaunchRequest) -> dict[str, o
             repository_owner=body.repository.owner,
             repository_name=body.repository.name,
             source_branch=body.source_branch,
+            jira_issue_summary=body.jira_issue_summary,
             github_token=token,
         )
     except InvalidLaunchRequest as exc:
@@ -126,6 +130,17 @@ def get_execution_history(request: Request, execution_id: str) -> dict[str, obje
     except ExecutionServiceError as exc:
         _fail(exc)
     return {"execution": record.to_public_dict(), "events": events}
+
+
+@router.get("/executions/{execution_id}/init")
+def get_execution_init(request: Request, execution_id: str) -> dict[str, object]:
+    """Return the separate INIT operation status/result for an owned Execution."""
+    _, session = require_session(request)
+    try:
+        init_record = _manager(request).init_for_user(session.user_key, execution_id)
+    except ExecutionServiceError as exc:
+        _fail(exc)
+    return init_record.to_public_dict()
 
 
 @router.post("/executions/{execution_id}/cancel")

@@ -1,71 +1,57 @@
-# Phase 4 Handover — LLM Provider, Tool Registry, and Agent Runtime Foundation
+# Phase 5 Handover — Project Intelligence and INIT
 
-**Phase:** 4 — LLM Provider, Tool Registry, and Agent Runtime Foundation
+**Phase:** 5 — Project Intelligence and INIT
 **Date:** 2026-12-08
 **Branch:** `create-initial-code`
-**Base commit:** `b188dd5` ("phase 3 completion")
-**Phase 4 commit:** none (working tree uncommitted; no commit was explicitly authorized)
-**Authority:** `ai-specs/CODE_FACTORY_MASTER_ARCHITECTURE.md` and
-`ai-specs/PHASE_4_LLM_TOOL_RUNTIME.md`
+**Base commit:** `bcde1cf` ("phase 4 completed")
+**Phase 5 commit:** none (working tree uncommitted; no commit was explicitly
+authorized)
+**Authority:** `ai-specs/CODE_FACTORY_MASTER_ARCHITECTURE.md` §8–§9 and
+`ai-specs/PHASE_5_PROJECT_PROFILE_INIT.md`
 
 ## Status
 
-Phase 4 is complete and locally verified. The user approved a full live
-capability probe; it succeeded against the configured DeepSeek endpoint. No
-Jira, GitHub, or Git mutation was performed. The full engineering agent workflow
-is not implemented, Phase 5 has not started, and production agent role
-definitions remain Phase 7 work.
+Phase 5 is complete and locally verified. A launch now discovers the actual
+default branch, selects or creates the task branch, provisions the fresh
+Workspace on that branch, and runs INIT before the Ticket Execution handoff.
+INIT has its own persisted status/result and never creates a commit. The
+backend suite passes 315 tests, including 6 real isolated local-Git integration
+tests. No live GitHub, Jira, GitHub API, or LLM call was made. Phase 6 has not
+started.
 
 Detailed design, decisions, and evidence are in
-`PHASE_4_IMPLEMENTATION_REPORT.md`.
+`PHASE_5_IMPLEMENTATION_REPORT.md`.
 
 ## Delivered
 
-- **Capability check:** reachability, native Tool Calling, JSON Schema
-  arguments, structured tool calls, multiple calls, tool-result follow-up, and a
-  safe end-to-end sample using registry-supplied no-op tools.
-- **System readiness:** persisted at `system/llm_readiness.json`, refreshed in
-  the background, never stored in `CODE_FACTORY.md`; honest `ok` /
-  `unavailable` / `unknown` / `not_configured`.
-- **Honest launch gate:** `409 llm_unavailable` for new Executions until
-  readiness is `ok`; server, UI, history, and cancellation remain usable.
-- **Tool Registry:** per-agent allowlists, Draft 2020-12 JSON Schema validation,
-  execution-context checks, timeouts, redaction, bounded results, and audit-safe
-  errors.
-- **Coarse agent tools:** `list_files`, `read_file`, `search_text`,
-  `write_file`, and allowlisted `run_command` (no shell, empty default
-  allowlist, minimal environment, cancellation).
-- **System Operations boundary:** Worker/lifecycle, Workspace, secrets, Git
-  commit/push, Jira publication/transitions, and privileged persistence can
-  never be registered or called as agent tools.
-- **Agent Registry:** loads only `.claude/agents/*.md`; schema v1 requires
-  `name` and `description`; omitted tools mean no tools; model must be
-  inherit/configured; invalid definitions are reported without blocking startup.
-- **Runtime foundation:** sequential-only, explicit artifact context, validated
-  JSON envelope, bounded tool loop, max 5 attempts with 2/4/8/16-second delays,
-  no retry for permanent auth/config errors, and minimal persistence of final
-  result/error only.
-- 69 new tests (261 total, all passing), three handover documents, and a
-  reproducible live-probe script.
-
-## Live capability evidence
-
-```powershell
-cd backend
-uv run python scripts/llm_capability_probe.py
-```
-
-Result on 2026-12-08T13:55:19Z: `status: ok`; all seven checks `ok`
-(reachability, tool calling, JSON Schema arguments, structured tool calls,
-multiple tool calls, tool-result follow-up, safe end-to-end sample). Endpoint
-`https://api.deepseek.com/chat/completions`; configured model `deepseek-chat`;
-provider-reported model `deepseek-flash`. The fixed probe text contained no
-repository, Jira, GitHub, user, or credential data. Full output is in
-`docs/LLM_CAPABILITY_EVIDENCE.md`.
-
-A startup smoke through `create_app`/`TestClient` completed the background
-check, persisted readiness, and reported `execution_launch: enabled` while
-`/api/health` remained available.
+- **Default branch discovery:** `git ls-remote --symref`; `main`/`develop` are
+  never assumed.
+- **Branch convention and naming:** existing heads determine the prefix/key
+  shape; documented default `feature/<JIRA-KEY>-<slug>`; existing key-bearing
+  branches are reused; ambiguous cases fail instead of guessing.
+- **Create-only task branch:** when absent, the default branch is cloned and the
+  task branch is created with
+  `git push --force-with-lease=refs/heads/<task>: ...`. A race re-queries the
+  remote, fetches, and checks out the branch that already exists. Existing
+  branches are never moved, merged, or rebased.
+- **INIT:** root `CODE_FACTORY.md`; freshness only from `Last Updated` (>14
+  calendar days stale; 14 fresh); missing/invalid/future dates regenerate; full
+  regeneration; format validation; atomic write; no commit.
+- **Separate INIT operation:** `not_required` / `running` / `completed` /
+  `failed` / `cancelled`, persisted under
+  `storage/init/<owner_hash>/<execution_id>.json` and exposed at
+  `GET /api/executions/{id}/init`.
+- **Failure behavior:** INIT failure fails the Execution with `init_failed`,
+  releases the Worker, preserves the Workspace and diagnostics, and does not
+  start the Ticket Execution. Retry is a new Execution with a fresh clone.
+- **Handoff:** the same Workspace path and task branch proceed to
+  `ticket_execution_ready`; Phase 6 continues from there.
+- **API:** `source_branch` is now optional (explicit override);
+  `jira_issue_summary` supplies the slug. Execution responses add
+  `default_branch`, `task_branch`, `base_branch`, `branch_created`, `init_id`,
+  and `init_status`.
+- **Windows long paths:** `-c core.longpaths=true` is applied to every Git
+  invocation, not only clone.
 
 ## Exact commands and actual results
 
@@ -75,149 +61,127 @@ uv run ruff check src tests scripts
 # All checks passed!
 
 uv run ruff format --check src tests
-# 104 files already formatted
+# 113 files already formatted
+
+uv run pytest -o addopts="" --tb=short -q tests/test_branch_selection.py tests/test_project_profile.py tests/test_phase5_integration.py
+# 53 passed in 7.61s
 
 uv run pytest -o addopts="" --tb=short -q
-# 261 passed in 14.13s
+# 315 passed in 24.86s
 ```
 
-Targeted commands used during development (all passed):
+Frontend baseline (unchanged by this phase):
 
 ```powershell
-uv run pytest -o addopts="" tests/test_llm_capability.py -q       # 9 passed
-uv run pytest -o addopts="" tests/test_llm_readiness.py -q        # 8 passed
-uv run pytest -o addopts="" tests/test_tool_registry.py -q        # 11 passed
-uv run pytest -o addopts="" tests/test_builtin_tools.py -q        # 8 passed
-uv run pytest -o addopts="" tests/test_agent_registry.py -q       # 12 passed
-uv run pytest -o addopts="" tests/test_agent_runtime.py -q        # 13 passed
-uv run pytest -o addopts="" tests/test_config_phase4.py -q        # 6 passed
+cd frontend
+npm run lint        # pass
+npm run typecheck   # pass
+npm test -- --run   # 1 file, 2 tests passed
+npm run build       # built successfully
 ```
 
 ## Git diff and changed files
 
-Tracked changes (base `b188dd5`): **17 files changed, 595 insertions, 235
-deletions** (the deletions include replacing the Phase 3 handover), plus **28
-new untracked Phase 4 files** listed below. See `git diff --stat` for the final
-count.
+Tracked changes against base `bcde1cf`: **15 files changed, 1041 insertions, 99
+deletions**. New untracked files: **11** (5 source modules, 3 test files, 2
+format/decision docs, plus this handover and the implementation report in the
+package).
 
 New backend modules:
 
 ```text
-backend/src/code_factory/agents/{__init__,definition,registry}.py
-backend/src/code_factory/tools/{__init__,base,builtin,probes,redaction,registry}.py
-backend/src/code_factory/runtime/{__init__,agent_runtime,context,envelope,store}.py
-backend/src/code_factory/integrations/llm/{capability,readiness}.py
-backend/scripts/llm_capability_probe.py
+backend/src/code_factory/project_profile/{__init__,analyzer,profile,service,store}.py
+backend/src/code_factory/workspace/branches.py
 ```
 
 New tests:
 
 ```text
-backend/tests/{test_llm_capability,test_llm_readiness,test_tool_registry,
-  test_builtin_tools,test_agent_registry,test_agent_runtime,
-  test_config_phase4}.py
+backend/tests/test_branch_selection.py
+backend/tests/test_project_profile.py
+backend/tests/test_phase5_integration.py
 ```
 
 New documents:
 
 ```text
-docs/AGENT_DEFINITION_SCHEMA.md
-docs/TOOL_PERMISSION_MATRIX.md
-docs/LLM_CAPABILITY_EVIDENCE.md
-PHASE_4_IMPLEMENTATION_REPORT.md
+docs/BRANCH_SELECTION.md
+docs/PROJECT_PROFILE_FORMAT.md
+PHASE_5_IMPLEMENTATION_REPORT.md
 ```
 
-Modified: `backend/src/code_factory/core/config.py`, `main.py`,
-`api/routes/{health,integrations,executions}.py`,
-`integrations/llm/__init__.py`, `backend/pyproject.toml`, `backend/uv.lock`,
-`backend/.env.example`, `backend/README.md`, root `README.md`, `CLAUDE.md`,
-and the affected test/fake files.
+Modified: `CLAUDE.md`, `README.md`, `backend/README.md`,
+`api/routes/executions.py`, `execution/{models,naming,service}.py`, `main.py`,
+`workspace/{__init__,git,manager}.py`, and the affected
+`backend/tests/{fakes,test_execution_routes,test_execution_service,test_workspace_manager}.py`.
 
-## Dependency inventory
+## Dependency and configuration inventory
 
-Added direct declarations for `jsonschema>=4.26.0` and `pyyaml>=6.0.4`, both
-already present transitively through `mcp`. No LangChain, queue, database,
-additional service, or infrastructure was added. `uv.lock` was regenerated and
-`uv sync` completed.
-
-## Configuration added (names only)
-
-`CODE_FACTORY_LLM_CAPABILITY_CHECK_ENABLED`,
-`CODE_FACTORY_LLM_READINESS_REFRESH_SECONDS`, `CODE_FACTORY_LLM_CA_BUNDLE`,
-`CODE_FACTORY_AGENTS_ROOT`, `CODE_FACTORY_AGENT_TOOL_TIMEOUT_SECONDS`,
-`CODE_FACTORY_AGENT_TOOL_MAX_RESULT_CHARS`,
-`CODE_FACTORY_AGENT_CONTEXT_MAX_CHARS`,
-`CODE_FACTORY_AGENT_RUNTIME_MAX_TOOL_ROUNDS`,
-`CODE_FACTORY_TOOL_COMMAND_ALLOWLIST`.
-
-Full comments are in `backend/.env.example`.
+No new dependencies and no new configuration keys. New storage:
+`storage/init/<owner_hash>/<execution_id>.json` behind the `InitStore`
+interface.
 
 ## Security notes
 
-- Secrets never appear in readiness state, runtime records, logs, errors, or
-  capability evidence.
-- Tool results, artifacts, instructions, and persisted envelopes are redacted.
-- Workspace confinement blocks absolute paths, `..`, symlink escapes, `.git`,
-  and secret-bearing files.
-- Agents cannot register/call System Operations; probe tools are excluded.
-- The command tool is disabled by default, uses no shell, a minimal
-  environment, and an exact argv-prefix allowlist.
-- Runtime persistence excludes prompts, messages, private reasoning, and tool
-  transcripts.
+- Git credentials stay in the Git configuration environment; never in command
+  arguments, records, diagnostics, logs, or History.
+- Git diagnostics are sanitized before persistence.
+- INIT reads file/directory names and well-known manifests only; no file
+  contents enter the profile.
+- The INIT endpoint enforces Execution ownership.
+- The create-only task push introduces no task changes and cannot move an
+  existing branch. Final task publication remains Phase 9.
 
 ## External verification still required
 
-1. **Live Git/GitHub/Jira mutations:** not performed; unchanged from Phase 3.
-2. **Agent role definitions:** none in the repository until Phase 7; the
-   supplied library was reviewed but not copied as production definitions.
-3. **Runtime workflow:** not invoked by launch; Planner/INIT and role handoffs
-   are later phases.
-4. **Corporate/self-hosted LLM endpoint:** the configurable path and CA bundle
-   are implemented; only the DeepSeek development endpoint was live-tested.
+1. Live GitHub branch discovery/creation/reuse (local bare-repository fixtures
+   only in this phase).
+2. Live Jira title lookup (the caller supplies `jira_issue_summary` in Phase 5).
+3. Planner and agent workflow (Phase 6+; launch stops at
+   `ticket_execution_ready`).
+4. Protected-branch push policy behavior.
+5. Crash recovery of an in-flight INIT record (Execution becomes `Interrupted`;
+   the INIT record may remain `running`).
 
 ## Decisions and known issues
 
-1. **No production agents in Phase 4.** The user confirmed agents belong to a
-   later phase; the registry loads and validates native files, and the empty
-   registry is reported honestly.
-2. **No Phase 4 commit.** The working tree is uncommitted because no commit was
-   explicitly authorized. The ZIP captures the working tree.
-3. **Launch gate is route-level** in Phase 4. Later orchestration phases must
-   also respect readiness before starting agent work.
-4. **Command tool default deny.** Operators must curate the allowlist; an
-   allowlisted command can still print unexpected files.
-5. **Windows script launchers are rejected.**
-6. **Capability probing consumes a few tokens** and can be disabled, in which
-   case readiness stays `unknown` and launches are disabled.
-7. **Provider-reported model may differ** from the configured identifier.
-8. **Integration-read agent tools are not implemented yet**; backend adapters
-   remain available for later phases.
-9. **No stale-state shortening:** persisted readiness is used until the next
-   refresh; disabling the check forces `unknown`.
+1. **Single-clone branch creation:** approved; clone the default branch and
+   create the task branch in the same Workspace.
+2. **Deterministic profile analysis:** approved; structural, not LLM semantic.
+3. **Invalid/future `Last Updated` is stale:** approved.
+4. **`source_branch` optional:** explicit operator override; normal clients
+   derive the branch.
+5. **Ambiguous key-bearing branches fail** rather than guessing.
+6. **No INIT commit:** profile remains uncommitted for the eventual common task
+   commit.
+7. **No live Git/Jira/GitHub/LLM verification.**
+8. **INIT record may remain `running` after a crash;** the Execution becomes
+   `Interrupted`, and retry creates a new INIT record.
 
 ## Acceptance criteria
 
 | Criterion | Result |
 |---|---|
-| LLM availability accurately represented | Yes — live `ok`; honest unavailable/unknown/not_configured paths |
-| Only configured provider called | Yes |
-| DeepSeek defaults + configurable base URL | Yes — live DeepSeek; custom-base URL test |
-| Tool calls validated and permission checked | Yes |
-| System Operations inaccessible to agents | Yes |
-| Agent definitions load from Claude Code files | Yes — loader/schema/tests; role files Phase 7 |
-| Runtime invokes one agent at a time | Yes |
-| Secrets/private reasoning not persisted or sent downstream | Yes |
-| Server usable with LLM unavailable | Yes — startup non-blocking; launch disabled |
+| Default branch discovered; conventions inspected | Yes |
+| Existing task branch reused; absent branch created from default | Yes |
+| Branch creation race handled; no merge/rebase | Yes |
+| INIT runs in the same fresh Workspace/task branch | Yes |
+| Freshness only from `Last Updated`; >14 days stale | Yes; 14 fresh, 15 stale |
+| Full regeneration and format validation | Yes |
+| Separate INIT status/result; no commit | Yes |
+| INIT failure prevents Ticket Execution | Yes |
+| Same Workspace handoff | Yes |
+| Isolated local Git fixtures and deterministic tests | Yes |
 
 ## Handover package
 
-`PHASE_4_HANDOVER.zip` contains this handover, the Phase 4 implementation
-report, `docs/`, the updated root/backend documentation and `CLAUDE.md`, the
+`PHASE_5_HANDOVER.zip` contains this handover, the implementation report,
+`docs/`, the updated root/backend documentation and `CLAUDE.md`, the
 `backend/` source/tests/scripts/config (including `uv.lock` and
 `.env.example`), the unchanged `frontend/` source/config, `.github/`, and
 `ai-specs/`. It excludes `.git`, `.idea`, `.venv`, `.env`, `node_modules`,
 `dist`, `var`, caches, bytecode, logs, and all ZIP archives. No secrets or live
 credentials are included.
 
-**Stop here. Phase 5 must not begin until this handover is reviewed and
+**Stop here. Phase 6 must not begin until this handover is reviewed and
 approved.**
