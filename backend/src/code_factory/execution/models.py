@@ -48,6 +48,8 @@ class ExecutionPhase(StrEnum):
     TICKET_EXECUTION_READY = "ticket_execution_ready"
     PLANNING = "planning"
     PLAN_READY = "plan_ready"
+    AGENT_WORKFLOW = "agent_workflow"
+    COMPLETED = "completed"
 
 
 ISSUE_KEY_PATTERN = re.compile(r"^[A-Z][A-Z0-9_]{0,63}-\d{1,9}$")

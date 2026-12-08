@@ -24,7 +24,9 @@ from code_factory.tools.builtin import (
     RunCommandTool,
     SearchTextTool,
     WriteFileTool,
+    WriteTestFileTool,
     default_agent_tools,
+    is_test_path,
 )
 
 
@@ -165,6 +167,39 @@ async def test_command_timeout_and_cancellation(repo: Path) -> None:
         )
 
 
+async def test_write_test_file_allows_only_test_code(repo: Path) -> None:
+    tool = WriteTestFileTool()
+
+    for relative in (
+        "tests/test_app.py",
+        "src/__tests__/App.test.ts",
+        "spec/models/user_spec.rb",
+        "test_api.py",
+        "src/app_test.py",
+    ):
+        assert is_test_path(relative), relative
+        result = await tool.execute(
+            {"path": relative, "content": "test code\n"},
+            context(repo),
+        )
+        assert "bytes_written" in result.content
+        assert (repo / relative).is_file()
+
+    for relative in (
+        "src/app.py",
+        "README.md",
+        "pyproject.toml",
+        "CODE_FACTORY.md",
+        "tests/../src/escape.py",
+    ):
+        assert not is_test_path(relative), relative
+        with pytest.raises(ToolExecutionError):
+            await tool.execute(
+                {"path": relative, "content": "not test code\n"},
+                context(repo),
+            )
+
+
 def test_default_tool_set_has_coarse_agent_tools() -> None:
     names = {tool.spec.name for tool in default_agent_tools()}
     assert names == {
@@ -172,5 +207,6 @@ def test_default_tool_set_has_coarse_agent_tools() -> None:
         "read_file",
         "search_text",
         "write_file",
+        "write_test_file",
         "run_command",
     }

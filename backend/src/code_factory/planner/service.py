@@ -20,6 +20,7 @@ from typing import Any
 
 from ..agents.definition import AgentDefinition
 from ..agents.registry import AgentRegistry
+from ..agents.roles import is_supported_role
 from ..execution.cancellation import CancellationController
 from ..execution.models import utc_now
 from ..integrations.llm.base import (
@@ -66,6 +67,10 @@ PLANNER_CONTRACT = """Runtime planning contract:
   runtime:repository, runtime:execution_context, or an earlier agent's output.
 - Every agent declares at least one output. JSON outputs declare a Draft
   2020-12 schema; Markdown outputs do not.
+- When both are planned, Analyst and Codebase Analyst precede Developer,
+  Developer precedes Tester/E2E Tester/Reviewer, and Tester precedes Reviewer.
+  If Reviewer and Developer are both planned, the Reviewer must allow a handoff
+  to the Developer for the Review-Fix cycle.
 - The plan declares at least one blocking quality gate and at least one
   task-specific stop condition.
 - Retry policies use max_attempts 1-5 and the corresponding 2/4/8/16-second
@@ -256,6 +261,7 @@ class PlannerService:
             }
             for agent in self._registry.list()
             if agent.agent_id.casefold() != planner.agent_id.casefold()
+            and is_supported_role(agent.agent_id)
         ]
         if not catalog:
             raise PlanningError(

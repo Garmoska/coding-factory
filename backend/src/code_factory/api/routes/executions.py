@@ -154,6 +154,17 @@ def get_execution_plan(request: Request, execution_id: str) -> dict[str, object]
     return plan.to_public_dict()
 
 
+@router.get("/executions/{execution_id}/workflow")
+def get_execution_workflow(request: Request, execution_id: str) -> dict[str, object]:
+    """Return the engineering workflow result for an owned Execution."""
+    _, session = require_session(request)
+    try:
+        workflow = _manager(request).workflow_for_user(session.user_key, execution_id)
+    except ExecutionServiceError as exc:
+        _fail(exc)
+    return workflow.to_public_dict()
+
+
 @router.post("/executions/{execution_id}/cancel")
 def cancel_execution(request: Request, execution_id: str) -> dict[str, object]:
     settings = request.app.state.settings

@@ -37,6 +37,13 @@ from code_factory.planner.store import PlanRecord
 from code_factory.project_profile.service import InitService
 from code_factory.project_profile.store import JsonInitStore
 from code_factory.storage.filesystem import JsonFileStorage
+from code_factory.workflow.contracts import safe_findings
+from code_factory.workflow.service import (
+    WorkflowContext,
+    WorkflowResult,
+    WorkflowStage,
+)
+from code_factory.workflow.store import WorkflowRecord, WorkflowStageRecord
 from code_factory.workspace.branches import BranchConvention, BranchPlan
 from code_factory.workspace.git import GitError, auth_env
 from code_factory.workspace.manager import WorkspaceManager
@@ -393,6 +400,114 @@ class FakePlannerService:
         }
 
 
+class FakeAgentWorkflow:
+    """Return a configured workflow result without invoking agents."""
+
+    def __init__(
+        self,
+        *,
+        status: str = "completed",
+        error: dict[str, Any] | None = None,
+        stages: list[WorkflowStage] | None = None,
+        blocking_findings: list[dict[str, Any]] | None = None,
+        review_rounds: int = 1,
+        plan_revision: int = 1,
+        run_error: Exception | None = None,
+        records: dict[tuple[str, str], WorkflowRecord] | None = None,
+        store_record: bool = False,
+    ) -> None:
+        self.status = status
+        self.error = error
+        self.plan_revision = plan_revision
+        self.store_record = store_record
+        self.stages = stages or [
+            WorkflowStage(
+                agent_id="ANALYST_AGENT",
+                order=1,
+                run_id="a" * 32,
+                status="completed",
+                summary="Analysis complete.",
+                report_markdown="## Analysis\nComplete.",
+                structured_result={"role": "analyst"},
+            )
+        ]
+        self.blocking_findings = safe_findings(blocking_findings or [])
+        self.review_rounds = review_rounds
+        self.run_error = run_error
+        self.records = records or {}
+        self.calls: list[SimpleNamespace] = []
+
+    async def run(
+        self,
+        context: WorkflowContext,
+        *,
+        plan: PlanRecord,
+        request_revision=None,
+    ) -> WorkflowResult:
+        self.calls.append(
+            SimpleNamespace(
+                context=context,
+                plan=plan,
+                request_revision=request_revision,
+            )
+        )
+        if self.run_error is not None:
+            raise self.run_error
+        if self.store_record:
+            self.records[(context.owner_key, context.execution_id)] = make_workflow_record(
+                execution_id=context.execution_id,
+                owner=context.owner_key,
+                status=self.status,
+            )
+        return WorkflowResult(
+            status=self.status,
+            workflow_id="fake-workflow",
+            stages=tuple(self.stages),
+            review_rounds=self.review_rounds,
+            plan=dict(plan.plan),
+            plan_revision=self.plan_revision or plan.revision,
+            blocking_findings=tuple(self.blocking_findings),
+            error=self.error,
+        )
+
+    def get(self, *, user_key: str, execution_id: str) -> WorkflowRecord | None:
+        return self.records.get((user_key, execution_id))
+
+
+def make_workflow_record(
+    *,
+    execution_id: str,
+    owner: str = "alice",
+    status: str = "completed",
+    plan_id: str = "plan-1",
+    stages: list[WorkflowStageRecord] | None = None,
+) -> WorkflowRecord:
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    return WorkflowRecord(
+        workflow_id="fake-workflow",
+        execution_id=execution_id,
+        owner_key=owner,
+        plan_id=plan_id,
+        plan_revision=1,
+        status=status,
+        started_at=now,
+        finished_at=now,
+        review_rounds=1,
+        stages=stages
+        or [
+            WorkflowStageRecord(
+                agent_id="ANALYST_AGENT",
+                order=1,
+                run_id="a" * 32,
+                status="completed",
+                summary="Analysis complete.",
+                report_markdown="## Analysis\nComplete.",
+                structured_result={"role": "analyst"},
+            )
+        ],
+    )
+
+
 @dataclass
 class ExecutionHarness:
     storage: JsonFileStorage
@@ -406,6 +521,7 @@ class ExecutionHarness:
     branch_selector: FakeBranchSelector
     init_service: InitService
     planner: FakePlannerService
+    agent_workflow: FakeAgentWorkflow | None
 
 
 def build_execution_harness(
@@ -417,6 +533,7 @@ def build_execution_harness(
     branch_selector: FakeBranchSelector | None = None,
     init_service: InitService | None = None,
     planner_service: FakePlannerService | None = None,
+    agent_workflow: FakeAgentWorkflow | None = None,
 ) -> ExecutionHarness:
     storage = JsonFileStorage(tmp_path / "storage")
     runner = git or FakeGitRunner()
@@ -446,6 +563,7 @@ def build_execution_harness(
         init_service=init,
         planner_service=planner,  # type: ignore[arg-type]
         clone_base_url="https://github.com",
+        agent_workflow=agent_workflow,  # type: ignore[arg-type]
         now=test_clock,
     )
     return ExecutionHarness(
@@ -460,6 +578,7 @@ def build_execution_harness(
         branch_selector=selector,
         init_service=init,
         planner=planner,
+        agent_workflow=agent_workflow,
     )
 
 

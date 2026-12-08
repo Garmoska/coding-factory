@@ -105,6 +105,8 @@ class Settings(BaseSettings):
     agent_tool_max_result_chars: int = 20000
     agent_context_max_chars: int = 40000
     agent_runtime_max_tool_rounds: int = 8
+    agent_workflow_max_review_attempts: int = 5
+    agent_workflow_max_plan_revisions: int = 2
     planner_context_max_chars: int = 120000
     # Semicolon-separated argv prefixes, e.g. "pytest;ruff check;npm test".
     # Empty disables the command tool.
@@ -142,6 +144,16 @@ class Settings(BaseSettings):
     def _validate_positive_agent_limit(cls, value: int) -> int:
         if value <= 0:
             raise ValueError("Agent limits must be positive.")
+        return value
+
+    @field_validator(
+        "agent_workflow_max_review_attempts",
+        "agent_workflow_max_plan_revisions",
+    )
+    @classmethod
+    def _validate_workflow_limit(cls, value: int) -> int:
+        if not 1 <= value <= 5:
+            raise ValueError("Agent workflow limits must be between 1 and 5.")
         return value
 
     @field_validator("llm_base_url")

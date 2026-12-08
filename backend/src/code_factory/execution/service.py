@@ -16,6 +16,8 @@ from ..planner.service import PlannerContext, PlannerService, PlanningError
 from ..planner.store import PlanRecord
 from ..project_profile.service import InitFailure, InitService
 from ..project_profile.store import InitRecord
+from ..workflow.service import AgentWorkflowService, WorkflowContext, WorkflowResult
+from ..workflow.store import WorkflowRecord
 from ..workspace.branches import BranchPlan, BranchSelectionError, BranchSelector
 from ..workspace.git import build_clone_url
 from ..workspace.manager import WorkspaceManager, WorkspaceProvisionError
@@ -71,6 +73,7 @@ class ExecutionManager:
         init_service: InitService,
         planner_service: PlannerService,
         clone_base_url: str,
+        agent_workflow: AgentWorkflowService | None = None,
         now: Callable[[], datetime] = utc_now,
     ) -> None:
         self._store = store
@@ -81,6 +84,7 @@ class ExecutionManager:
         self._init_service = init_service
         self._planner_service = planner_service
         self._clone_base_url = clone_base_url
+        self._agent_workflow = agent_workflow
         self._now = now
         self._controllers: dict[str, CancellationController] = {}
         self._locks: dict[str, threading.RLock] = {}
@@ -325,7 +329,207 @@ class ExecutionManager:
                 "planner_error",
                 "The Planner failed unexpectedly.",
             )
-        return self._record_plan_ready(execution_id, record, plan)
+        plan_ready = self._record_plan_ready(execution_id, record, plan)
+        if self._agent_workflow is None:
+            return plan_ready
+        return await self._run_agent_workflow(plan_ready, plan)
+
+    async def _run_agent_workflow(
+        self,
+        record: ExecutionRecord,
+        plan: PlanRecord,
+    ) -> ExecutionRecord:
+        """Run the engineering roles after a valid plan is durable."""
+        execution_id = record.execution_id
+        self._start_agent_workflow(execution_id)
+        controller = self._controller_for(execution_id)
+        context = WorkflowContext(
+            execution_id=execution_id,
+            owner_key=record.owner.user_key,
+            jira_issue_key=record.jira_issue_key,
+            jira_issue_summary=record.jira_issue_summary,
+            repository_full_name=record.repository.full_name,
+            task_branch=record.task_branch or "",
+            default_branch=record.default_branch,
+            base_commit_sha=record.base_commit_sha,
+            workspace_path=Path(record.workspace_path or ""),
+            cancellation=controller,
+        )
+
+        async def request_revision(requester_agent_id: str, reason: str) -> PlanRecord:
+            return await self.request_plan_revision(
+                user_key=record.owner.user_key,
+                execution_id=execution_id,
+                requester_agent_id=requester_agent_id,
+                reason=reason,
+            )
+
+        try:
+            result = await self._agent_workflow.run(
+                context,
+                plan=plan,
+                request_revision=request_revision,
+            )
+        except Exception:
+            logger.exception(
+                "agent_workflow_error",
+                extra={"context": {"execution_id": execution_id}},
+            )
+            self._unexpected_after_start(
+                execution_id,
+                controller,
+                "agent_workflow_error",
+                "The agent workflow failed unexpectedly.",
+            )
+        return self._record_workflow_result(execution_id, record, result)
+
+    def _start_agent_workflow(self, execution_id: str) -> None:
+        with self._lock_for(execution_id):
+            current = self._store.get(execution_id)
+            if current is None or current.status is not ExecutionStatus.RUNNING:
+                self._release_for(execution_id)
+                raise ExecutionServiceError(
+                    "The Execution was cancelled before the agent workflow started.",
+                    code="execution_cancelled",
+                    status_code=409,
+                    details={"execution_id": execution_id},
+                )
+            current.update_phase(ExecutionPhase.AGENT_WORKFLOW.value, at=self._now())
+            self._store.save(current)
+            self._append_history(
+                current,
+                "agent_workflow_started",
+                at=current.last_used_at,
+                details={},
+            )
+        self._update_worker_phase(execution_id, ExecutionPhase.AGENT_WORKFLOW.value)
+
+    def _record_workflow_result(
+        self,
+        execution_id: str,
+        fallback: ExecutionRecord,
+        result: WorkflowResult,
+    ) -> ExecutionRecord:
+        current = fallback
+        try:
+            with self._lock_for(execution_id):
+                current = self._load_or_record(execution_id, fallback)
+                for stage in result.stages:
+                    self._append_history(
+                        current,
+                        "agent_stage_completed",
+                        at=self._now(),
+                        details={
+                            "agent_id": stage.agent_id,
+                            "order": stage.order,
+                            "run_id": stage.run_id,
+                            "status": stage.status,
+                            "summary": stage.summary[:500],
+                            "review_verdict": stage.review_verdict,
+                            "tests_passed": stage.tests_passed,
+                            "review_round": stage.review_round,
+                            "plan_revision": stage.plan_revision,
+                            "requested_plan_revision": stage.requested_plan_revision,
+                        },
+                    )
+
+                if current.status is not ExecutionStatus.RUNNING:
+                    if current.status is ExecutionStatus.CANCELLED:
+                        raise ExecutionServiceError(
+                            "The Execution was cancelled.",
+                            code="execution_cancelled",
+                            status_code=409,
+                            details={"execution_id": execution_id},
+                        )
+                    return current
+
+                if result.status == "completed":
+                    current.plan_revision = result.plan_revision
+                    current.update_phase(ExecutionPhase.COMPLETED.value, at=self._now())
+                    current.transition(ExecutionStatus.COMPLETED, at=self._now())
+                    self._store.save(current)
+                    self._append_history(
+                        current,
+                        "agent_workflow_completed",
+                        at=current.last_used_at,
+                        details={
+                            "stages": len(result.stages),
+                            "review_rounds": result.review_rounds,
+                        },
+                    )
+                elif result.status == "cancelled":
+                    current.transition(
+                        ExecutionStatus.CANCELLED,
+                        at=self._now(),
+                        error={
+                            "code": "cancelled",
+                            "message": "Cancelled by the user.",
+                        },
+                    )
+                    self._store.save(current)
+                    self._append_history(
+                        current,
+                        "status_changed",
+                        at=current.last_used_at,
+                        details={"error_code": "cancelled"},
+                    )
+                else:
+                    error = result.error or {
+                        "code": "agent_workflow_failed",
+                        "message": "The agent workflow failed.",
+                    }
+                    current.transition(
+                        ExecutionStatus.FAILED,
+                        at=self._now(),
+                        error={
+                            "code": str(error.get("code", "agent_workflow_failed")),
+                            "message": str(error.get("message", "The agent workflow failed.")),
+                        },
+                    )
+                    current.diagnostics = self._workflow_diagnostics(result)
+                    self._store.save(current)
+                    self._append_history(
+                        current,
+                        "status_changed",
+                        at=current.last_used_at,
+                        details={"error_code": current.error["code"]},
+                    )
+        finally:
+            self._release_for(execution_id)
+
+        if result.status == "completed":
+            return current
+        if result.status == "cancelled":
+            raise ExecutionServiceError(
+                "The Execution was cancelled.",
+                code="execution_cancelled",
+                status_code=409,
+                details={"execution_id": execution_id},
+            )
+        error = result.error or {
+            "code": "agent_workflow_failed",
+            "message": "The agent workflow failed.",
+        }
+        raise ExecutionServiceError(
+            str(error.get("message", "The agent workflow failed.")),
+            code=str(error.get("code", "agent_workflow_failed")),
+            status_code=500,
+            details={
+                "execution_id": execution_id,
+                "blocking_findings": [dict(finding) for finding in result.blocking_findings[:10]],
+            },
+        )
+
+    @staticmethod
+    def _workflow_diagnostics(result: WorkflowResult) -> list[str]:
+        diagnostics: list[str] = []
+        for finding in result.blocking_findings[:10]:
+            issue = str(finding.get("issue") or finding.get("summary") or "blocking finding")[:300]
+            location = finding.get("location")
+            diagnostics.append(f"{str(location)[:200]}: {issue}" if location else issue)
+        if not diagnostics and result.error:
+            diagnostics.append(f"{result.error.get('code')}: {result.error.get('message')}"[:500])
+        return diagnostics
 
     def _start_planning(self, execution_id: str) -> None:
         with self._lock_for(execution_id):
@@ -1004,6 +1208,29 @@ class ExecutionManager:
                 details={"execution_id": record.execution_id},
             )
         return plan
+
+    def workflow_for_user(self, user_key: str, execution_id: str) -> WorkflowRecord:
+        """Return the current engineering workflow result for an owned Execution."""
+        record = self.get_for_user(user_key, execution_id)
+        if self._agent_workflow is None:
+            raise ExecutionServiceError(
+                "No agent workflow has run for this Execution.",
+                code="workflow_not_found",
+                status_code=404,
+                details={"execution_id": record.execution_id},
+            )
+        workflow = self._agent_workflow.get(
+            user_key=record.owner.user_key,
+            execution_id=record.execution_id,
+        )
+        if workflow is None:
+            raise ExecutionServiceError(
+                "No agent workflow has run for this Execution.",
+                code="workflow_not_found",
+                status_code=404,
+                details={"execution_id": record.execution_id},
+            )
+        return workflow
 
     def history_for_user(
         self, user_key: str, execution_id: str

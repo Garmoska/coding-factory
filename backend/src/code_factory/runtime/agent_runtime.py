@@ -54,6 +54,14 @@ class AgentRunRequest:
     agent: AgentDefinition
     context: ToolContext
     artifacts: Sequence[ContextArtifact]
+    max_attempts: int = MAX_ATTEMPTS
+    retry_delays: tuple[int, ...] = RETRY_DELAYS_SECONDS
+
+    def __post_init__(self) -> None:
+        if not 1 <= self.max_attempts <= MAX_ATTEMPTS:
+            raise ValueError(f"max_attempts must be between 1 and {MAX_ATTEMPTS}.")
+        if len(self.retry_delays) < self.max_attempts - 1:
+            raise ValueError("retry_delays does not cover max_attempts.")
 
 
 @dataclass(frozen=True)
@@ -149,7 +157,7 @@ class AgentRuntime:
                 retryable=False,
             )
 
-        for attempt in range(1, MAX_ATTEMPTS + 1):
+        for attempt in range(1, request.max_attempts + 1):
             attempts = attempt
             messages = list(base_messages)
             if attempt > 1 and last_error is not None:
@@ -302,8 +310,8 @@ class AgentRuntime:
                     model=model,
                 )
 
-            if attempt < MAX_ATTEMPTS:
-                await self._sleep(RETRY_DELAYS_SECONDS[attempt - 1])
+            if attempt < request.max_attempts:
+                await self._sleep(request.retry_delays[attempt - 1])
 
         error = last_error or {
             "code": "agent_retry_exhausted",

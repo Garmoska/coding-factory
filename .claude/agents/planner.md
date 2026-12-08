@@ -43,6 +43,11 @@ exactly.
   schema only when the result is machine-consumed.
 - Retry policies follow the Runtime's bounded policy: at most 5 attempts with
   the 2/4/8/16-second delays.
+- Role ordering: when both are selected, Codebase Analyst and Analyst precede
+  Developer; Developer precedes Tester, E2E Tester, and Reviewer; Tester
+  precedes Reviewer. If Reviewer and Developer are both selected, include
+  DEVELOPER_AGENT in the Reviewer's allowed handoffs so Runtime can route
+  Review-Fix findings back for correction.
 - Keep the plan minimal and sufficient. Do not add agents merely to mirror a
   generic checklist; select the roles the ticket actually needs.
 - If a later agent requests a revision through Runtime, reconsider the plan and

@@ -19,9 +19,10 @@ Python 3.13 / FastAPI modular monolith.
 | `code_factory/workspace/` | Isolated per-user/Execution Workspace directories, ordinary Git CLI clone abstraction, remote branch discovery/convention selection, create-only task-branch creation with race recovery, credential injection, metadata, and 14-day cleanup eligibility. |
 | `code_factory/project_profile/` | Root `CODE_FACTORY.md` format/freshness rules, deterministic repository analysis, the separate INIT operation/store, and atomic regeneration. |
 | `code_factory/planner/` | Versioned Execution Plan schema, semantic validation, Planner prompt/retry loop, current-plan persistence, and revision. |
-| `code_factory/agents/` | Claude Code Agent Definition parser and Agent Registry (`.claude/agents/*.md`). |
-| `code_factory/tools/` | Tool Registry, coarse repository tools, probe tools, redaction, and the closed System Operations boundary. |
-| `code_factory/runtime/` | Sequential Agent Runtime: explicit context assembly, validated output envelopes, bounded tool loop, retry policy, and final-result storage. |
+| `code_factory/workflow/` | Runtime-owned engineering workflow: approved role policies, sequential execution, Review-Fix loop, quality gates, escalation, context minimization, and workflow persistence. |
+| `code_factory/agents/` | Claude Code Agent Definition parser, Agent Registry (`.claude/agents/*.md`), and the MVP role/tool policy registry. |
+| `code_factory/tools/` | Tool Registry, coarse repository tools (including test-only writes), probe tools, redaction, and the closed System Operations boundary. |
+| `code_factory/runtime/` | Sequential Agent Runtime: explicit context assembly, validated output envelopes, bounded tool loop, per-plan retry policy, and final-result storage. |
 | `code_factory/storage/` | Persistence contract (`base.py`) and the MVP filesystem JSON adapter (`filesystem.py`). |
 | `code_factory/main.py` | Application factory: wires settings, logging, storage, identity, integrations, execution infrastructure, middleware, and routes. |
 
@@ -73,6 +74,8 @@ uv run pytest tests/test_phase5_integration.py
 uv run pytest tests/test_branch_selection.py tests/test_project_profile.py
 uv run pytest tests/test_plan_schema.py tests/test_planner_service.py
 uv run pytest tests/test_phase6_integration.py
+uv run pytest tests/test_agent_roles.py tests/test_workflow_service.py
+uv run pytest tests/test_workflow_integration.py
 # Live capability probe (approved, fixed probe text only; never prints the key)
 uv run python scripts/llm_capability_probe.py
 ```
@@ -102,7 +105,9 @@ Configuration uses the `CODE_FACTORY_` environment-variable prefix; see
 - **Runtime foundation:** sequential invocation only, explicit context
   artifacts (no conversation history), validated output envelope, bounded tool
   calls, max 5 attempts with 2/4/8/16-second delays, and persistence of final
-  results/errors only. It is not yet wired into the Ticket Execution workflow.
+  results/errors only. Phase 7 wires it into the Ticket Execution workflow
+  through `AgentWorkflowService`; per-agent plan retry policies override the
+  default attempt count.
 - Live evidence: `../docs/LLM_CAPABILITY_EVIDENCE.md`. Tool boundary:
   `../docs/TOOL_PERMISSION_MATRIX.md`. Agent schema:
   `../docs/AGENT_DEFINITION_SCHEMA.md`.
@@ -129,9 +134,37 @@ Configuration uses the `CODE_FACTORY_` environment-variable prefix; see
   before replacement. An invalid revision leaves the current plan in force.
 - **API:** `GET /api/executions/{id}/plan`; launch responses include
   `plan_id`, `plan_revision`, and `plan_status`.
-- **Phase 6 registry:** only `PLANNER_AGENT` is registered. A real launch fails
-  fast with `no_plan_agents` until Phase 7 adds the engineering roles; the tests
-  use temporary fixture agents to exercise valid planning.
+- **Registry:** Phase 6 supplied `PLANNER_AGENT`; Phase 7 adds the six MVP
+  engineering roles, so real launches can plan and execute.
+
+## Phase 7 — engineering agents
+
+- **Definitions:** `.claude/agents/{analyst,codebase-analyst,developer,tester,
+  reviewer,e2e-tester}.md` with role-specific methods and output contracts.
+  Role IDs are `ANALYST_AGENT`, `CODEBASE_ANALYST_AGENT`, `DEVELOPER_AGENT`,
+  `TESTER_AGENT`, `REVIEWER_AGENT`, and `E2E_TESTER_AGENT`.
+- **Role policy:** `agents/roles.py` pins each role's allowed tools. Reviewer is
+  read-only; Tester/E2E Tester may only use `write_test_file`; unknown roles are
+  rejected by the workflow; plan tool narrowing is honored by constructing the
+  run-specific `AgentDefinition`.
+- **Workflow:** `workflow/service.py` sequences the plan, resolves declared
+  inputs from runtime artifacts or earlier outputs, validates the envelope and
+  plan-declared JSON output schemas, applies each plan retry policy, persists
+  stage reports/results, and evaluates blocking quality gates.
+- **Review-Fix:** initial Reviewer verdict + up to four rechecks (five verdicts
+  total), with Developer fix, Tester retest, and E2E retest when planned between
+  verdicts. Exhaustion fails with `review_attempts_exhausted` and preserves
+  findings.
+- **Escalation:** an agent may request a plan revision with a reason; Runtime
+  routes it to the Planner, which alone edits the plan. The task block cannot
+  change; at most two revisions are allowed.
+- **Conditional E2E:** `E2E_TESTER_AGENT` runs only when the plan selects it.
+- **API/persistence:** `GET /api/executions/{id}/workflow`;
+  `storage/workflows/<owner_hash>/<execution_id>.json`; per-run reports remain
+  at `storage/runtime/...`. Full contract: `../docs/AGENT_WORKFLOW.md`.
+- **Phase boundary:** Git commit/push and Jira publication remain Phase 9. A
+  `Completed` Execution means the engineering workflow and mandatory gates
+  passed, not that a commit was published.
 
 ## Phase 5 — task branch selection and INIT
 
@@ -171,15 +204,17 @@ Configuration uses the `CODE_FACTORY_` environment-variable prefix; see
 - `GET /api/executions/{id}/history` — Execution plus append-only History events.
 - `GET /api/executions/{id}/init` — separate Phase 5 INIT status/result.
 - `GET /api/executions/{id}/plan` — current validated Phase 6 Execution Plan.
+- `GET /api/executions/{id}/workflow` — current Phase 7 engineering workflow
+  result (role stages, reports, verdicts, review rounds, blocking findings).
 - `POST /api/executions/{id}/cancel` — requires CSRF; idempotent.
 
-The API launch runs the Phase 5 Workspace/INIT path and then the Phase 6 Planner,
-ending at phase `plan_ready`. Agent execution is Phase 7. Until the engineering
-roles are registered, a real launch fails with `no_plan_agents` after INIT. A
-launched Execution remains `Running` until cancelled or until the server
-restarts, in which case startup recovery marks it `Interrupted` (never
+The API launch runs the Phase 5 Workspace/INIT path, the Phase 6 Planner, and
+the Phase 7 engineering workflow, ending in `Completed`, `Failed`, or
+`Cancelled`. A launched Execution remains `Running` while the workflow is active;
+if the server restarts, startup recovery marks it `Interrupted` (never
 auto-resumed). Git clone/push and INIT are tested against isolated local Git
-fixtures; live GitHub credential verification is still outstanding.
+fixtures; live GitHub credential verification is still outstanding. Git
+commit/push and Jira publication are Phase 9.
 
 ## Phase 2 endpoints
 

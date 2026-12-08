@@ -16,7 +16,7 @@ from .base import (
     ToolUnavailableError,
     ToolValidationError,
 )
-from .builtin import default_agent_tools
+from .builtin import WriteTestFileTool, default_agent_tools, is_test_path
 from .probes import probe_tools
 from .redaction import SecretRedactor
 from .registry import ToolRegistry
@@ -38,6 +38,8 @@ __all__ = [
     "ToolTimeoutError",
     "ToolUnavailableError",
     "ToolValidationError",
+    "WriteTestFileTool",
     "default_agent_tools",
+    "is_test_path",
     "probe_tools",
 ]

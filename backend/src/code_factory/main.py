@@ -51,12 +51,16 @@ from .tools.builtin import default_agent_tools
 from .tools.probes import probe_tools
 from .tools.redaction import SecretRedactor
 from .tools.registry import ToolRegistry
+from .workflow.service import AgentWorkflowService
+from .workflow.store import JsonWorkflowStore
 from .workspace.branches import BranchSelector
 from .workspace.credentials import GitCredentialProvider, GitHubCredentialProvider
 from .workspace.git import GitCliRunner
 from .workspace.manager import WorkspaceManager
 
 logger = logging.getLogger(__name__)
+
+_UNSET = object()
 
 
 def create_app(
@@ -65,12 +69,14 @@ def create_app(
     git_runner: GitCliRunner | None = None,
     git_credentials: GitCredentialProvider | None = None,
     planner_service: PlannerService | None = None,
+    agent_workflow: AgentWorkflowService | None | object = _UNSET,
 ) -> FastAPI:
     """Build the application; kept as a factory to avoid import-time side effects.
 
-    ``git_runner``, ``git_credentials``, and ``planner_service`` are injectable
-    test seams. Production uses the real Git CLI, the connected GitHub adapter,
-    and the Planner backed by the configured LLM provider.
+    ``git_runner``, ``git_credentials``, ``planner_service``, and
+    ``agent_workflow`` are injectable test seams. Production uses the real Git
+    CLI, the connected GitHub adapter, the Planner backed by the configured LLM
+    provider, and the Runtime-owned engineering workflow.
     """
     settings = settings or load_settings()
     configure_logging(settings)
@@ -186,6 +192,25 @@ def create_app(
         redactor=redactor,
         now=utc_now,
     )
+    workflow_store = JsonWorkflowStore(storage, redactor=redactor)
+    if agent_workflow is _UNSET:
+        # A custom Planner injection is a Phase 6 test seam; keep the workflow
+        # disabled unless the caller also injects one explicitly.
+        workflow: AgentWorkflowService | None = (
+            None
+            if planner_service is not None
+            else AgentWorkflowService(
+                registry=agent_registry,
+                runtime=runtime,
+                store=workflow_store,
+                redactor=redactor,
+                now=utc_now,
+                max_review_attempts=settings.agent_workflow_max_review_attempts,
+                max_plan_revisions=settings.agent_workflow_max_plan_revisions,
+            )
+        )
+    else:
+        workflow = agent_workflow  # type: ignore[assignment]
     executions = ExecutionManager(
         store=execution_store,
         history=execution_history,
@@ -195,6 +220,7 @@ def create_app(
         init_service=init_service,
         planner_service=planner,
         clone_base_url=settings.github_clone_base_url,
+        agent_workflow=workflow,
     )
     readiness = LlmReadinessService(
         settings=settings,
@@ -239,6 +265,8 @@ def create_app(
     app.state.init_service = init_service
     app.state.planner = planner
     app.state.plans = plan_store
+    app.state.workflow = workflow
+    app.state.workflows = workflow_store
     app.state.git_credentials = git_credentials or GitHubCredentialProvider(app.state.github)
 
     app.add_middleware(

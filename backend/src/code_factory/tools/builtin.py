@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import posixpath
+import re
 import shutil
 import tempfile
 from pathlib import Path
@@ -55,6 +57,21 @@ _MAX_COMMAND_OUTPUT_CHARS = 60_000
 _MAX_WRITE_CHARS = 500_000
 _MAX_SEARCH_FILE_BYTES = 512_000
 
+# Test-authoring roles may only create or modify files that are unambiguously
+# test code. The heuristic is deliberately conservative and technology-neutral:
+# a conventional test directory or a conventional test filename.
+_TEST_DIRECTORY_NAMES = frozenset(
+    {"test", "tests", "__tests__", "spec", "specs", "e2e", "integration_tests"}
+)
+_TEST_FILE_PATTERNS = (
+    re.compile(r"^test_.+\.py$", re.IGNORECASE),
+    re.compile(r"^.+_test\.py$", re.IGNORECASE),
+    re.compile(r"^conftest\.py$", re.IGNORECASE),
+    re.compile(r"^.+\.(test|spec)\.[A-Za-z0-9]+$", re.IGNORECASE),
+    re.compile(r"^.+Tests?\.(java|kt|cs)$", re.IGNORECASE),
+    re.compile(r"^.+_test\.go$", re.IGNORECASE),
+)
+
 
 def is_secret_file(name: str) -> bool:
     lower = name.lower()
@@ -65,6 +82,21 @@ def is_secret_file(name: str) -> bool:
     if lower.startswith(".env"):
         return True
     return lower.endswith(_SECRET_FILE_SUFFIXES)
+
+
+def is_test_path(relative: str) -> bool:
+    """Return whether a workspace-relative path is unambiguously test code."""
+    normalized = posixpath.normpath(str(relative).replace("\\", "/"))
+    if normalized in {"", "."} or normalized.startswith("../") or normalized == "..":
+        return False
+    if posixpath.isabs(normalized):
+        return False
+    parts = tuple(part for part in normalized.split("/") if part)
+    if not parts:
+        return False
+    if any(part.casefold() in _TEST_DIRECTORY_NAMES for part in parts[:-1]):
+        return True
+    return any(pattern.fullmatch(parts[-1]) for pattern in _TEST_FILE_PATTERNS)
 
 
 def _json(payload: dict[str, Any]) -> str:
@@ -333,6 +365,41 @@ class WriteFileTool:
         )
 
 
+class WriteTestFileTool(WriteFileTool):
+    """Write only test code; production application files are denied."""
+
+    spec = ToolSpec(
+        name="write_test_file",
+        description=(
+            "Create or replace a UTF-8 test file inside the Workspace. Only paths "
+            "that are unambiguously test code (conventional test directories or "
+            "test filenames) are allowed. Production application files, "
+            "configuration, documentation, and secret-bearing paths are denied."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "minLength": 1, "maxLength": 500},
+                "content": {"type": "string", "maxLength": _MAX_WRITE_CHARS},
+                "create_parents": {"type": "boolean", "default": True},
+            },
+            "required": ["path", "content"],
+            "additionalProperties": False,
+        },
+    )
+
+    def _execute(self, arguments: dict[str, Any], context: ToolContext) -> ToolResult:
+        guard = _WorkspaceGuard(context)
+        resolved = guard.resolve(arguments["path"])
+        resolved_relative = resolved.relative_to(guard._base).as_posix()
+        if not is_test_path(resolved_relative):
+            raise ToolExecutionError(
+                "Test agents may only create or modify test files; "
+                "production application code is not writable."
+            )
+        return super()._execute(arguments, context)
+
+
 class RunCommandTool:
     """Run an allowlisted argv prefix without a shell.
 
@@ -509,6 +576,7 @@ def default_agent_tools(
         ReadFileTool(),
         SearchTextTool(),
         WriteFileTool(),
+        WriteTestFileTool(),
         RunCommandTool(
             allowed_prefixes=allowed_command_prefixes,
             timeout_seconds=command_timeout_seconds,

@@ -1,0 +1,1037 @@
+"""Runtime-owned engineering workflow: roles, handoffs, gates, and reports.
+
+The workflow is the only component that invokes agents. It consumes a validated
+Execution Plan, gives each agent only explicit artifacts, validates the role
+result, and decides the next role. Agents never call each other, never commit or
+push, and never change requirements or the plan.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import uuid
+from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from ..agents.definition import AgentDefinition
+from ..agents.registry import AgentRegistry
+from ..agents.roles import (
+    ANALYST_AGENT_ID,
+    CODEBASE_ANALYST_AGENT_ID,
+    DEVELOPER_AGENT_ID,
+    E2E_TESTER_AGENT_ID,
+    REVIEWER_AGENT_ID,
+    TESTER_AGENT_ID,
+    RolePolicyError,
+    validate_role_tools,
+)
+from ..execution.cancellation import CancellationController
+from ..execution.models import utc_now
+from ..planner.store import PlanRecord
+from ..project_profile.profile import PROFILE_FILENAME
+from ..runtime.agent_runtime import (
+    AgentRunRequest,
+    AgentRuntime,
+    AgentRuntimeError,
+)
+from ..runtime.context import ContextArtifact
+from ..tools.base import ToolContext
+from ..tools.redaction import SecretRedactor
+from .contracts import (
+    AgentContractError,
+    Escalation,
+    parse_e2e_outcome,
+    parse_escalation,
+    parse_review_outcome,
+    parse_tester_outcome,
+    safe_findings,
+    validate_declared_outputs,
+)
+from .store import (
+    WorkflowRecord,
+    WorkflowStageRecord,
+    WorkflowStore,
+    WorkflowStoreError,
+)
+
+logger = logging.getLogger(__name__)
+
+MAX_REVIEW_ATTEMPTS = 5
+MAX_PLAN_REVISIONS = 2
+DEFAULT_RETRY_POLICY: dict[str, Any] = {
+    "max_attempts": 5,
+    "delays_seconds": [2, 4, 8, 16],
+}
+
+
+class WorkflowError(Exception):
+    """A safe, structured workflow failure."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str,
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        self.message = message
+        self.code = code
+        self.details = dict(details or {})
+        super().__init__(message)
+
+
+class WorkflowCancelled(Exception):
+    """The Execution was cancelled during the agent workflow."""
+
+
+@dataclass(frozen=True)
+class WorkflowContext:
+    """Explicit execution context. It contains no credentials or history."""
+
+    execution_id: str
+    owner_key: str
+    jira_issue_key: str
+    jira_issue_summary: str | None
+    repository_full_name: str
+    task_branch: str
+    default_branch: str | None
+    base_commit_sha: str | None
+    workspace_path: Path
+    cancellation: CancellationController | None = None
+
+
+@dataclass(frozen=True)
+class WorkflowStage:
+    """One accepted agent invocation within the workflow."""
+
+    agent_id: str
+    order: int
+    run_id: str | None
+    status: str
+    summary: str
+    report_markdown: str
+    structured_result: dict[str, Any]
+    errors: tuple[str, ...] = ()
+    requested_plan_revision: bool = False
+    review_verdict: str | None = None
+    tests_passed: bool | None = None
+    review_round: int | None = None
+    plan_revision: int = 1
+
+    def to_record(self) -> WorkflowStageRecord:
+        return WorkflowStageRecord(
+            agent_id=self.agent_id,
+            order=self.order,
+            run_id=self.run_id,
+            status=self.status,
+            summary=self.summary,
+            report_markdown=self.report_markdown,
+            structured_result=dict(self.structured_result),
+            errors=list(self.errors),
+            requested_plan_revision=self.requested_plan_revision,
+            review_verdict=self.review_verdict,
+            tests_passed=self.tests_passed,
+            review_round=self.review_round,
+            plan_revision=self.plan_revision,
+        )
+
+
+@dataclass(frozen=True)
+class WorkflowResult:
+    """The durable outcome of one engineering workflow."""
+
+    status: str
+    workflow_id: str
+    stages: tuple[WorkflowStage, ...]
+    review_rounds: int
+    plan: dict[str, Any]
+    plan_revision: int
+    blocking_findings: tuple[dict[str, Any], ...]
+    error: dict[str, Any] | None
+
+
+RevisionHandler = Callable[[str, str], Awaitable[PlanRecord]]
+
+
+@dataclass
+class _RunState:
+    plan_record: PlanRecord
+    stages: list[WorkflowStage] = field(default_factory=list)
+    review_rounds: int = 0
+    blocking_findings: list[dict[str, Any]] = field(default_factory=list)
+
+
+class AgentWorkflowService:
+    """Execute a validated plan through the approved engineering roles."""
+
+    def __init__(
+        self,
+        *,
+        registry: AgentRegistry,
+        runtime: AgentRuntime,
+        store: WorkflowStore,
+        redactor: SecretRedactor | None = None,
+        now: Callable[[], datetime] = utc_now,
+        max_review_attempts: int = MAX_REVIEW_ATTEMPTS,
+        max_plan_revisions: int = MAX_PLAN_REVISIONS,
+        workflow_id_factory: Callable[[], str] | None = None,
+    ) -> None:
+        if not 1 <= max_review_attempts <= MAX_REVIEW_ATTEMPTS:
+            raise ValueError(f"max_review_attempts must be between 1 and {MAX_REVIEW_ATTEMPTS}.")
+        if not 1 <= max_plan_revisions <= MAX_PLAN_REVISIONS:
+            raise ValueError(f"max_plan_revisions must be between 1 and {MAX_PLAN_REVISIONS}.")
+        self._registry = registry
+        self._runtime = runtime
+        self._store = store
+        self._redactor = redactor or SecretRedactor()
+        self._now = now
+        self._max_review_attempts = max_review_attempts
+        self._max_plan_revisions = max_plan_revisions
+        self._new_workflow_id = workflow_id_factory or (lambda: uuid.uuid4().hex)
+
+    def get(self, *, user_key: str, execution_id: str) -> WorkflowRecord | None:
+        return self._store.get(user_key=user_key, execution_id=execution_id)
+
+    async def run(
+        self,
+        context: WorkflowContext,
+        *,
+        plan: PlanRecord,
+        request_revision: RevisionHandler | None = None,
+    ) -> WorkflowResult:
+        """Run the plan to a durable result, never raising for expected failures."""
+        workflow_id = self._new_workflow_id()
+        started_at = self._now()
+        state = _RunState(plan_record=plan)
+        status = "completed"
+        error: dict[str, Any] | None = None
+        try:
+            await self._execute(context, state, request_revision)
+        except WorkflowCancelled:
+            status = "cancelled"
+            error = {"code": "cancelled", "message": "The Execution was cancelled."}
+        except WorkflowError as exc:
+            status = "failed"
+            error = {"code": exc.code, "message": exc.message}
+            if exc.details:
+                error["details"] = exc.details
+        except AgentContractError as exc:
+            status = "failed"
+            error = {"code": exc.code, "message": exc.message}
+        except AgentRuntimeError as exc:
+            if exc.code == "cancelled":
+                status = "cancelled"
+                error = {"code": "cancelled", "message": "The Execution was cancelled."}
+            else:
+                status = "failed"
+                error = {"code": "agent_failed", "message": exc.message}
+        except Exception:
+            logger.exception(
+                "agent_workflow_error",
+                extra={"context": {"execution_id": context.execution_id}},
+            )
+            status = "failed"
+            error = {
+                "code": "workflow_error",
+                "message": "The agent workflow failed unexpectedly.",
+            }
+
+        record = self._record(
+            workflow_id=workflow_id,
+            context=context,
+            state=state,
+            status=status,
+            started_at=started_at,
+            finished_at=self._now(),
+            error=error,
+        )
+        try:
+            self._store.save(record)
+        except WorkflowStoreError:
+            logger.exception(
+                "workflow_result_persist_failed",
+                extra={"context": {"execution_id": context.execution_id}},
+            )
+            if status == "completed":
+                status = "failed"
+                error = {
+                    "code": "workflow_store_error",
+                    "message": "The workflow result could not be persisted.",
+                }
+                record = self._record(
+                    workflow_id=workflow_id,
+                    context=context,
+                    state=state,
+                    status=status,
+                    started_at=started_at,
+                    finished_at=self._now(),
+                    error=error,
+                )
+
+        return WorkflowResult(
+            status=status,
+            workflow_id=workflow_id,
+            stages=tuple(state.stages),
+            review_rounds=state.review_rounds,
+            plan=dict(state.plan_record.plan),
+            plan_revision=state.plan_record.revision,
+            blocking_findings=tuple(state.blocking_findings),
+            error=error,
+        )
+
+    # ---- orchestration --------------------------------------------------
+
+    async def _execute(
+        self,
+        context: WorkflowContext,
+        state: _RunState,
+        request_revision: RevisionHandler | None,
+    ) -> None:
+        revisions = 0
+        while True:
+            planned = self._planned_agents(state.plan_record)
+            self._preflight(planned)
+            current: dict[str, WorkflowStage] = {}
+            restarted = False
+
+            for plan_agent in planned:
+                self._check_cancel(context)
+                stage = await self._run_stage(
+                    context,
+                    state.plan_record,
+                    plan_agent,
+                    current,
+                    review_round=None,
+                )
+                state.stages.append(stage)
+                current[stage.agent_id.casefold()] = stage
+                self._raise_for_failed_stage(stage)
+                escalation = self._escalation_for(stage)
+                if escalation is not None:
+                    state.plan_record, revisions = await self._apply_revision(
+                        state, stage.agent_id, escalation, request_revision, revisions
+                    )
+                    restarted = True
+                    break
+            if restarted:
+                continue
+
+            reviewer = current.get(REVIEWER_AGENT_ID.casefold())
+            if reviewer is None:
+                self._evaluate_gates(state.plan_record, current)
+                return
+
+            # Count every Reviewer verdict across plan revisions so a revision
+            # cannot reset the five-attempt Review-Fix bound.
+            state.review_rounds = max(
+                1,
+                sum(
+                    1
+                    for stage in state.stages
+                    if stage.agent_id.casefold() == REVIEWER_AGENT_ID.casefold()
+                    and stage.review_verdict is not None
+                ),
+            )
+            while True:
+                outcome = parse_review_outcome(reviewer.structured_result)
+                if outcome.verdict == "approved":
+                    state.blocking_findings = []
+                    self._evaluate_gates(state.plan_record, current)
+                    return
+
+                state.blocking_findings = self._redact_findings(list(outcome.blocking_findings))
+                if state.review_rounds >= self._max_review_attempts:
+                    raise WorkflowError(
+                        "The Reviewer rejected the implementation after "
+                        f"{state.review_rounds} attempts.",
+                        code="review_attempts_exhausted",
+                        details={"blocking_findings": state.blocking_findings},
+                    )
+
+                developer_plan = self._plan_agent(state.plan_record, DEVELOPER_AGENT_ID)
+                if developer_plan is None:
+                    raise WorkflowError(
+                        "The Reviewer requested changes but no Developer is planned.",
+                        code="review_fix_unavailable",
+                    )
+
+                state.review_rounds += 1
+                fix = await self._run_stage(
+                    context,
+                    state.plan_record,
+                    developer_plan,
+                    current,
+                    review_round=state.review_rounds,
+                    extra_artifacts=self._review_artifacts(
+                        state.blocking_findings,
+                        current,
+                        include_developer=True,
+                        include_tester=True,
+                        include_e2e=True,
+                    ),
+                )
+                state.stages.append(fix)
+                current[fix.agent_id.casefold()] = fix
+                self._raise_for_failed_stage(fix)
+                escalation = self._escalation_for(fix)
+                if escalation is not None:
+                    state.plan_record, revisions = await self._apply_revision(
+                        state, fix.agent_id, escalation, request_revision, revisions
+                    )
+                    restarted = True
+                    break
+
+                tester_plan = self._plan_agent(state.plan_record, TESTER_AGENT_ID)
+                if tester_plan is not None:
+                    retest = await self._run_stage(
+                        context,
+                        state.plan_record,
+                        tester_plan,
+                        current,
+                        review_round=state.review_rounds,
+                        extra_artifacts=self._review_artifacts(
+                            state.blocking_findings,
+                            current,
+                            include_developer=True,
+                            include_tester=True,
+                            include_e2e=True,
+                        ),
+                    )
+                    state.stages.append(retest)
+                    current[retest.agent_id.casefold()] = retest
+                    self._raise_for_failed_stage(retest)
+                    escalation = self._escalation_for(retest)
+                    if escalation is not None:
+                        state.plan_record, revisions = await self._apply_revision(
+                            state,
+                            retest.agent_id,
+                            escalation,
+                            request_revision,
+                            revisions,
+                        )
+                        restarted = True
+                        break
+
+                e2e_plan = self._plan_agent(state.plan_record, E2E_TESTER_AGENT_ID)
+                if e2e_plan is not None:
+                    e2e_retest = await self._run_stage(
+                        context,
+                        state.plan_record,
+                        e2e_plan,
+                        current,
+                        review_round=state.review_rounds,
+                        extra_artifacts=self._review_artifacts(
+                            state.blocking_findings,
+                            current,
+                            include_developer=True,
+                            include_tester=True,
+                            include_e2e=True,
+                        ),
+                    )
+                    state.stages.append(e2e_retest)
+                    current[e2e_retest.agent_id.casefold()] = e2e_retest
+                    self._raise_for_failed_stage(e2e_retest)
+                    escalation = self._escalation_for(e2e_retest)
+                    if escalation is not None:
+                        state.plan_record, revisions = await self._apply_revision(
+                            state,
+                            e2e_retest.agent_id,
+                            escalation,
+                            request_revision,
+                            revisions,
+                        )
+                        restarted = True
+                        break
+
+                reviewer_plan = self._plan_agent(state.plan_record, REVIEWER_AGENT_ID)
+                if reviewer_plan is None:
+                    raise WorkflowError(
+                        "The Review-Fix cycle cannot continue without a Reviewer.",
+                        code="review_fix_unavailable",
+                    )
+                reviewer = await self._run_stage(
+                    context,
+                    state.plan_record,
+                    reviewer_plan,
+                    current,
+                    review_round=state.review_rounds,
+                    extra_artifacts=self._review_artifacts(
+                        state.blocking_findings,
+                        current,
+                        include_developer=True,
+                        include_tester=True,
+                        include_e2e=True,
+                    ),
+                )
+                state.stages.append(reviewer)
+                current[reviewer.agent_id.casefold()] = reviewer
+                self._raise_for_failed_stage(reviewer)
+                escalation = self._escalation_for(reviewer)
+                if escalation is not None:
+                    state.plan_record, revisions = await self._apply_revision(
+                        state,
+                        reviewer.agent_id,
+                        escalation,
+                        request_revision,
+                        revisions,
+                    )
+                    restarted = True
+                    break
+
+            if restarted:
+                continue
+
+    # ---- stage execution ------------------------------------------------
+
+    async def _run_stage(
+        self,
+        context: WorkflowContext,
+        plan_record: PlanRecord,
+        plan_agent: dict[str, Any],
+        prior_stages: dict[str, WorkflowStage],
+        *,
+        review_round: int | None,
+        extra_artifacts: Sequence[ContextArtifact] = (),
+    ) -> WorkflowStage:
+        definition = self._definition(plan_agent)
+        effective_tools = tuple(plan_agent.get("tools") or definition.tools)
+        try:
+            validate_role_tools(definition, effective_tools)
+        except RolePolicyError as exc:
+            return self._failed_stage(plan_agent, plan_record, exc.code, exc.message)
+
+        narrowed = AgentDefinition(
+            agent_id=definition.agent_id,
+            description=definition.description,
+            instructions=definition.instructions,
+            tools=effective_tools,
+            model=definition.model,
+            source_path=definition.source_path,
+            schema_version=definition.schema_version,
+        )
+        try:
+            artifacts = self._artifacts(
+                context,
+                plan_record,
+                plan_agent,
+                prior_stages,
+                review_round=review_round,
+                extra_artifacts=extra_artifacts,
+            )
+        except WorkflowError as exc:
+            return self._failed_stage(plan_agent, plan_record, exc.code, exc.message)
+
+        retry = plan_agent.get("retry_policy") or DEFAULT_RETRY_POLICY
+        request = AgentRunRequest(
+            agent=narrowed,
+            context=ToolContext(
+                execution_id=context.execution_id,
+                owner_key=context.owner_key,
+                workspace_path=context.workspace_path,
+                agent_id=narrowed.agent_id,
+                cancellation=context.cancellation,
+            ),
+            artifacts=artifacts,
+            max_attempts=int(retry["max_attempts"]),
+            retry_delays=tuple(int(value) for value in retry["delays_seconds"]),
+        )
+        try:
+            result = await self._runtime.run(request)
+        except AgentRuntimeError as exc:
+            if exc.code == "cancelled":
+                raise WorkflowCancelled() from exc
+            return self._failed_stage(plan_agent, plan_record, exc.code, exc.message)
+
+        envelope = result.envelope
+        summary = self._redactor.redact_text(envelope.summary)
+        report = self._redactor.redact_text(envelope.report_markdown)
+        errors = tuple(self._redactor.redact_text(str(item)) for item in envelope.errors)
+        structured = dict(self._redactor.redact(dict(envelope.structured_result)))
+        if envelope.status == "failed":
+            return WorkflowStage(
+                agent_id=definition.agent_id,
+                order=int(plan_agent["order"]),
+                run_id=result.record.run_id,
+                status="failed",
+                summary=summary,
+                report_markdown=report,
+                structured_result=structured,
+                errors=errors,
+                requested_plan_revision=envelope.requested_plan_revision,
+                review_round=review_round,
+                plan_revision=plan_record.revision,
+            )
+
+        try:
+            validate_declared_outputs(
+                plan_agent,
+                structured_result=structured,
+                report_markdown=report,
+            )
+            escalation = parse_escalation(
+                status=envelope.status,
+                requested_plan_revision=envelope.requested_plan_revision,
+                structured_result=structured,
+                errors=errors,
+            )
+            review_verdict: str | None = None
+            tests_passed: bool | None = None
+            if escalation is None:
+                if definition.agent_id.casefold() == REVIEWER_AGENT_ID.casefold():
+                    review_verdict = parse_review_outcome(structured).verdict
+                elif definition.agent_id.casefold() == TESTER_AGENT_ID.casefold():
+                    tests_passed = parse_tester_outcome(structured).tests_passed
+                elif definition.agent_id.casefold() == E2E_TESTER_AGENT_ID.casefold():
+                    tests_passed = parse_e2e_outcome(structured)
+        except AgentContractError as exc:
+            return WorkflowStage(
+                agent_id=definition.agent_id,
+                order=int(plan_agent["order"]),
+                run_id=result.record.run_id,
+                status="failed",
+                summary=self._redactor.redact_text(exc.message),
+                report_markdown=report,
+                structured_result=structured,
+                errors=(exc.code,),
+                requested_plan_revision=envelope.requested_plan_revision,
+                review_round=review_round,
+                plan_revision=plan_record.revision,
+            )
+
+        return WorkflowStage(
+            agent_id=definition.agent_id,
+            order=int(plan_agent["order"]),
+            run_id=result.record.run_id,
+            status=envelope.status,
+            summary=summary,
+            report_markdown=report,
+            structured_result=structured,
+            errors=errors,
+            requested_plan_revision=envelope.requested_plan_revision,
+            review_verdict=review_verdict,
+            tests_passed=tests_passed,
+            review_round=review_round,
+            plan_revision=plan_record.revision,
+        )
+
+    # ---- context --------------------------------------------------------
+
+    def _artifacts(
+        self,
+        context: WorkflowContext,
+        plan_record: PlanRecord,
+        plan_agent: dict[str, Any],
+        prior_stages: dict[str, WorkflowStage],
+        *,
+        review_round: int | None,
+        extra_artifacts: Sequence[ContextArtifact],
+    ) -> list[ContextArtifact]:
+        artifacts = [
+            ContextArtifact(
+                "task",
+                json.dumps(self._task(plan_record), ensure_ascii=False, sort_keys=True),
+                "runtime",
+            ),
+            ContextArtifact(
+                "plan_step",
+                json.dumps(
+                    self._plan_step(plan_record, plan_agent),
+                    ensure_ascii=False,
+                    sort_keys=True,
+                ),
+                "plan",
+            ),
+            ContextArtifact("repository_profile", self._profile(context), "runtime"),
+            ContextArtifact(
+                "execution_context",
+                json.dumps(self._execution_context(context), ensure_ascii=False, sort_keys=True),
+                "runtime",
+            ),
+        ]
+        if review_round is not None:
+            artifacts.append(
+                ContextArtifact(
+                    "review_round",
+                    f"Review round {review_round} of {self._max_review_attempts}.",
+                    "runtime",
+                )
+            )
+        seen = {artifact.name for artifact in artifacts}
+        for item in plan_agent.get("inputs") or []:
+            artifact = self._resolve_input(plan_record, plan_agent, item, prior_stages)
+            if artifact is not None and artifact.name not in seen:
+                artifacts.append(artifact)
+                seen.add(artifact.name)
+        for artifact in extra_artifacts:
+            if artifact.name not in seen:
+                artifacts.append(artifact)
+                seen.add(artifact.name)
+        return artifacts
+
+    def _resolve_input(
+        self,
+        plan_record: PlanRecord,
+        plan_agent: dict[str, Any],
+        item: dict[str, Any],
+        prior_stages: dict[str, WorkflowStage],
+    ) -> ContextArtifact | None:
+        name = str(item.get("name") or "")
+        source = str(item.get("source") or "")
+        if source == "runtime:code_factory_profile" or source == "runtime:jira_issue":
+            return None
+        if source == "runtime:execution_context":
+            return None
+        if source == "runtime:repository":
+            return ContextArtifact(
+                name or "repository",
+                json.dumps(
+                    {
+                        "repository": plan_record.plan["task"]["repository"],
+                        "task_branch": plan_record.plan["task"]["task_branch"],
+                    },
+                    ensure_ascii=False,
+                    sort_keys=True,
+                ),
+                "runtime",
+            )
+        if not source.startswith("agent:"):
+            raise WorkflowError(
+                f"Input source {source!r} is not supported.",
+                code="invalid_input_source",
+            )
+        producer_id, _, output_name = source.removeprefix("agent:").partition(":")
+        if not producer_id or not output_name:
+            raise WorkflowError(
+                f"Input source {source!r} is malformed.",
+                code="invalid_input_source",
+            )
+        producer_stage = prior_stages.get(producer_id.casefold())
+        producer_plan = self._plan_agent(plan_record, producer_id)
+        if producer_stage is None or producer_plan is None:
+            raise WorkflowError(
+                f"Input producer {producer_id!r} has not run in this plan revision.",
+                code="missing_input_artifact",
+            )
+        output = next(
+            (
+                candidate
+                for candidate in producer_plan.get("outputs") or []
+                if candidate.get("name") == output_name
+            ),
+            None,
+        )
+        if output is None:
+            raise WorkflowError(
+                f"Producer {producer_id!r} has no output {output_name!r}.",
+                code="missing_input_artifact",
+            )
+        artifact_name = name or f"{producer_id}:{output_name}"
+        if output.get("kind") == "json":
+            payload = producer_stage.structured_result
+            if isinstance(payload.get(output_name), dict):
+                payload = payload[output_name]
+            return ContextArtifact(
+                artifact_name,
+                json.dumps(payload, ensure_ascii=False, sort_keys=True),
+                "json",
+            )
+        return ContextArtifact(artifact_name, producer_stage.report_markdown, "markdown")
+
+    def _review_artifacts(
+        self,
+        findings: Sequence[dict[str, Any]],
+        current: dict[str, WorkflowStage],
+        *,
+        include_developer: bool,
+        include_tester: bool,
+        include_e2e: bool,
+    ) -> list[ContextArtifact]:
+        artifacts = [
+            ContextArtifact(
+                "review_findings",
+                json.dumps(list(findings), ensure_ascii=False, sort_keys=True),
+                "review",
+            )
+        ]
+        developer = current.get(DEVELOPER_AGENT_ID.casefold())
+        if include_developer and developer is not None:
+            artifacts.append(
+                ContextArtifact("latest_implementation", developer.report_markdown, "report")
+            )
+        tester = current.get(TESTER_AGENT_ID.casefold())
+        if include_tester and tester is not None:
+            artifacts.append(
+                ContextArtifact("latest_test_report", tester.report_markdown, "report")
+            )
+        e2e = current.get(E2E_TESTER_AGENT_ID.casefold())
+        if include_e2e and e2e is not None:
+            artifacts.append(ContextArtifact("latest_e2e_report", e2e.report_markdown, "report"))
+        return artifacts
+
+    def _profile(self, context: WorkflowContext) -> str:
+        path = context.workspace_path / PROFILE_FILENAME
+        try:
+            return path.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise WorkflowError(
+                "The repository profile is missing; INIT must complete first.",
+                code="profile_missing",
+            ) from exc
+
+    @staticmethod
+    def _task(plan_record: PlanRecord) -> dict[str, Any]:
+        return dict(plan_record.plan["task"])
+
+    @staticmethod
+    def _plan_step(plan_record: PlanRecord, plan_agent: dict[str, Any]) -> dict[str, Any]:
+        step = dict(plan_agent)
+        step["stop_conditions"] = list(plan_record.plan.get("stop_conditions") or [])
+        notes = plan_record.plan.get("notes")
+        if notes:
+            step["plan_notes"] = notes
+        return step
+
+    @staticmethod
+    def _execution_context(context: WorkflowContext) -> dict[str, Any]:
+        return {
+            "execution_id": context.execution_id,
+            "jira_issue_key": context.jira_issue_key,
+            "jira_issue_summary": context.jira_issue_summary,
+            "repository": context.repository_full_name,
+            "task_branch": context.task_branch,
+            "default_branch": context.default_branch,
+            "base_commit_sha": context.base_commit_sha,
+        }
+
+    # ---- plan, roles, revision, gates ----------------------------------
+
+    @staticmethod
+    def _planned_agents(plan_record: PlanRecord) -> list[dict[str, Any]]:
+        agents = plan_record.plan.get("agents")
+        if not isinstance(agents, list) or not agents:
+            raise WorkflowError("The Execution Plan has no agents.", code="plan_empty")
+        return sorted(agents, key=lambda agent: int(agent["order"]))
+
+    def _preflight(self, planned: Sequence[dict[str, Any]]) -> None:
+        for plan_agent in planned:
+            definition = self._definition(plan_agent)
+            effective_tools = tuple(plan_agent.get("tools") or definition.tools)
+            try:
+                validate_role_tools(definition, effective_tools)
+            except RolePolicyError as exc:
+                raise WorkflowError(exc.message, code=exc.code) from exc
+
+    def _definition(self, plan_agent: dict[str, Any]) -> AgentDefinition:
+        agent_id = str(plan_agent.get("agent_id") or "")
+        definition = self._registry.get(agent_id)
+        if definition is None:
+            raise WorkflowError(
+                f"Agent {agent_id!r} is not registered.", code="agent_not_registered"
+            )
+        return definition
+
+    @staticmethod
+    def _plan_agent(plan_record: PlanRecord, agent_id: str) -> dict[str, Any] | None:
+        for plan_agent in plan_record.plan.get("agents") or []:
+            if str(plan_agent.get("agent_id", "")).casefold() == agent_id.casefold():
+                return plan_agent
+        return None
+
+    async def _apply_revision(
+        self,
+        state: _RunState,
+        requester_agent_id: str,
+        escalation: Escalation,
+        request_revision: RevisionHandler | None,
+        revisions: int,
+    ) -> tuple[PlanRecord, int]:
+        if request_revision is None:
+            raise WorkflowError(
+                "The agent requested a plan revision but no Planner is available.",
+                code="plan_revision_unavailable",
+            )
+        if revisions >= self._max_plan_revisions:
+            raise WorkflowError(
+                "The agent requested more plan revisions than the Runtime allows.",
+                code="plan_revision_limit",
+            )
+        previous = state.plan_record
+        try:
+            revised = await request_revision(requester_agent_id, escalation.reason)
+        except Exception as exc:
+            raise WorkflowError(
+                "The Planner could not revise the plan.",
+                code="plan_revision_failed",
+            ) from exc
+        if revised.plan.get("task") != previous.plan.get("task"):
+            raise WorkflowError(
+                "A revised plan may not change the task identity or requirements.",
+                code="plan_task_changed",
+            )
+        if revised.plan == previous.plan:
+            raise WorkflowError(
+                "The Planner did not change the plan; the escalation remains unresolved.",
+                code="plan_revision_unresolved",
+            )
+        state.plan_record = revised
+        state.blocking_findings = []
+        return revised, revisions + 1
+
+    def _evaluate_gates(
+        self,
+        plan_record: PlanRecord,
+        current: dict[str, WorkflowStage],
+    ) -> None:
+        planned = plan_record.plan.get("agents") or []
+        blocking = [
+            (plan_agent, gate)
+            for plan_agent in planned
+            for gate in plan_agent.get("quality_gates") or []
+            if gate.get("blocking")
+        ]
+        if not blocking:
+            raise WorkflowError(
+                "The plan has no blocking quality gate.", code="quality_gate_missing"
+            )
+
+        reviewer = current.get(REVIEWER_AGENT_ID.casefold())
+        tester = current.get(TESTER_AGENT_ID.casefold())
+        e2e = current.get(E2E_TESTER_AGENT_ID.casefold())
+        analyst = current.get(ANALYST_AGENT_ID.casefold())
+        codebase_analyst = current.get(CODEBASE_ANALYST_AGENT_ID.casefold())
+        all_completed = all(
+            current.get(str(agent["agent_id"]).casefold()) is not None
+            and current[str(agent["agent_id"]).casefold()].status == "completed"
+            for agent in planned
+        )
+
+        failed: list[str] = []
+        for _plan_agent, gate in blocking:
+            gate_id = str(gate.get("id") or "quality_gate")
+            text = f"{gate_id} {gate.get('description', '')}".casefold()
+            if "e2e" in text or "end-to-end" in text or "end to end" in text:
+                satisfied = e2e is not None and e2e.tests_passed is True
+            elif "test" in text:
+                satisfied = (tester is not None and tester.tests_passed is True) or (
+                    e2e is not None and e2e.tests_passed is True
+                )
+            elif "review" in text or "quality" in text:
+                satisfied = reviewer is not None and (reviewer.review_verdict == "approved")
+            elif "spec" in text or "requirement" in text or "analysis" in text:
+                satisfied = (
+                    (analyst is not None and analyst.status == "completed")
+                    or (codebase_analyst is not None and codebase_analyst.status == "completed")
+                    or (reviewer is not None and reviewer.review_verdict == "approved")
+                )
+            else:
+                satisfied = (
+                    all_completed
+                    and (reviewer is None or reviewer.review_verdict == "approved")
+                    and (tester is None or tester.tests_passed is True)
+                )
+            if not satisfied:
+                failed.append(gate_id)
+
+        if failed:
+            raise WorkflowError(
+                "Blocking quality gates did not pass: " + ", ".join(failed) + ".",
+                code="quality_gate_failed",
+                details={"failed_gates": failed},
+            )
+
+    # ---- helpers --------------------------------------------------------
+
+    def _escalation_for(self, stage: WorkflowStage) -> Escalation | None:
+        return parse_escalation(
+            status=stage.status,
+            requested_plan_revision=stage.requested_plan_revision,
+            structured_result=stage.structured_result,
+            errors=stage.errors,
+        )
+
+    @staticmethod
+    def _raise_for_failed_stage(stage: WorkflowStage) -> None:
+        if stage.status != "failed":
+            return
+        code = stage.errors[0] if stage.errors else "agent_failed"
+        raise WorkflowError(
+            stage.summary or "An agent did not complete successfully.",
+            code=code,
+        )
+
+    def _failed_stage(
+        self,
+        plan_agent: dict[str, Any],
+        plan_record: PlanRecord,
+        code: str,
+        message: str,
+    ) -> WorkflowStage:
+        return WorkflowStage(
+            agent_id=str(plan_agent["agent_id"]),
+            order=int(plan_agent["order"]),
+            run_id=None,
+            status="failed",
+            summary=self._redactor.redact_text(
+                message[:2000] or "The agent did not complete successfully."
+            ),
+            report_markdown="",
+            structured_result={},
+            errors=(code,),
+            requested_plan_revision=False,
+            review_round=None,
+            plan_revision=plan_record.revision,
+        )
+
+    def _redact_findings(self, findings: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+        redacted = self._redactor.redact(safe_findings(findings))
+        if not isinstance(redacted, list):
+            return []
+        return [item for item in redacted if isinstance(item, dict)]
+
+    @staticmethod
+    def _check_cancel(context: WorkflowContext) -> None:
+        if context.cancellation is not None and context.cancellation.is_cancelled:
+            raise WorkflowCancelled()
+
+    def _record(
+        self,
+        *,
+        workflow_id: str,
+        context: WorkflowContext,
+        state: _RunState,
+        status: str,
+        started_at: datetime,
+        finished_at: datetime,
+        error: dict[str, Any] | None,
+    ) -> WorkflowRecord:
+        return WorkflowRecord(
+            workflow_id=workflow_id,
+            execution_id=context.execution_id,
+            owner_key=context.owner_key,
+            plan_id=state.plan_record.plan_id,
+            plan_revision=state.plan_record.revision,
+            status=status,
+            started_at=started_at,
+            finished_at=finished_at,
+            review_rounds=state.review_rounds,
+            stages=[stage.to_record() for stage in state.stages],
+            blocking_findings=[dict(item) for item in state.blocking_findings],
+            error=error,
+        )
+
+
+__all__ = [
+    "AgentWorkflowService",
+    "MAX_PLAN_REVISIONS",
+    "MAX_REVIEW_ATTEMPTS",
+    "RevisionHandler",
+    "WorkflowCancelled",
+    "WorkflowContext",
+    "WorkflowError",
+    "WorkflowResult",
+    "WorkflowStage",
+]

@@ -19,6 +19,12 @@ from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError
 
 from ..agents.registry import AgentRegistry
+from ..agents.roles import (
+    DEVELOPER_AGENT_ID,
+    REVIEWER_AGENT_ID,
+    ROLE_ORDER_CONSTRAINTS,
+    is_supported_role,
+)
 
 EXECUTION_PLAN_SCHEMA_VERSION = 1
 PLANNER_AGENT_ID = "PLANNER_AGENT"
@@ -249,6 +255,7 @@ def validate_plan(
     canonical_agents, by_id, blocking_gate_count = _canonical_agents(plan, registry, issues)
     _validate_references(canonical_agents, by_id, registry, issues)
     _validate_quality_gates(canonical_agents, blocking_gate_count, issues)
+    _validate_role_invariants(canonical_agents, issues)
     _validate_stop_conditions(plan, issues)
     if issues:
         raise PlanValidationError(issues[:MAX_ISSUES])
@@ -329,6 +336,15 @@ def _canonical_agents(
                     "planner_not_selectable",
                     f"{path}.agent_id",
                     "The Planner cannot select itself as an execution agent.",
+                )
+            )
+            continue
+        if not is_supported_role(definition.agent_id):
+            issues.append(
+                PlanValidationIssue(
+                    "unsupported_agent_role",
+                    f"{path}.agent_id",
+                    f"Agent {raw_id!r} is not an approved MVP engineering role.",
                 )
             )
             continue
@@ -738,6 +754,44 @@ def _validate_quality_gates(
                         "A quality gate description must not be blank.",
                     )
                 )
+
+
+def _validate_role_invariants(
+    canonical_agents: list[dict[str, Any]],
+    issues: list[PlanValidationIssue],
+) -> None:
+    """Enforce the MVP workflow ordering and the Review-Fix handoff.
+
+    These are role-level plan invariants, complementing the generic dependency
+    and handoff checks. They apply only when both roles are actually selected.
+    """
+    by_id = {agent["agent_id"].casefold(): agent for agent in canonical_agents}
+    for before_id, after_id in ROLE_ORDER_CONSTRAINTS:
+        before = by_id.get(before_id.casefold())
+        after = by_id.get(after_id.casefold())
+        if before is None or after is None:
+            continue
+        if before["order"] >= after["order"]:
+            issues.append(
+                PlanValidationIssue(
+                    "role_order_invalid",
+                    "$.agents",
+                    f"{before['agent_id']} must precede {after['agent_id']} when both are planned.",
+                )
+            )
+
+    reviewer = by_id.get(REVIEWER_AGENT_ID.casefold())
+    developer = by_id.get(DEVELOPER_AGENT_ID.casefold())
+    if reviewer is not None and developer is not None:
+        handoffs = {target.casefold() for target in reviewer["allowed_handoffs"]}
+        if DEVELOPER_AGENT_ID.casefold() not in handoffs:
+            issues.append(
+                PlanValidationIssue(
+                    "review_handoff_missing",
+                    "$.agents",
+                    "The Reviewer must permit a handoff to the Developer for the Review-Fix cycle.",
+                )
+            )
 
 
 def _validate_stop_conditions(

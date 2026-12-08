@@ -15,6 +15,7 @@ from code_factory.integrations.errors import IntegrationNotConnected
 from code_factory.integrations.oauth.crypto import TokenCipher
 from code_factory.main import create_app
 from tests.fakes import (
+    FakeAgentWorkflow,
     FakeCredentialProvider,
     FakeGitRunner,
     FakePlannerService,
@@ -192,6 +193,9 @@ def test_cross_user_execution_access_is_denied(execution_app) -> None:
     plan = client.get(f"/api/executions/{bob_record.execution_id}/plan")
     assert plan.status_code == 404
 
+    workflow = client.get(f"/api/executions/{bob_record.execution_id}/workflow")
+    assert workflow.status_code == 404
+
     cancelled = client.post(
         f"/api/executions/{bob_record.execution_id}/cancel",
         headers={"X-CSRF-Token": csrf},
@@ -202,6 +206,61 @@ def test_cross_user_execution_access_is_denied(execution_app) -> None:
     assert history.status_code == 404
 
     assert client.get("/api/executions").json()["executions"] == []
+
+
+def test_workflow_result_route_is_owner_authorized(tmp_path: Path) -> None:
+    app = create_app(
+        _settings(tmp_path),
+        git_runner=FakeGitRunner(),
+        git_credentials=FakeCredentialProvider(),
+        planner_service=FakePlannerService(),  # type: ignore[arg-type]
+        agent_workflow=FakeAgentWorkflow(store_record=True),  # type: ignore[arg-type]
+    )
+    app.state.llm_readiness = FakeReadiness()
+    with TestClient(app) as client:
+        csrf = _login(client)
+        launched = client.post(
+            "/api/executions",
+            json=_launch_payload(),
+            headers={"X-CSRF-Token": csrf},
+        )
+        assert launched.status_code == 201, launched.text
+        execution_id = launched.json()["execution_id"]
+        assert launched.json()["status"] == "Completed"
+        assert launched.json()["phase"] == "completed"
+
+        workflow = client.get(f"/api/executions/{execution_id}/workflow")
+        assert workflow.status_code == 200, workflow.text
+        body = workflow.json()
+        assert body["execution_id"] == execution_id
+        assert body["status"] == "completed"
+        assert body["stages"]
+
+        assert client.get("/api/worker").json() == {"status": "idle"}
+
+
+def test_workflow_result_is_not_found_before_a_workflow_runs(
+    execution_app,
+) -> None:
+    client = execution_app.client
+    csrf = _login(client)
+    launched = client.post(
+        "/api/executions",
+        json=_launch_payload(),
+        headers={"X-CSRF-Token": csrf},
+    )
+    assert launched.status_code == 201, launched.text
+    execution_id = launched.json()["execution_id"]
+    assert launched.json()["phase"] == "plan_ready"
+
+    workflow = client.get(f"/api/executions/{execution_id}/workflow")
+    assert workflow.status_code == 404
+    assert workflow.json()["error"]["code"] == "workflow_not_found"
+
+    client.post(
+        f"/api/executions/{execution_id}/cancel",
+        headers={"X-CSRF-Token": csrf},
+    )
 
 
 def test_invalid_launch_input_returns_422(execution_app) -> None:
