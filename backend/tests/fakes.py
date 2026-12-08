@@ -1,12 +1,32 @@
-"""Test doubles for MCP clients and providers."""
+"""Test doubles for MCP clients, execution infrastructure, and providers."""
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+import uuid
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
+from code_factory.execution.cancellation import CancellationController
+from code_factory.execution.history import JsonExecutionHistory
+from code_factory.execution.models import (
+    ExecutionOwner,
+    ExecutionRecord,
+    ExecutionStatus,
+    RepositoryRef,
+)
+from code_factory.execution.service import ExecutionManager
+from code_factory.execution.store import JsonExecutionStore
+from code_factory.execution.worker_lock import WorkerClaimStore, WorkerGuard, WorkerLock
+from code_factory.identity.base import UserIdentity
 from code_factory.integrations.mcp.client import McpTool, McpToolResult
+from code_factory.storage.filesystem import JsonFileStorage
+from code_factory.workspace.git import GitError, auth_env
+from code_factory.workspace.manager import WorkspaceManager
 
 
 def tool(name: str, description: str, schema: dict[str, Any]) -> McpTool:
@@ -58,3 +78,182 @@ class FakeMcpFactory:
     async def __call__(self, url: str, headers: dict[str, str]) -> AsyncIterator[FakeMcpClient]:
         self.requests.append((url, dict(headers)))
         yield self.client
+
+
+class FakeClock:
+    """Deterministic clock for Execution and Workspace tests."""
+
+    def __init__(self, start: datetime | None = None) -> None:
+        self.now = start or datetime(2026, 1, 1, tzinfo=UTC)
+
+    def __call__(self) -> datetime:
+        return self.now
+
+    def advance(self, **kwargs: int) -> None:
+        self.now += timedelta(**kwargs)
+
+
+class FakeGitRunner:
+    """Duck-typed ``GitCliRunner`` that never invokes Git."""
+
+    def __init__(
+        self,
+        *,
+        sha: str = "a" * 40,
+        error: GitError | None = None,
+        on_clone: Callable[[CancellationController | None], None] | None = None,
+    ) -> None:
+        self.sha = sha
+        self.error = error
+        self.on_clone = on_clone
+        self.clones: list[SimpleNamespace] = []
+        self.tokens: list[str] = []
+        self.last_env: dict[str, str] = {}
+
+    def auth_env(self, token: str) -> dict[str, str]:
+        self.tokens.append(token)
+        return auth_env(token)
+
+    def clone(
+        self,
+        *,
+        clone_url: str,
+        branch: str,
+        destination: Path,
+        env_overrides: dict[str, str] | None = None,
+        cancellation: CancellationController | None = None,
+    ) -> None:
+        self.clones.append(
+            SimpleNamespace(
+                clone_url=clone_url,
+                branch=branch,
+                destination=Path(destination),
+                env=dict(env_overrides or {}),
+            )
+        )
+        self.last_env = dict(env_overrides or {})
+        if self.on_clone is not None:
+            self.on_clone(cancellation)
+        if self.error is not None:
+            raise self.error
+        destination.mkdir(parents=True, exist_ok=True)
+        (destination / ".git").mkdir(exist_ok=True)
+
+    def head_sha(self, destination: Path) -> str:
+        return self.sha
+
+
+class FakeCredentialProvider:
+    """Return a fixed token, or raise a configured integration error."""
+
+    def __init__(self, token: str = "fake-github-token", error: Exception | None = None) -> None:
+        self.token = token
+        self.error = error
+        self.calls: list[str] = []
+
+    async def access_token(self, user_key: str) -> str:
+        self.calls.append(user_key)
+        if self.error is not None:
+            raise self.error
+        return self.token
+
+
+@dataclass
+class ExecutionHarness:
+    storage: JsonFileStorage
+    store: JsonExecutionStore
+    history: JsonExecutionHistory
+    workspace: WorkspaceManager
+    worker: WorkerGuard
+    manager: ExecutionManager
+    git: FakeGitRunner
+    clock: FakeClock
+
+
+def build_execution_harness(
+    tmp_path: Path,
+    *,
+    git: FakeGitRunner | None = None,
+    clock: FakeClock | None = None,
+    retention_days: int = 14,
+) -> ExecutionHarness:
+    storage = JsonFileStorage(tmp_path / "storage")
+    runner = git or FakeGitRunner()
+    test_clock = clock or FakeClock()
+    store = JsonExecutionStore(storage)
+    history = JsonExecutionHistory(storage)
+    workspace = WorkspaceManager(
+        storage,
+        tmp_path / "workspaces",
+        runner,  # type: ignore[arg-type]
+        retention_days=retention_days,
+        now=test_clock,
+    )
+    worker = WorkerGuard(
+        WorkerLock(tmp_path / "storage" / "locks" / "worker.lock"),
+        WorkerClaimStore(storage),
+    )
+    manager = ExecutionManager(
+        store=store,
+        history=history,
+        workspace=workspace,
+        worker=worker,
+        clone_base_url="https://github.com",
+        now=test_clock,
+    )
+    return ExecutionHarness(
+        storage=storage,
+        store=store,
+        history=history,
+        workspace=workspace,
+        worker=worker,
+        manager=manager,
+        git=runner,
+        clock=test_clock,
+    )
+
+
+def make_execution_record(
+    *,
+    execution_id: str | None = None,
+    owner: str = "alice",
+    issue: str = "ABC-1",
+    status: ExecutionStatus = ExecutionStatus.RUNNING,
+    now: datetime | None = None,
+) -> ExecutionRecord:
+    timestamp = now or datetime(2026, 1, 1, tzinfo=UTC)
+    return ExecutionRecord(
+        execution_id=execution_id or str(uuid.uuid4()),
+        owner=ExecutionOwner(user_key=owner),
+        jira_issue_key=issue,
+        repository=RepositoryRef(
+            owner="org", name="repo", clone_url="https://github.com/org/repo.git"
+        ),
+        source_branch=f"feature/{issue}",
+        status=status,
+        phase="workspace_ready" if status is ExecutionStatus.RUNNING else None,
+        created_at=timestamp,
+        started_at=timestamp,
+        finished_at=None if status is ExecutionStatus.RUNNING else timestamp,
+        last_used_at=timestamp,
+    )
+
+
+def launch_execution(
+    harness: ExecutionHarness,
+    *,
+    owner: str = "alice",
+    issue: str = "ABC-1",
+    repo_owner: str = "org",
+    repo_name: str = "repo",
+    branch: str | None = None,
+    token: str = "fake-github-token",
+) -> ExecutionRecord:
+    return harness.manager.launch(
+        owner=UserIdentity(user_key=owner),
+        jira_issue_key=issue,
+        repository_owner=repo_owner,
+        repository_name=repo_name,
+        source_branch=branch or f"feature/{issue}",
+        github_token=token,
+    )

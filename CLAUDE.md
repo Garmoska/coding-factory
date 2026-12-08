@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Repository state
 
-Phase 0 and Phase 1 are complete and accepted. Phase 2 (identity and external integrations) is implemented and locally verified (123 backend tests); its handover awaits review. Phase 3 (execution infrastructure and persistence) has not started. The repository contains the Phase 1–2 backend/frontend foundation plus documentation.
+Phases 0–2 are complete and accepted. Phase 3 (execution infrastructure and persistence) is implemented and locally verified (192 backend tests); its handover awaits review. Phase 4 (LLM and tool runtime) has not started. The repository contains the Phase 1–3 backend/frontend foundation plus documentation.
 
 Do not assume any code path, file, or command exists. Inspect the tree before referencing one.
 
@@ -86,7 +86,7 @@ Reimplement integration behavior in Python; do not mechanically port the Java Po
 
 ## Commands
 
-Verified Phase 1–2 commands (Windows/PowerShell; see `PHASE_HANDOVER.md`):
+Verified Phase 1–3 commands (Windows/PowerShell; see `PHASE_HANDOVER.md`):
 
 Backend:
 
@@ -97,6 +97,7 @@ uv run uvicorn --factory code_factory.main:create_app --reload --port 8000
 uv run ruff check src tests
 uv run ruff format --check src tests
 uv run pytest -o addopts="" --tb=short -q
+uv run pytest -o addopts="" tests/test_worker_lock.py tests/test_execution_service.py -q
 uv run pytest tests/test_config.py::test_invalid_log_level_is_rejected
 ```
 

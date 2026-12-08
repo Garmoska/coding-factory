@@ -1,0 +1,218 @@
+"""Git CLI abstraction. Local Git operations are Runtime System Operations.
+
+Credentials are injected through Git configuration environment variables, never
+through command-line arguments, records, diagnostics, or logs.
+"""
+
+from __future__ import annotations
+
+import base64
+import os
+import re
+import subprocess
+import sys
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+
+from ..execution.cancellation import CancellationController
+from ..execution.models import validate_repository_component
+
+_URL_CREDENTIAL_PATTERN = re.compile(r"(https?://)[^/@\s]+@", re.IGNORECASE)
+_AUTH_HEADER_PATTERN = re.compile(r"(authorization\s*:\s*)(?:basic|bearer)\s+\S+", re.IGNORECASE)
+_MAX_DIAGNOSTIC_CHARS = 2000
+
+_ENV_ALLOWLIST = {
+    "PATH",
+    "PATHEXT",
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "HOME",
+    "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "TEMP",
+    "TMP",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "PROGRAMDATA",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "PROGRAMW6432",
+    "OS",
+    "NUMBER_OF_PROCESSORS",
+    "PROCESSOR_ARCHITECTURE",
+    "LANG",
+    "LANGUAGE",
+    "GIT_EXEC_PATH",
+    "GIT_SSH",
+    "GIT_SSH_COMMAND",
+}
+_ENV_PREFIX_ALLOWLIST = ("LC_",)
+
+
+class GitError(Exception):
+    """A Git CLI invocation failed. Diagnostics are sanitized."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        returncode: int | None = None,
+        stderr: str = "",
+        cancelled: bool = False,
+    ) -> None:
+        self.message = sanitize_git_output(message)
+        self.returncode = returncode
+        self.stderr = sanitize_git_output(stderr)
+        self.cancelled = cancelled
+        super().__init__(self.message)
+
+
+def sanitize_git_output(value: str) -> str:
+    """Remove URL credentials and authorization headers, then bound the size."""
+    if not value:
+        return ""
+    cleaned = _URL_CREDENTIAL_PATTERN.sub(r"\1***@", value)
+    cleaned = _AUTH_HEADER_PATTERN.sub(r"\1***REDACTED***", cleaned)
+    if len(cleaned) > _MAX_DIAGNOSTIC_CHARS:
+        cleaned = f"{cleaned[:_MAX_DIAGNOSTIC_CHARS]}...[truncated]"
+    return cleaned
+
+
+def build_clone_url(base_url: str, owner: str, name: str) -> str:
+    """Build a GitHub-style clone URL from validated components."""
+    validate_repository_component(owner, label="owner")
+    validate_repository_component(name, label="name")
+    return f"{base_url.rstrip('/')}/{owner}/{name}.git"
+
+
+def auth_env(token: str) -> dict[str, str]:
+    """Return Git config environment that carries an OAuth token safely."""
+    encoded = base64.b64encode(f"x-access-token:{token}".encode()).decode("ascii")
+    return {
+        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_KEY_0": "http.extraheader",
+        "GIT_CONFIG_VALUE_0": f"AUTHORIZATION: Basic {encoded}",
+    }
+
+
+def _child_environment(overrides: Mapping[str, str] | None) -> dict[str, str]:
+    environment: dict[str, str] = {}
+    for key, value in os.environ.items():
+        upper = key.upper()
+        if upper in _ENV_ALLOWLIST or any(
+            upper.startswith(prefix) for prefix in _ENV_PREFIX_ALLOWLIST
+        ):
+            environment[key] = value
+    environment.setdefault("GIT_TERMINAL_PROMPT", "0")
+    if overrides:
+        environment.update(overrides)
+    return environment
+
+
+class GitCliRunner:
+    """Run Git CLI commands with bounded time and safe credential handling."""
+
+    def __init__(self, executable: str = "git", *, timeout_seconds: float = 300.0) -> None:
+        self._executable = executable
+        self._timeout = timeout_seconds
+
+    @property
+    def executable(self) -> str:
+        return self._executable
+
+    @staticmethod
+    def credential_env(token: str) -> dict[str, str]:
+        return auth_env(token)
+
+    def clone(
+        self,
+        *,
+        clone_url: str,
+        branch: str,
+        destination: Path,
+        env_overrides: Mapping[str, str] | None = None,
+        cancellation: CancellationController | None = None,
+    ) -> None:
+        """Perform a fresh ordinary clone of a single remote branch."""
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        command = [self._executable]
+        if sys.platform == "win32":
+            command += ["-c", "core.longpaths=true"]
+        command += [
+            "clone",
+            "--branch",
+            branch,
+            "--single-branch",
+            clone_url,
+            str(destination),
+        ]
+        self.run(
+            command,
+            env_overrides=env_overrides,
+            cancellation=cancellation,
+        )
+
+    def head_sha(self, destination: Path) -> str:
+        """Return the checked-out base commit SHA."""
+        output = self.run([self._executable, "-C", str(destination), "rev-parse", "HEAD"])
+        sha = output.strip()
+        if not re.fullmatch(r"[0-9a-f]{40,64}", sha):
+            raise GitError("Git did not return a valid commit SHA.")
+        return sha
+
+    def run(
+        self,
+        args: Sequence[str],
+        *,
+        cwd: Path | None = None,
+        env_overrides: Mapping[str, str] | None = None,
+        cancellation: CancellationController | None = None,
+    ) -> str:
+        creation_flags = 0
+        if sys.platform == "win32":
+            creation_flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        try:
+            process = subprocess.Popen(
+                list(args),
+                cwd=str(cwd) if cwd else None,
+                env=_child_environment(env_overrides),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                shell=False,
+                creationflags=creation_flags,
+                start_new_session=sys.platform != "win32",
+            )
+        except OSError as exc:
+            raise GitError(f"Git could not be started: {exc}") from exc
+
+        if cancellation is not None:
+            cancellation.register_process(process)
+
+        try:
+            stdout, stderr = process.communicate(timeout=self._timeout)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            stdout, stderr = process.communicate()
+            raise GitError(
+                "Git command timed out.",
+                returncode=process.returncode,
+                stderr=stderr,
+                cancelled=cancellation.is_cancelled if cancellation else False,
+            ) from None
+
+        if process.returncode != 0:
+            raise GitError(
+                "Git command failed.",
+                returncode=process.returncode,
+                stderr=stderr,
+                cancelled=cancellation.is_cancelled if cancellation else False,
+            )
+        return stdout
+
+    def auth_env(self, token: str) -> dict[str, str]:
+        return auth_env(token)

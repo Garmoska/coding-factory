@@ -1,0 +1,201 @@
+"""Execution API tests: auth, CSRF, ownership, busy responses, and History."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from fastapi.testclient import TestClient
+
+from code_factory.core.config import Settings
+from code_factory.execution.store import JsonExecutionStore
+from code_factory.integrations.errors import IntegrationNotConnected
+from code_factory.integrations.oauth.crypto import TokenCipher
+from code_factory.main import create_app
+from tests.fakes import (
+    FakeCredentialProvider,
+    FakeGitRunner,
+    make_execution_record,
+)
+
+
+def _settings(tmp_path: Path) -> Settings:
+    return Settings(
+        _env_file=None,
+        app_env="test",
+        storage_root=tmp_path / "storage",
+        workspace_root=tmp_path / "workspaces",
+        secret_key="test-secret-value",
+        token_encryption_key=TokenCipher.generate_key(),
+    )
+
+
+@pytest.fixture
+def execution_app(tmp_path: Path):
+    app = create_app(
+        _settings(tmp_path),
+        git_runner=FakeGitRunner(),
+        git_credentials=FakeCredentialProvider(),
+    )
+    with TestClient(app) as client:
+        yield SimpleNamespace(client=client, app=app)
+
+
+def _login(client: TestClient) -> str:
+    response = client.post("/api/auth/local-login")
+    assert response.status_code == 200, response.text
+    return response.json()["csrf_token"]
+
+
+def _launch_payload(issue: str = "ABC-1") -> dict[str, object]:
+    return {
+        "jira_issue_key": issue,
+        "repository": {"owner": "org", "name": "repo"},
+        "source_branch": f"feature/{issue}",
+    }
+
+
+def test_worker_requires_authentication(execution_app) -> None:
+    response = execution_app.client.get("/api/worker")
+
+    assert response.status_code == 401
+    assert response.json()["error"]["code"] == "authentication_required"
+
+
+def test_launch_requires_csrf(execution_app) -> None:
+    _login(execution_app.client)
+
+    response = execution_app.client.post("/api/executions", json=_launch_payload())
+
+    assert response.status_code == 403
+    assert response.json()["error"]["code"] == "csrf_failed"
+
+
+def test_launch_status_history_and_cancel(execution_app) -> None:
+    client = execution_app.client
+    csrf = _login(client)
+
+    launched = client.post(
+        "/api/executions",
+        json=_launch_payload(),
+        headers={"X-CSRF-Token": csrf},
+    )
+    assert launched.status_code == 201, launched.text
+    body = launched.json()
+    execution_id = body["execution_id"]
+    assert body["status"] == "Running"
+    assert body["phase"] == "workspace_ready"
+    assert body["base_commit_sha"] == "a" * 40
+    assert "fake-github-token" not in launched.text
+
+    worker = client.get("/api/worker")
+    assert worker.status_code == 200
+    assert worker.json()["status"] == "busy"
+    assert worker.json()["execution"]["jira_issue_key"] == "ABC-1"
+
+    listing = client.get("/api/executions")
+    assert listing.status_code == 200
+    assert [item["execution_id"] for item in listing.json()["executions"]] == [execution_id]
+
+    detail = client.get(f"/api/executions/{execution_id}")
+    assert detail.status_code == 200
+    assert detail.json()["execution_id"] == execution_id
+
+    history = client.get(f"/api/executions/{execution_id}/history")
+    assert history.status_code == 200
+    event_types = {event["event_type"] for event in history.json()["events"]}
+    assert {"execution_created", "workspace_provisioned"} <= event_types
+
+    cancelled = client.post(
+        f"/api/executions/{execution_id}/cancel",
+        headers={"X-CSRF-Token": csrf},
+    )
+    assert cancelled.status_code == 200
+    assert cancelled.json()["status"] == "Cancelled"
+
+    repeated = client.post(
+        f"/api/executions/{execution_id}/cancel",
+        headers={"X-CSRF-Token": csrf},
+    )
+    assert repeated.status_code == 200
+    assert repeated.json()["status"] == "Cancelled"
+    assert client.get("/api/worker").json() == {"status": "idle"}
+
+
+def test_busy_and_duplicate_launches_return_409(execution_app) -> None:
+    client = execution_app.client
+    csrf = _login(client)
+    headers = {"X-CSRF-Token": csrf}
+
+    first = client.post("/api/executions", json=_launch_payload(), headers=headers)
+    assert first.status_code == 201
+    execution_id = first.json()["execution_id"]
+
+    busy = client.post("/api/executions", json=_launch_payload("ABC-2"), headers=headers)
+    assert busy.status_code == 409
+    assert busy.json()["error"]["code"] == "worker_busy"
+    assert busy.json()["error"]["details"]["jira_issue_key"] == "ABC-1"
+
+    duplicate = client.post("/api/executions", json=_launch_payload(), headers=headers)
+    assert duplicate.status_code == 409
+    assert duplicate.json()["error"]["code"] == "duplicate_execution"
+
+    assert len(client.get("/api/executions").json()["executions"]) == 1
+    client.post(f"/api/executions/{execution_id}/cancel", headers=headers)
+
+
+def test_cross_user_execution_access_is_denied(execution_app) -> None:
+    client = execution_app.client
+    csrf = _login(client)
+    store = JsonExecutionStore(execution_app.app.state.storage)
+    bob_record = make_execution_record(owner="bob", now=datetime(2026, 1, 1, tzinfo=UTC))
+    store.create(bob_record)
+
+    detail = client.get(f"/api/executions/{bob_record.execution_id}")
+    assert detail.status_code == 404
+
+    cancelled = client.post(
+        f"/api/executions/{bob_record.execution_id}/cancel",
+        headers={"X-CSRF-Token": csrf},
+    )
+    assert cancelled.status_code == 404
+
+    history = client.get(f"/api/executions/{bob_record.execution_id}/history")
+    assert history.status_code == 404
+
+    assert client.get("/api/executions").json()["executions"] == []
+
+
+def test_invalid_launch_input_returns_422(execution_app) -> None:
+    client = execution_app.client
+    csrf = _login(client)
+
+    response = client.post(
+        "/api/executions",
+        json=_launch_payload("not-a-key"),
+        headers={"X-CSRF-Token": csrf},
+    )
+
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "invalid_launch_request"
+    assert client.get("/api/executions").json()["executions"] == []
+
+
+def test_unconnected_github_prevents_launch(tmp_path: Path) -> None:
+    app = create_app(
+        _settings(tmp_path),
+        git_runner=FakeGitRunner(),
+        git_credentials=FakeCredentialProvider(error=IntegrationNotConnected("Not connected.")),
+    )
+    with TestClient(app) as client:
+        csrf = _login(client)
+        response = client.post(
+            "/api/executions",
+            json=_launch_payload(),
+            headers={"X-CSRF-Token": csrf},
+        )
+
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "github_not_connected"

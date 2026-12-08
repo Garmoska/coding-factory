@@ -15,8 +15,10 @@ Python 3.13 / FastAPI modular monolith.
 | `code_factory/integrations/atlassian/` | Atlassian Remote MCP OAuth 2.1/DCR and Jira issue/comment adapter. |
 | `code_factory/integrations/github/` | GitHub OAuth App flow plus REST (default) and optional MCP repository-metadata adapters. |
 | `code_factory/integrations/llm/` | OpenAI-compatible LLM provider (DeepSeek development default, configurable base URL). |
+| `code_factory/execution/` | Five-state Execution records, atomic global Worker lock/claim, cancellation, startup recovery, append-only History, and the lifecycle service. |
+| `code_factory/workspace/` | Isolated per-user/Execution Workspace directories, ordinary Git CLI clone abstraction, credential injection, metadata, and 14-day cleanup eligibility. |
 | `code_factory/storage/` | Persistence contract (`base.py`) and the MVP filesystem JSON adapter (`filesystem.py`). |
-| `code_factory/main.py` | Application factory: wires settings, logging, storage, identity, integrations, middleware, and routes. |
+| `code_factory/main.py` | Application factory: wires settings, logging, storage, identity, integrations, execution infrastructure, middleware, and routes. |
 
 ## Local setup
 
@@ -66,6 +68,25 @@ uv run pytest tests/test_test_page.py
 
 Configuration uses the `CODE_FACTORY_` environment-variable prefix; see
 `../README.md` and `.env.example`.
+
+## Phase 3 endpoints
+
+- `GET /api/worker` — `idle`, `busy` (with the caller's issue/phase), or
+  `unavailable`. Busy details for another user are not disclosed.
+- `POST /api/executions` — launch requires CSRF and a connected GitHub account.
+  Returns `201` with a `Running` Execution after a fresh clone, or `409`
+  `worker_busy` / `duplicate_execution` / `github_not_connected` without creating
+  a record. There is no queue.
+- `GET /api/executions` — the caller's Executions, newest first.
+- `GET /api/executions/{id}` — ownership enforced; other users receive `404`.
+- `GET /api/executions/{id}/history` — Execution plus append-only History events.
+- `POST /api/executions/{id}/cancel` — requires CSRF; idempotent.
+
+Phase 3 has no agent Runtime. A launched Execution remains `Running` at phase
+`workspace_ready` until cancelled or until the server restarts, in which case
+startup recovery marks it `Interrupted` (never auto-resumed). Git clone success
+is not claimed until live credentials/repository access are available; unit
+tests use a mocked Git process.
 
 ## Phase 2 endpoints
 

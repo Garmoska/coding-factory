@@ -71,6 +71,13 @@ class Settings(BaseSettings):
     github_mcp_read_only: bool = True
     github_request_timeout_seconds: float = 30.0
 
+    # Execution infrastructure and Workspaces.
+    workspace_root: Path = Path("var/workspaces")
+    workspace_retention_days: int = 14
+    git_executable: str = "git"
+    git_clone_timeout_seconds: float = 300.0
+    github_clone_base_url: str = "https://github.com"
+
     # OpenAI-compatible LLM provider (DeepSeek development default).
     llm_base_url: str = "https://api.deepseek.com"
     llm_chat_path: str = "/chat/completions"
@@ -93,6 +100,7 @@ class Settings(BaseSettings):
     @field_validator(
         "atlassian_request_timeout_seconds",
         "github_request_timeout_seconds",
+        "git_clone_timeout_seconds",
         "llm_timeout_seconds",
         "llm_readiness_timeout_seconds",
     )
@@ -101,6 +109,20 @@ class Settings(BaseSettings):
         if value <= 0:
             raise ValueError("Timeouts must be positive.")
         return value
+
+    @field_validator("workspace_retention_days")
+    @classmethod
+    def _validate_retention(cls, value: int) -> int:
+        if value <= 0:
+            raise ValueError("workspace_retention_days must be positive.")
+        return value
+
+    @field_validator("github_clone_base_url")
+    @classmethod
+    def _validate_clone_base_url(cls, value: str) -> str:
+        if not value.startswith(("https://", "http://")):
+            raise ValueError("github_clone_base_url must be an http(s) URL.")
+        return value.rstrip("/")
 
     @field_validator("session_idle_timeout_minutes", "session_absolute_timeout_hours")
     @classmethod

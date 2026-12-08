@@ -57,6 +57,14 @@ class GitHubAdapterBase:
     async def get_repository(self, user_key: str, owner: str, repo: str) -> RepositoryInfo:
         raise NotImplementedError
 
+    async def access_token(self, user_key: str) -> str:
+        """Return a valid per-user token for Runtime Git System Operations.
+
+        Never call this from an agent tool; the value is passed only to the
+        backend Git CLI environment.
+        """
+        return await self._access_token(user_key)
+
     async def _access_token(self, user_key: str) -> str:
         if not self.is_configured():
             raise IntegrationNotConfigured(

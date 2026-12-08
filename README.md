@@ -2,12 +2,14 @@
 
 A tool that creates source code based on Jira tickets.
 
-> **Current status:** Phase 2 backend implementation is complete and awaiting
-> review. It adds local identity/sessions, encrypted per-user token storage,
-> Atlassian Remote MCP OAuth/Jira, GitHub OAuth + REST repository metadata
-> (MCP optional), and the DeepSeek-compatible LLM provider. Live integration
-> calls require your credentials; unit tests use mocks. Corporate OIDC/SSO, the
-> agent runtime, and execution workflows are not implemented yet.
+> **Current status:** Phase 3 backend implementation is complete and awaiting
+> review. It adds durable five-state Execution records, an atomic global Worker
+> lock, cancellation, startup recovery, isolated per-Execution Workspaces with
+> fresh Git clones, append-only History, and 14-day cleanup eligibility. There
+> is still no agent Runtime: a launched Execution remains `Running` until it is
+> cancelled or recovered as `Interrupted`. Live Git clone success has not been
+> verified without real GitHub credentials; unit tests use a mocked Git process.
+> Corporate OIDC/SSO and the LLM Tool Calling runtime remain unimplemented.
 
 ## Repository layout
 
@@ -19,8 +21,9 @@ ai-specs/  Authoritative architecture and phase instructions
 
 Within the backend, `src/code_factory/` separates `api/` (HTTP), `core/`
 (configuration and logging), `identity/` (local identity and server-side
-sessions), `integrations/` (OAuth, MCP, Atlassian, GitHub, LLM), and `storage/`
-(interface-first persistence).
+sessions), `integrations/` (OAuth, MCP, Atlassian, GitHub, LLM), `execution/`
+(records, Worker lock, History), `workspace/` (fresh clones and cleanup), and
+`storage/` (interface-first persistence).
 
 ## Prerequisites
 
@@ -45,6 +48,12 @@ Endpoints:
 - `GET http://127.0.0.1:8000/api/health` — process liveness.
 - `GET http://127.0.0.1:8000/api/readiness` — foundation readiness (storage only;
   integrations report `not_configured`).
+- `GET /api/worker` — Worker availability and the caller's busy issue/phase.
+- `POST /api/executions`, `GET /api/executions`, `GET /api/executions/{id}`,
+  `GET /api/executions/{id}/history`, `POST /api/executions/{id}/cancel` —
+  launch, status, History, and cancellation. Launch requires a connected GitHub
+  account and creates one `Running` Execution with a fresh clone; a busy Worker
+  rejects the launch with no queued record.
 
 Backend checks:
 
@@ -137,11 +146,21 @@ All backend settings use the `CODE_FACTORY_` environment-variable prefix.
 | `CODE_FACTORY_APP_ENV` | `development` | `development`, `test`, or `production` |
 | `CODE_FACTORY_LOG_LEVEL` | `INFO` | Python log level |
 | `CODE_FACTORY_STORAGE_ROOT` | `var/storage` | Root for the filesystem JSON adapter |
+| `CODE_FACTORY_WORKSPACE_ROOT` | `var/workspaces` | Root for isolated Execution Workspaces |
+| `CODE_FACTORY_WORKSPACE_RETENTION_DAYS` | `14` | Days after last use before inactive Workspace cleanup |
+| `CODE_FACTORY_GIT_CLONE_BASE_URL` | `https://github.com` | Base URL used to build clone URLs |
 | `CODE_FACTORY_CORS_ORIGINS` | `http://localhost:5173` | Comma-separated allowed origins |
 | `CODE_FACTORY_SECRET_KEY` | unset | Secret value masked in logs and settings output |
 
 Phase 2 adds identity/session, token-encryption, Atlassian, GitHub, and LLM
-keys. The full commented inventory is in `backend/.env.example`.
+keys. Phase 3 adds Workspace, Git CLI, clone-timeout, and clone-base keys. The
+full commented inventory is in `backend/.env.example`.
+
+Execution storage uses `storage/executions/`, `storage/history/`,
+`storage/workspaces/`, `storage/worker/`, and `storage/locks/worker.lock`.
+Business logic depends on storage interfaces, not this layout. Workspace trees
+live under `workspace_root/<owner_hash>/<execution_id>/repo/`. Cleanup never
+deletes active or pending Workspaces, and History survives Workspace deletion.
 
 Logs are emitted as single-line JSON. Sensitive keys and configured secret
 values are redacted before output.

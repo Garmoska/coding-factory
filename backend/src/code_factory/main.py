@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from contextlib import asynccontextmanager
 from datetime import timedelta
+from pathlib import Path
 
 import httpx
 from fastapi import FastAPI
@@ -13,11 +14,16 @@ from fastapi.middleware.cors import CORSMiddleware
 from . import __version__
 from .api.errors import install_error_handlers
 from .api.routes.auth import router as auth_router
+from .api.routes.executions import router as executions_router
 from .api.routes.health import router as health_router
 from .api.routes.integrations import router as integrations_router
 from .api.routes.test_page import router as test_page_router
 from .core.config import Settings, load_settings
 from .core.logging import configure_logging
+from .execution.history import JsonExecutionHistory
+from .execution.service import ExecutionManager
+from .execution.store import JsonExecutionStore
+from .execution.worker_lock import WorkerClaimStore, WorkerGuard, WorkerLock
 from .identity.local import LocalIdentityProvider
 from .identity.sessions import SessionStore
 from .integrations.atlassian.adapter import AtlassianJiraAdapter
@@ -30,12 +36,24 @@ from .integrations.mcp.client import sdk_mcp_client_factory
 from .integrations.oauth.crypto import TokenCipher, TokenEncryptionUnavailable
 from .integrations.oauth.token_store import DisabledTokenStore, EncryptedTokenStore
 from .storage.filesystem import JsonFileStorage
+from .workspace.credentials import GitCredentialProvider, GitHubCredentialProvider
+from .workspace.git import GitCliRunner
+from .workspace.manager import WorkspaceManager
 
 logger = logging.getLogger(__name__)
 
 
-def create_app(settings: Settings | None = None) -> FastAPI:
-    """Build the application; kept as a factory to avoid import-time side effects."""
+def create_app(
+    settings: Settings | None = None,
+    *,
+    git_runner: GitCliRunner | None = None,
+    git_credentials: GitCredentialProvider | None = None,
+) -> FastAPI:
+    """Build the application; kept as a factory to avoid import-time side effects.
+
+    ``git_runner`` and ``git_credentials`` are injectable test seams. Production
+    uses the real Git CLI and the connected GitHub adapter.
+    """
     settings = settings or load_settings()
     configure_logging(settings)
 
@@ -77,9 +95,35 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     github_oauth = GitHubOAuthService(settings, http_client=github_http)
     llm = OpenAICompatibleProvider(settings, http_client=llm_http)
 
+    execution_store = JsonExecutionStore(storage)
+    execution_history = JsonExecutionHistory(storage)
+    workspace_manager = WorkspaceManager(
+        storage,
+        settings.workspace_root,
+        git_runner
+        or GitCliRunner(
+            settings.git_executable,
+            timeout_seconds=settings.git_clone_timeout_seconds,
+        ),
+        retention_days=settings.workspace_retention_days,
+    )
+    worker_guard = WorkerGuard(
+        WorkerLock(Path(settings.storage_root) / "locks" / "worker.lock"),
+        WorkerClaimStore(storage),
+    )
+    executions = ExecutionManager(
+        store=execution_store,
+        history=execution_history,
+        workspace=workspace_manager,
+        worker=worker_guard,
+        clone_base_url=settings.github_clone_base_url,
+    )
+
     @asynccontextmanager
     async def lifespan(_: FastAPI):
+        executions.recover()
         yield
+        executions.shutdown()
         for client in clients:
             await client.aclose()
 
@@ -100,6 +144,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         else GitHubRestAdapter(settings, github_oauth, token_store, github_http)
     )
     app.state.llm = llm
+    app.state.executions = executions
+    app.state.git_credentials = git_credentials or GitHubCredentialProvider(app.state.github)
 
     app.add_middleware(
         CORSMiddleware,
@@ -113,6 +159,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(health_router, prefix=settings.api_prefix)
     app.include_router(auth_router, prefix=settings.api_prefix)
     app.include_router(integrations_router, prefix=settings.api_prefix)
+    app.include_router(executions_router, prefix=settings.api_prefix)
     if settings.app_env != "production":
         app.include_router(test_page_router)
 

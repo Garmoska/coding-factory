@@ -1,0 +1,341 @@
+"""Execution lifecycle tests: launch, busy rejection, cancel, recovery, cleanup."""
+
+from __future__ import annotations
+
+import uuid
+from pathlib import Path
+
+import pytest
+
+from code_factory.execution.models import (
+    ExecutionStatus,
+    InvalidLaunchRequest,
+)
+from code_factory.execution.service import ExecutionServiceError
+from code_factory.execution.store import ExecutionStoreError
+from code_factory.execution.worker_lock import WorkerLock
+from code_factory.workspace.git import GitError
+from tests.fakes import (
+    FakeClock,
+    FakeGitRunner,
+    build_execution_harness,
+    launch_execution,
+    make_execution_record,
+)
+
+
+def _json_text(root: Path) -> str:
+    return "\n".join(path.read_text(encoding="utf-8") for path in root.rglob("*.json"))
+
+
+def test_launch_creates_running_execution_and_workspace(tmp_path: Path) -> None:
+    harness = build_execution_harness(tmp_path)
+
+    record = launch_execution(harness, token="s3cr3t-token")
+
+    assert record.status is ExecutionStatus.RUNNING
+    assert record.phase == "workspace_ready"
+    assert record.base_commit_sha == "a" * 40
+    assert record.workspace_path is not None
+    assert Path(record.workspace_path).is_dir()
+    assert harness.worker.current() is not None
+    assert harness.worker.current().phase == "workspace_ready"
+    events = harness.history.list_events(
+        user_key="alice",
+        jira_issue_key=record.jira_issue_key,
+        execution_id=record.execution_id,
+    )
+    assert {event["event_type"] for event in events} == {
+        "execution_created",
+        "workspace_provisioned",
+    }
+    assert len(events) == 2
+    assert "s3cr3t-token" not in _json_text(tmp_path / "storage")
+    assert "s3cr3t-token" not in str(events)
+    assert harness.git.last_env["GIT_CONFIG_VALUE_0"]
+
+    harness.manager.cancel("alice", record.execution_id)
+
+
+def test_busy_and_duplicate_launches_are_rejected_without_new_record(
+    tmp_path: Path,
+) -> None:
+    harness = build_execution_harness(tmp_path)
+    first = launch_execution(harness)
+
+    with pytest.raises(ExecutionServiceError) as busy:
+        launch_execution(harness, issue="ABC-2")
+    assert busy.value.code == "worker_busy"
+    assert busy.value.status_code == 409
+    assert busy.value.details is not None
+    assert busy.value.details["jira_issue_key"] == "ABC-1"
+    assert busy.value.details["phase"] == "workspace_ready"
+
+    with pytest.raises(ExecutionServiceError) as duplicate:
+        launch_execution(harness)
+    assert duplicate.value.code == "duplicate_execution"
+    assert duplicate.value.details is not None
+    assert duplicate.value.details["execution_id"] == first.execution_id
+
+    with pytest.raises(ExecutionServiceError) as other_user:
+        launch_execution(harness, owner="bob", issue="ABC-3")
+    assert other_user.value.code == "worker_busy"
+    assert other_user.value.details is None
+
+    assert len(harness.store.list_all()) == 1
+    harness.manager.cancel("alice", first.execution_id)
+
+
+def test_rejected_launch_creates_no_execution(tmp_path: Path) -> None:
+    harness = build_execution_harness(tmp_path)
+
+    with pytest.raises(InvalidLaunchRequest):
+        launch_execution(harness, issue="not-a-jira-key")
+    with pytest.raises(ExecutionServiceError) as no_token:
+        launch_execution(harness, token="")
+    assert no_token.value.code == "github_not_connected"
+
+    assert harness.store.list_all() == []
+    assert harness.worker.observe() is None
+
+
+def test_new_attempt_gets_new_id_and_fresh_workspace(tmp_path: Path) -> None:
+    harness = build_execution_harness(tmp_path)
+    first = launch_execution(harness)
+    first_path = first.workspace_path
+    harness.manager.cancel("alice", first.execution_id)
+
+    harness.clock.advance(hours=1)
+    second = launch_execution(harness)
+
+    assert second.execution_id != first.execution_id
+    assert second.workspace_path != first_path
+    assert Path(second.workspace_path).is_dir()
+    assert len(harness.store.list_all()) == 2
+    harness.manager.cancel("alice", second.execution_id)
+
+
+def test_cancel_is_idempotent(tmp_path: Path) -> None:
+    harness = build_execution_harness(tmp_path)
+    record = launch_execution(harness)
+
+    cancelled = harness.manager.cancel("alice", record.execution_id)
+    again = harness.manager.cancel("alice", record.execution_id)
+
+    assert cancelled.status is ExecutionStatus.CANCELLED
+    assert again.status is ExecutionStatus.CANCELLED
+    assert cancelled.finished_at is not None
+    assert cancel_events(harness, record) == 1
+    assert harness.worker.observe() is None
+
+
+def cancel_events(harness, record) -> int:
+    events = harness.history.list_events(
+        user_key="alice",
+        jira_issue_key=record.jira_issue_key,
+        execution_id=record.execution_id,
+    )
+    return sum(1 for event in events if event["event_type"] == "status_changed")
+
+
+def test_terminal_execution_cannot_be_cancelled(tmp_path: Path) -> None:
+    harness = build_execution_harness(tmp_path)
+    record = make_execution_record(status=ExecutionStatus.FAILED)
+    harness.store.create(record)
+
+    with pytest.raises(ExecutionServiceError) as exc_info:
+        harness.manager.cancel("alice", record.execution_id)
+
+    assert exc_info.value.code == "invalid_transition"
+    assert exc_info.value.status_code == 409
+
+
+def test_cross_user_access_is_denied(tmp_path: Path) -> None:
+    harness = build_execution_harness(tmp_path)
+    record = make_execution_record()
+    harness.store.create(record)
+
+    with pytest.raises(ExecutionServiceError) as get_error:
+        harness.manager.get_for_user("bob", record.execution_id)
+    assert get_error.value.status_code == 404
+
+    with pytest.raises(ExecutionServiceError) as cancel_error:
+        harness.manager.cancel("bob", record.execution_id)
+    assert cancel_error.value.status_code == 404
+
+    assert harness.manager.list_for_user("bob") == []
+
+
+def test_recovery_marks_running_interrupted_and_skips_corrupt_records(
+    tmp_path: Path,
+) -> None:
+    harness = build_execution_harness(tmp_path)
+    running = make_execution_record(owner="alice")
+    completed = make_execution_record(owner="carol", status=ExecutionStatus.COMPLETED)
+    harness.store.create(running)
+    harness.store.create(completed)
+
+    corrupt_id = str(uuid.uuid4())
+    corrupt_path = tmp_path / "storage" / "executions" / f"{corrupt_id}.json"
+    corrupt_path.parent.mkdir(parents=True, exist_ok=True)
+    corrupt_path.write_text("{broken", encoding="utf-8")
+
+    harness.manager.recover()
+
+    recovered = harness.store.get(running.execution_id)
+    assert recovered is not None
+    assert recovered.status is ExecutionStatus.INTERRUPTED
+    assert recovered.error is not None
+    assert recovered.error["code"] == "server_restart"
+    assert harness.store.get(completed.execution_id).status is ExecutionStatus.COMPLETED
+    assert corrupt_path.exists()
+    with pytest.raises(ExecutionStoreError):
+        harness.store.get(corrupt_id)
+
+    events = harness.history.list_events(
+        user_key="alice",
+        jira_issue_key=running.jira_issue_key,
+        execution_id=running.execution_id,
+    )
+    assert events[-1]["details"]["reason"] == "server_restart"
+    assert harness.manager.worker_view("alice") == {"status": "idle"}
+
+
+def test_recovery_skips_when_another_instance_holds_the_lock(tmp_path: Path) -> None:
+    harness = build_execution_harness(tmp_path)
+    running = make_execution_record()
+    harness.store.create(running)
+    blocker = WorkerLock(harness.worker.lock_path)
+    assert blocker.try_acquire() is True
+
+    try:
+        harness.manager.recover()
+
+        assert harness.manager.worker_available is False
+        assert harness.manager.worker_view("alice") == {"status": "unavailable"}
+        assert harness.store.get(running.execution_id).status is ExecutionStatus.RUNNING
+        with pytest.raises(ExecutionServiceError) as exc_info:
+            launch_execution(harness, issue="ABC-9")
+        assert exc_info.value.code == "worker_unavailable"
+    finally:
+        blocker.release()
+
+
+def test_cleanup_preserves_active_workspace_and_history(tmp_path: Path) -> None:
+    clock = FakeClock()
+    harness = build_execution_harness(tmp_path, clock=clock)
+    record = launch_execution(harness)
+
+    clock.advance(days=30)
+    assert harness.manager.cleanup_workspaces() == []
+
+    harness.manager.cancel("alice", record.execution_id)
+    clock.advance(days=13)
+    assert harness.manager.cleanup_workspaces() == []
+
+    clock.advance(days=1)
+    assert harness.manager.cleanup_workspaces() == [record.execution_id]
+    assert not Path(record.workspace_path).parent.exists()
+    assert harness.store.get(record.execution_id) is not None
+    assert cancel_events(harness, record) == 1
+
+
+def test_cleanup_preserves_pending_workspace(tmp_path: Path) -> None:
+    clock = FakeClock()
+    harness = build_execution_harness(tmp_path, clock=clock)
+    record = launch_execution(harness)
+    harness.manager.cancel("alice", record.execution_id)
+    harness.workspace.set_pending(record.execution_id, True)
+
+    clock.advance(days=30)
+    assert harness.manager.cleanup_workspaces() == []
+    assert Path(record.workspace_path).parent.exists()
+
+    harness.workspace.set_pending(record.execution_id, False)
+    assert harness.manager.cleanup_workspaces() == [record.execution_id]
+
+
+def test_clone_failure_marks_failed_and_preserves_sanitized_diagnostics(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    error = GitError(
+        "Git command failed.",
+        stderr=("fatal: https://user:pass@github.com/org/repo.git Authorization: Basic abc123"),
+    )
+    harness = build_execution_harness(tmp_path, git=FakeGitRunner(error=error))
+
+    with pytest.raises(ExecutionServiceError) as exc_info:
+        launch_execution(harness, token="raw-secret-token")
+
+    assert exc_info.value.code == "workspace_provision_failed"
+    [record] = harness.store.list_all()
+    assert record.status is ExecutionStatus.FAILED
+    assert record.error is not None
+    assert record.error["code"] == "clone_failed"
+    diagnostics = " ".join(record.diagnostics)
+    assert "user:pass" not in diagnostics
+    assert "abc123" not in diagnostics
+    assert "raw-secret-token" not in _json_text(tmp_path / "storage")
+    assert "raw-secret-token" not in caplog.text
+    assert harness.worker.observe() is None
+    assert not Path(record.workspace_path or "").parent.exists()
+
+
+def test_unexpected_provisioning_error_still_releases_the_worker(tmp_path: Path) -> None:
+    def explode(_controller) -> None:
+        raise RuntimeError("unexpected")
+
+    harness = build_execution_harness(tmp_path, git=FakeGitRunner(on_clone=explode))
+
+    with pytest.raises(ExecutionServiceError) as exc_info:
+        launch_execution(harness)
+
+    assert exc_info.value.code == "workspace_provision_failed"
+    [record] = harness.store.list_all()
+    assert record.status is ExecutionStatus.FAILED
+    assert record.error is not None
+    assert record.error["code"] == "workspace_provision_error"
+    assert harness.worker.observe() is None
+
+
+def test_cancellation_during_provisioning_marks_cancelled(tmp_path: Path) -> None:
+    def cancel_then_fail(controller) -> None:
+        controller.request_cancel()
+        raise GitError("Git command failed.", stderr="terminated", cancelled=True)
+
+    harness = build_execution_harness(tmp_path, git=FakeGitRunner(on_clone=cancel_then_fail))
+
+    with pytest.raises(ExecutionServiceError) as exc_info:
+        launch_execution(harness)
+
+    assert exc_info.value.code == "execution_cancelled"
+    [record] = harness.store.list_all()
+    assert record.status is ExecutionStatus.CANCELLED
+    assert harness.worker.observe() is None
+
+
+def test_worker_view_hides_other_users_issue_details(tmp_path: Path) -> None:
+    harness = build_execution_harness(tmp_path)
+    assert harness.manager.worker_view("alice") == {"status": "idle"}
+
+    record = launch_execution(harness)
+
+    own = harness.manager.worker_view("alice")
+    assert own["status"] == "busy"
+    assert own["execution"]["jira_issue_key"] == "ABC-1"
+    assert own["execution"]["phase"] == "workspace_ready"
+    assert harness.manager.worker_view("bob") == {"status": "busy"}
+
+    harness.manager.cancel("alice", record.execution_id)
+
+
+def test_shutdown_releases_lock_and_restart_marks_interrupted(tmp_path: Path) -> None:
+    harness = build_execution_harness(tmp_path)
+    record = launch_execution(harness)
+
+    harness.manager.shutdown()
+    assert harness.worker.observe() is None
+    assert harness.store.get(record.execution_id).status is ExecutionStatus.RUNNING
+
+    harness.manager.recover()
+    assert harness.store.get(record.execution_id).status is ExecutionStatus.INTERRUPTED
