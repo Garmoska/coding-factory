@@ -1,0 +1,162 @@
+"""Server-side sessions with opaque identifiers and CSRF tokens.
+
+Session state never lives in the browser cookie. The cookie carries only an
+opaque random identifier; the record is persisted through the storage
+abstraction.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import secrets
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+from ..storage.base import StorageBackend, StorageNotFoundError
+from .base import UserIdentity
+
+
+def utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+def _as_iso(value: datetime) -> str:
+    return value.astimezone(UTC).isoformat()
+
+
+def _parse_iso(value: str) -> datetime:
+    parsed = datetime.fromisoformat(value)
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
+
+
+@dataclass
+class Session:
+    """One authenticated browser session."""
+
+    user_key: str
+    display_name: str | None
+    provider: str
+    created_at: datetime
+    last_seen: datetime
+    expires_at: datetime
+    csrf_token: str
+    pending: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "user_key": self.user_key,
+            "display_name": self.display_name,
+            "provider": self.provider,
+            "created_at": _as_iso(self.created_at),
+            "last_seen": _as_iso(self.last_seen),
+            "expires_at": _as_iso(self.expires_at),
+            "csrf_token": self.csrf_token,
+            "pending": self.pending,
+        }
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> Session:
+        return cls(
+            user_key=str(raw["user_key"]),
+            display_name=raw.get("display_name"),
+            provider=str(raw.get("provider", "local")),
+            created_at=_parse_iso(raw["created_at"]),
+            last_seen=_parse_iso(raw["last_seen"]),
+            expires_at=_parse_iso(raw["expires_at"]),
+            csrf_token=str(raw["csrf_token"]),
+            pending=dict(raw.get("pending") or {}),
+        )
+
+
+class SessionStore:
+    """Persist sessions behind the storage interface."""
+
+    def __init__(
+        self,
+        storage: StorageBackend,
+        *,
+        idle_timeout: timedelta,
+        absolute_timeout: timedelta,
+        now: Callable[[], datetime] = utc_now,
+    ) -> None:
+        self._storage = storage
+        self._idle_timeout = idle_timeout
+        self._absolute_timeout = absolute_timeout
+        self._now = now
+
+    @staticmethod
+    def _key(session_id: str) -> str:
+        digest = hashlib.sha256(session_id.encode("utf-8")).hexdigest()
+        return f"sessions/{digest}"
+
+    def _save(self, session_id: str, session: Session) -> None:
+        self._storage.write_json(self._key(session_id), session.to_dict())
+
+    def _delete_quietly(self, session_id: str) -> None:
+        try:
+            self._storage.delete(self._key(session_id))
+        except StorageNotFoundError:
+            pass
+
+    def create(self, user: UserIdentity) -> tuple[str, Session]:
+        """Create a session and return the opaque ID and record."""
+        now = self._now()
+        session_id = secrets.token_urlsafe(32)
+        session = Session(
+            user_key=user.user_key,
+            display_name=user.display_name,
+            provider=user.provider,
+            created_at=now,
+            last_seen=now,
+            expires_at=now + min(self._idle_timeout, self._absolute_timeout),
+            csrf_token=secrets.token_urlsafe(32),
+        )
+        self._save(session_id, session)
+        return session_id, session
+
+    def get(self, session_id: str) -> Session | None:
+        """Return a live session, refreshing its idle expiry."""
+        try:
+            raw = self._storage.read_json(self._key(session_id))
+        except StorageNotFoundError:
+            return None
+        session = Session.from_dict(raw)
+        now = self._now()
+        if now >= session.expires_at:
+            self._delete_quietly(session_id)
+            return None
+
+        session.last_seen = now
+        session.expires_at = min(
+            now + self._idle_timeout,
+            session.created_at + self._absolute_timeout,
+        )
+        self._save(session_id, session)
+        return session
+
+    def delete(self, session_id: str) -> None:
+        self._delete_quietly(session_id)
+
+    def set_pending(
+        self, session_id: str, provider: str, pending: dict[str, Any]
+    ) -> Session | None:
+        """Store a one-time pending authorization for a provider."""
+        session = self.get(session_id)
+        if session is None:
+            return None
+        session.pending[provider] = pending
+        self._save(session_id, session)
+        return session
+
+    def take_pending(self, session_id: str, provider: str) -> dict[str, Any] | None:
+        """Remove and return a pending authorization (one-time use)."""
+        session = self.get(session_id)
+        if session is None:
+            return None
+        pending = session.pending.pop(provider, None)
+        self._save(session_id, session)
+        return pending

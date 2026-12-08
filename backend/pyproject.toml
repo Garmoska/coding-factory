@@ -4,7 +4,10 @@ version = "0.1.0"
 description = "Code Factory backend foundation (FastAPI modular monolith)."
 requires-python = ">=3.13"
 dependencies = [
+    "cryptography>=51.0.1",
     "fastapi>=0.165.2",
+    "httpx>=0.29.0",
+    "mcp>=2.3.0",
     "pydantic-settings>=2.16.4",
     "uvicorn[standard]>=0.56.0",
 ]
@@ -19,6 +22,8 @@ packages = ["src/code_factory"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 
 [tool.ruff]
 line-length = 100
@@ -30,7 +35,7 @@ select = ["E", "F", "I", "UP", "B"]
 
 [dependency-groups]
 dev = [
-    "httpx>=0.29.0",
     "pytest>=9.2.0",
+    "pytest-asyncio>=1.5.0",
     "ruff>=0.17.6",
 ]

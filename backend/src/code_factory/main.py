@@ -3,15 +3,32 @@
 from __future__ import annotations
 
 import logging
+from contextlib import asynccontextmanager
+from datetime import timedelta
 
+import httpx
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from . import __version__
 from .api.errors import install_error_handlers
+from .api.routes.auth import router as auth_router
 from .api.routes.health import router as health_router
+from .api.routes.integrations import router as integrations_router
+from .api.routes.test_page import router as test_page_router
 from .core.config import Settings, load_settings
 from .core.logging import configure_logging
+from .identity.local import LocalIdentityProvider
+from .identity.sessions import SessionStore
+from .integrations.atlassian.adapter import AtlassianJiraAdapter
+from .integrations.atlassian.oauth import AtlassianOAuthService
+from .integrations.github.adapter import GitHubMcpAdapter
+from .integrations.github.oauth import GitHubOAuthService
+from .integrations.github.rest_adapter import GitHubRestAdapter
+from .integrations.llm.openai_compatible import OpenAICompatibleProvider
+from .integrations.mcp.client import sdk_mcp_client_factory
+from .integrations.oauth.crypto import TokenCipher, TokenEncryptionUnavailable
+from .integrations.oauth.token_store import DisabledTokenStore, EncryptedTokenStore
 from .storage.filesystem import JsonFileStorage
 
 logger = logging.getLogger(__name__)
@@ -22,9 +39,67 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or load_settings()
     configure_logging(settings)
 
-    app = FastAPI(title=settings.app_name, version=__version__)
+    storage = JsonFileStorage(settings.storage_root)
+    sessions = SessionStore(
+        storage,
+        idle_timeout=timedelta(minutes=settings.session_idle_timeout_minutes),
+        absolute_timeout=timedelta(hours=settings.session_absolute_timeout_hours),
+    )
+
+    try:
+        cipher = TokenCipher(
+            settings.token_encryption_key,
+            key_version=settings.token_encryption_key_version,
+        )
+        token_store = EncryptedTokenStore(storage, cipher)
+    except TokenEncryptionUnavailable as exc:
+        token_store = DisabledTokenStore(str(exc))
+        logger.warning(
+            "token_encryption_disabled",
+            extra={"context": {"reason": str(exc)}},
+        )
+
+    atlassian_http = httpx.AsyncClient(
+        timeout=settings.atlassian_request_timeout_seconds,
+        follow_redirects=False,
+    )
+    github_http = httpx.AsyncClient(
+        timeout=settings.github_request_timeout_seconds,
+        follow_redirects=False,
+    )
+    llm_http = httpx.AsyncClient(
+        timeout=settings.llm_timeout_seconds,
+        verify=settings.llm_verify_tls,
+    )
+    clients = (atlassian_http, github_http, llm_http)
+
+    atlassian_oauth = AtlassianOAuthService(settings, http_client=atlassian_http)
+    github_oauth = GitHubOAuthService(settings, http_client=github_http)
+    llm = OpenAICompatibleProvider(settings, http_client=llm_http)
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI):
+        yield
+        for client in clients:
+            await client.aclose()
+
+    app = FastAPI(title=settings.app_name, version=__version__, lifespan=lifespan)
     app.state.settings = settings
-    app.state.storage = JsonFileStorage(settings.storage_root)
+    app.state.storage = storage
+    app.state.sessions = sessions
+    app.state.identity = LocalIdentityProvider(settings)
+    app.state.tokens = token_store
+    app.state.atlassian_oauth = atlassian_oauth
+    app.state.atlassian = AtlassianJiraAdapter(
+        settings, atlassian_oauth, token_store, sdk_mcp_client_factory
+    )
+    app.state.github_oauth = github_oauth
+    app.state.github = (
+        GitHubMcpAdapter(settings, github_oauth, token_store, sdk_mcp_client_factory)
+        if settings.github_metadata_mode == "mcp"
+        else GitHubRestAdapter(settings, github_oauth, token_store, github_http)
+    )
+    app.state.llm = llm
 
     app.add_middleware(
         CORSMiddleware,
@@ -36,9 +111,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     install_error_handlers(app)
     app.include_router(health_router, prefix=settings.api_prefix)
+    app.include_router(auth_router, prefix=settings.api_prefix)
+    app.include_router(integrations_router, prefix=settings.api_prefix)
+    if settings.app_env != "production":
+        app.include_router(test_page_router)
+
+    if settings.app_env == "production" and settings.local_auth_enabled is True:
+        logger.warning("local_identity_enabled_in_production")
+    if not settings.local_auth_effective:
+        logger.info("identity_provider_not_configured")
 
     logger.info(
         "application_configured",
-        extra={"context": {"environment": settings.app_env, "api_prefix": settings.api_prefix}},
+        extra={
+            "context": {
+                "environment": settings.app_env,
+                "api_prefix": settings.api_prefix,
+                "identity_mode": "local" if settings.local_auth_effective else "sso",
+            }
+        },
     )
     return app

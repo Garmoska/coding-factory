@@ -29,6 +29,60 @@ class Settings(BaseSettings):
     cors_origins: str = "http://localhost:5173"
     secret_key: SecretStr | None = None
 
+    # Identity and sessions (open-source default: local user).
+    local_auth_enabled: bool | None = None
+    local_user_id: str = "local-user"
+    local_display_name: str | None = None
+    session_cookie_name: str = "code_factory_session"
+    session_idle_timeout_minutes: int = 60
+    session_absolute_timeout_hours: int = 12
+    session_cookie_secure: bool | None = None
+    session_cookie_samesite: Literal["lax", "strict", "none"] = "lax"
+    session_cookie_domain: str | None = None
+
+    # Per-user OAuth token encryption at rest.
+    token_encryption_key: SecretStr | None = None
+    token_encryption_key_version: int = 1
+
+    # Atlassian Remote MCP.
+    atlassian_site_url: str | None = None
+    atlassian_mcp_base_uri: str = "https://mcp.atlassian.com"
+    atlassian_mcp_endpoint: str = "/v2/mcp"
+    atlassian_client_name: str = "Code Factory"
+    atlassian_client_id: str | None = None
+    atlassian_client_secret: SecretStr | None = None
+    atlassian_redirect_uri: str = "http://127.0.0.1:8000/api/integrations/atlassian/callback"
+    atlassian_scopes: str | None = None
+    atlassian_cloud_id: str | None = None
+    atlassian_request_timeout_seconds: float = 30.0
+    atlassian_send_resource_indicator: bool = True
+    atlassian_send_audience_and_prompt: bool = False
+
+    # GitHub OAuth App + self-hosted Remote MCP.
+    github_client_id: str | None = None
+    github_client_secret: SecretStr | None = None
+    github_redirect_uri: str = "http://127.0.0.1:8000/api/integrations/github/callback"
+    github_scopes: str = "read:user public_repo"
+    github_authorize_url: str = "https://github.com/login/oauth/authorize"
+    github_token_url: str = "https://github.com/login/oauth/access_token"
+    github_api_base_url: str = "https://api.github.com"
+    github_metadata_mode: Literal["rest", "mcp"] = "rest"
+    github_mcp_url: str | None = None
+    github_mcp_read_only: bool = True
+    github_request_timeout_seconds: float = 30.0
+
+    # OpenAI-compatible LLM provider (DeepSeek development default).
+    llm_base_url: str = "https://api.deepseek.com"
+    llm_chat_path: str = "/chat/completions"
+    llm_model: str = "deepseek-chat"
+    llm_api_key: SecretStr | None = None
+    llm_auth_header: str = "Authorization"
+    llm_auth_scheme: str = "Bearer"
+    llm_timeout_seconds: float = 60.0
+    llm_max_retries: int = 3
+    llm_verify_tls: bool = True
+    llm_readiness_timeout_seconds: float = 10.0
+
     @field_validator("api_prefix")
     @classmethod
     def _validate_api_prefix(cls, value: str) -> str:
@@ -36,10 +90,100 @@ class Settings(BaseSettings):
             raise ValueError("api_prefix must start with '/'.")
         return value.rstrip("/") or "/"
 
+    @field_validator(
+        "atlassian_request_timeout_seconds",
+        "github_request_timeout_seconds",
+        "llm_timeout_seconds",
+        "llm_readiness_timeout_seconds",
+    )
+    @classmethod
+    def _validate_positive_timeout(cls, value: float) -> float:
+        if value <= 0:
+            raise ValueError("Timeouts must be positive.")
+        return value
+
+    @field_validator("session_idle_timeout_minutes", "session_absolute_timeout_hours")
+    @classmethod
+    def _validate_positive_session_timeout(cls, value: int) -> int:
+        if value <= 0:
+            raise ValueError("Session timeouts must be positive.")
+        return value
+
+    @field_validator("llm_max_retries")
+    @classmethod
+    def _validate_retries(cls, value: int) -> int:
+        if value < 0:
+            raise ValueError("llm_max_retries must not be negative.")
+        return value
+
+    @field_validator("atlassian_mcp_base_uri")
+    @classmethod
+    def _validate_atlassian_mcp_base(cls, value: str) -> str:
+        if not value.startswith("https://"):
+            raise ValueError("atlassian_mcp_base_uri must use https://.")
+        return value.rstrip("/")
+
+    @field_validator("atlassian_mcp_endpoint")
+    @classmethod
+    def _validate_atlassian_mcp_endpoint(cls, value: str) -> str:
+        if not value.startswith("/"):
+            raise ValueError("atlassian_mcp_endpoint must start with '/'.")
+        return value
+
+    @field_validator("llm_chat_path")
+    @classmethod
+    def _validate_llm_chat_path(cls, value: str) -> str:
+        if not value.startswith("/"):
+            raise ValueError("llm_chat_path must start with '/'.")
+        return value
+
     @property
     def cors_origin_list(self) -> list[str]:
         """Return configured CORS origins as a clean list."""
         return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]
+
+    @property
+    def local_auth_effective(self) -> bool:
+        """Whether local identity is enabled for this environment."""
+        if self.local_auth_enabled is not None:
+            return self.local_auth_enabled
+        return self.app_env != "production"
+
+    @property
+    def session_cookie_secure_effective(self) -> bool:
+        """Whether the session cookie carries the Secure flag."""
+        if self.session_cookie_secure is not None:
+            return self.session_cookie_secure
+        return self.app_env == "production"
+
+    @property
+    def atlassian_mcp_url(self) -> str:
+        """Full Atlassian Remote MCP endpoint."""
+        return f"{self.atlassian_mcp_base_uri}{self.atlassian_mcp_endpoint}"
+
+    @property
+    def llm_chat_url(self) -> str:
+        """Full OpenAI-compatible chat-completions URL."""
+        return f"{self.llm_base_url.rstrip('/')}{self.llm_chat_path}"
+
+    @property
+    def llm_configured(self) -> bool:
+        """Whether an LLM endpoint and model are configured."""
+        return bool(self.llm_base_url.strip() and self.llm_model.strip())
+
+    @property
+    def atlassian_configured(self) -> bool:
+        """Whether the Atlassian integration has enough configuration to connect."""
+        return bool(self.atlassian_mcp_base_uri.strip() and self.atlassian_mcp_endpoint.strip())
+
+    @property
+    def github_configured(self) -> bool:
+        """Whether GitHub OAuth and repository metadata access are configured."""
+        if not (self.github_client_id and self.github_client_secret):
+            return False
+        if self.github_metadata_mode == "mcp":
+            return bool(self.github_mcp_url)
+        return bool(self.github_api_base_url.strip())
 
 
 def load_settings() -> Settings:

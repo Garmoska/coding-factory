@@ -26,7 +26,8 @@ def health(request: Request) -> dict[str, str]:
 
 @router.get("/readiness")
 def readiness(request: Request) -> JSONResponse:
-    """Report foundation readiness without claiming unimplemented integrations."""
+    """Report foundation readiness without claiming live integration success."""
+    settings = request.app.state.settings
     storage = request.app.state.storage
     checks: dict[str, dict[str, str]] = {}
 
@@ -36,10 +37,24 @@ def readiness(request: Request) -> JSONResponse:
     except Exception:
         checks["storage"] = {"status": "unavailable"}
 
-    ready = all(check["status"] == "ok" for check in checks.values())
+    identity_configured = settings.local_auth_effective
+    identity = {
+        "mode": "local" if identity_configured else "sso",
+        "status": "ok" if identity_configured else "not_configured",
+    }
+    integrations = {
+        "atlassian": {
+            "status": "configured" if settings.atlassian_configured else "not_configured"
+        },
+        "github": {"status": "configured" if settings.github_configured else "not_configured"},
+        "llm": {"status": "configured" if settings.llm_configured else "not_configured"},
+    }
+
+    ready = all(check["status"] == "ok" for check in checks.values()) and identity_configured
     body: dict[str, Any] = {
         "status": "ready" if ready else "not_ready",
         "checks": checks,
-        "integrations": {"status": "not_configured"},
+        "identity": identity,
+        "integrations": integrations,
     }
     return JSONResponse(status_code=200 if ready else 503, content=body)

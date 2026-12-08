@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Repository state
 
-Code Factory is currently **greenfield**. The repository contains only documentation (`README.md`, `ai-specs/`) plus `.gitignore` and IntelliJ metadata — there is no application code, build tooling, or test suite yet. Phase 0 is complete and accepted; Phase 1 (application foundation) is the next step and has not begun.
+Phase 0 and Phase 1 are complete and accepted. Phase 2 (identity and external integrations) is implemented and locally verified (123 backend tests); its handover awaits review. Phase 3 (execution infrastructure and persistence) has not started. The repository contains the Phase 1–2 backend/frontend foundation plus documentation.
 
 Do not assume any code path, file, or command exists. Inspect the tree before referencing one.
 
@@ -12,7 +12,7 @@ Do not assume any code path, file, or command exists. Inspect the tree before re
 
 An autonomous corporate software engineering platform. A user selects a Jira issue and a GitHub repository; the system analyzes the issue, plans the work, selects specialist agents, implements and tests changes, publishes one Git commit to the task branch, and reports back in Jira. Users interact through a web UI and Jira workflow, not a free-form chat agent.
 
-Tech stack: Python/FastAPI backend, React + TypeScript + Vite frontend, filesystem/JSON persistence, one internal corporate LLM endpoint, Git CLI for local Git operations.
+Tech stack: Python/FastAPI backend, React + TypeScript + Vite frontend, filesystem/JSON persistence, a configurable OpenAI-compatible LLM endpoint (DeepSeek development default; self-hosted/corporate URL supported), Git CLI for local Git operations.
 
 ## Authoritative documents
 
@@ -53,14 +53,17 @@ Violating any of these is an architecture change requiring explicit approval:
 - **Credential isolation:** secrets never enter LLM context, agent reports, logs, diagnostics, History, or Git. Persisted OAuth tokens must be encrypted at rest, never plaintext.
 - **Storage behind interfaces:** business logic must not depend on the JSON file layout. Filesystem/JSON is MVP-only; a database may replace it later.
 - **History survives Workspace deletion** (14-day cleanup for inactive Workspaces; never delete active/pending ones).
-- **ISID is the stable user key** (from Corporate SSO userinfo) for ownership, workspace hierarchy, history authorization, and execution access control.
+- **Stable user key:** the configured local user ID in open-source mode, or ISID from Corporate SSO in enterprise mode, for ownership, workspace hierarchy, history authorization, execution access control, and per-user token storage.
 - **Dynamic agent selection:** Planner chooses agents from the Agent Registry per ticket; the plan is validated by Runtime before execution (max 5 attempts). Agents cannot add agents or change requirements.
 - **Authorization enforced server-side** on every API touching executions, reports, artifacts, configuration, cancellation, or history — never rely on hidden UI controls.
 - **Honest readiness:** the server runs with the LLM unavailable (UI/history usable, new launches disabled); no placeholder endpoint may claim an unimplemented feature works.
+- **GitHub metadata is backend-only:** GitHub REST is the default; a self-hosted or hosted MCP server is an optional mode. Never expose either to agents as a Git-operation interface; local clone/branch/commit/push remain Git CLI System Operations.
+- **LLM provider is configured, not hardcoded:** one OpenAI-compatible endpoint/model at a time; DeepSeek is the development default; no unconfigured providers.
+- **Identity is pluggable:** local user is the open-source default; OIDC/SSO is an enterprise adapter. Never present local identity as SSO; readiness must report SSO/OIDC as not configured until implemented.
 
 ## System shape
 
-Core logical modules (master architecture §6): FastAPI API layer; Worker with atomic global lock; Agent Runtime; Agent Registry; Tool Registry; Project Profile Manager; Workspace Manager; Configuration Manager; Execution History; integration adapters (SSO, Jira/Atlassian, GitHub, corporate LLM); filesystem/JSON persistence adapters.
+Core logical modules (master architecture §6): FastAPI API layer; Worker with atomic global lock; Agent Runtime; Agent Registry; Tool Registry; Project Profile Manager; Workspace Manager; Configuration Manager; Execution History; integration adapters (identity/SSO, Atlassian Remote MCP, GitHub OAuth + REST/MCP metadata, LLM provider); filesystem/JSON persistence adapters.
 
 MVP agent roles (§10): Analyst, Codebase Analyst, Planner, Developer, Tester (read-only to production code), Reviewer (read-only), E2E Tester (conditional). Docs and DevOps agents are excluded. Agents receive minimal context (profile, plan details, prior reports) — never full conversation history or private reasoning. Agent definitions use Claude Code's native format: Markdown with YAML frontmatter under `.claude/agents/`, loaded by the Agent Registry.
 
@@ -76,16 +79,41 @@ Per-execution flow details:
 
 Reimplement integration behavior in Python; do not mechanically port the Java PoCs. Preserve verified protocol behavior:
 
-- **Corporate SSO:** OAuth2 Authorization Code, server-side client authentication, `isid` from userinfo, hardened server-side sessions/cookies (the PoC's in-memory sessions and cookie defaults are unsafe).
-- **Atlassian/Jira:** per-user OAuth 2.1/PKCE, token refresh, issue read and comment write; comment listing and transitions only after confirming API contracts/scopes. Never hardcode transition IDs.
-- **GitHub:** per-user OAuth with least-privilege scopes. The PoC is **JGit + OAuth, not MCP** — do not describe it as MCP. Use GitHub API for repository/default-branch metadata; use Git CLI for local clone/branch/commit/push. No PR creation in MVP.
-- **LLM:** one configured internal corporate endpoint only; no external vendor models. Startup capability check must verify reachability and native Tool Calling without fabricating success.
+- **Identity:** pluggable `IdentityProvider`. The open-source/self-hosted default is a configured local user (`CODE_FACTORY_LOCAL_USER_ID`, default `local-user`) with hardened server-side sessions. OIDC/Corporate SSO (server-side client authentication, configurable user-key claim such as `isid`) is an enterprise adapter deferred until implemented; never present local identity as SSO.
+- **Atlassian/Jira:** per-user OAuth 2.1/PKCE (DCR and metadata discovery), Atlassian Remote MCP, token refresh, issue read and comment write; site URL and MCP endpoint share configuration. Comment listing and transitions only after confirming live tool contracts/scopes. Never hardcode tool or transition IDs.
+- **GitHub:** per-user OAuth. Open-source default is a **GitHub OAuth App** with `read:user` + `public_repo`; private-repository users grant `repo`, and a GitHub App with selected repositories is an optional enterprise replacement. The GitHub PoC is **JGit + OAuth, not MCP** — do not describe it as MCP. Repository/default-branch metadata is read through a **backend-only GitHub REST adapter** by default; a self-hosted or hosted MCP adapter is optional (`CODE_FACTORY_GITHUB_METADATA_MODE`). Use Git CLI for local clone/branch/commit/push. Neither metadata adapter is exposed to agents as a Git interface. No PR creation in MVP.
+- **LLM:** one configured OpenAI-compatible endpoint/model at a time. DeepSeek is the development default; base URL/model/credentials are configurable for a self-hosted or corporate endpoint. No unconfigured providers. Startup capability check must verify reachability and native Tool Calling without fabricating success.
 
 ## Commands
 
-There is no build, lint, test, or run tooling committed yet, so there are no project commands to document. Phase 1 establishes the FastAPI backend, React/Vite frontend, configuration loading, logging, health endpoints, and unit-test infrastructure.
+Verified Phase 1–2 commands (Windows/PowerShell; see `PHASE_HANDOVER.md`):
 
-When Phase 1 lands — and at every later phase — replace this section with the verified commands actually used: install/setup, backend run, frontend dev server, full test suites, a single backend test, a single frontend test, lint, and type checks. Use the exact commands from the phase handover; do not invent them.
+Backend:
+
+```powershell
+cd backend
+uv sync
+uv run uvicorn --factory code_factory.main:create_app --reload --port 8000
+uv run ruff check src tests
+uv run ruff format --check src tests
+uv run pytest -o addopts="" --tb=short -q
+uv run pytest tests/test_config.py::test_invalid_log_level_is_rejected
+```
+
+Frontend:
+
+```powershell
+cd frontend
+npm install
+npm run dev
+npm run lint
+npm run typecheck
+npm test -- --run
+npm test -- --run src/App.test.tsx
+npm run build
+```
+
+Update this section with the exact commands and results from each phase handover.
 
 ## Git conventions
 

@@ -23,7 +23,10 @@ def test_readiness_reports_storage_only(client: TestClient) -> None:
     body = response.json()
     assert body["status"] == "ready"
     assert body["checks"]["storage"]["status"] == "ok"
-    assert body["integrations"]["status"] == "not_configured"
+    assert body["identity"] == {"mode": "local", "status": "ok"}
+    assert body["integrations"]["atlassian"]["status"] == "configured"
+    assert body["integrations"]["github"]["status"] == "not_configured"
+    assert body["integrations"]["llm"]["status"] == "configured"
 
 
 def test_readiness_is_unavailable_when_storage_fails(settings: Settings) -> None:
