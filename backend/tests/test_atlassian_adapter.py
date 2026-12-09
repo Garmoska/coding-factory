@@ -13,10 +13,13 @@ from code_factory.integrations.errors import (
     IntegrationNotConnected,
     IntegrationReauthenticationRequired,
     UnsupportedIntegrationOperation,
+    UpstreamError,
 )
 from code_factory.integrations.mcp.tools import (
     McpInvalidInputError,
     McpToolSelectionError,
+    payload_from_result,
+    select_transition_list_tool,
 )
 from code_factory.integrations.oauth.crypto import TokenCipher
 from code_factory.integrations.oauth.token_store import EncryptedTokenStore
@@ -63,6 +66,7 @@ def make_adapter(
     tools: list,
     responses: dict,
     settings: Settings | None = None,
+    client: FakeMcpClient | None = None,
 ) -> tuple[AtlassianJiraAdapter, FakeMcpFactory, EncryptedTokenStore]:
     storage = JsonFileStorage(tmp_path / "storage")
     store = EncryptedTokenStore(storage, TokenCipher(TokenCipher.generate_key()))
@@ -72,7 +76,7 @@ def make_adapter(
         OAuthTokens(access_token="atlassian-token", expires_at=None),
     )
     settings = settings or Settings(_env_file=None, app_env="test")
-    factory = FakeMcpFactory(FakeMcpClient(tools, responses))
+    factory = FakeMcpFactory(client or FakeMcpClient(tools, responses))
     adapter = AtlassianJiraAdapter(settings, DummyOAuth(), store, factory)  # type: ignore[arg-type]
     return adapter, factory, store
 
@@ -466,3 +470,199 @@ async def test_transition_without_a_matching_tool_is_rejected(tmp_path: Path) ->
     adapter, _, _ = make_adapter(tmp_path, tools=[], responses={})
     with pytest.raises(McpToolSelectionError):
         await adapter.list_transitions("alice", "PROJ-1")
+
+
+BOTH_TRANSITION_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "issueKey": {"type": "string"},
+        "transitionId": {"type": "string"},
+        "transitionName": {"type": "string"},
+    },
+    "required": ["issueKey"],
+}
+
+
+async def test_transition_prefers_name_when_tool_supports_both(tmp_path: Path) -> None:
+    adapter, factory, _ = make_adapter(
+        tmp_path,
+        tools=[tool("transitionJiraIssue", "Transition a Jira issue", BOTH_TRANSITION_SCHEMA)],
+        responses={"transitionJiraIssue": result("transitionJiraIssue", text="moved")},
+    )
+
+    moved = await adapter.transition_issue(
+        "alice",
+        "PROJ-123",
+        transition_id="32",
+        transition_name="In Review",
+    )
+
+    assert factory.client.calls[-1] == (
+        "transitionJiraIssue",
+        {"issueKey": "PROJ-123", "transitionName": "In Review"},
+    )
+    assert moved.transition_id == "32"
+    assert moved.transition_name == "In Review"
+
+
+DISCOVER_SCHEMA = {
+    "type": "object",
+    "properties": {"query": {"type": "string"}},
+    "required": ["query"],
+}
+EXECUTE_READ_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "cloudId": {"type": "string"},
+        "name": {"type": "string"},
+        "inputs": {"type": "object"},
+    },
+    "required": ["name"],
+}
+
+
+def test_payload_from_result_tolerates_trailing_prose() -> None:
+    payload = payload_from_result(
+        result("discover", text='{"results": []}\n\nalso matched (15 more)...')
+    )
+    assert payload == {"results": []}
+
+
+def test_edit_tool_is_not_a_transition_lister() -> None:
+    with pytest.raises(McpToolSelectionError):
+        select_transition_list_tool(
+            [
+                tool(
+                    "editJiraIssue",
+                    "Edit an existing Jira issue; change status with transitionJiraIssue.",
+                    ISSUE_SCHEMA,
+                ),
+                tool("transitionJiraIssue", "Transition a Jira issue", TRANSITION_SCHEMA),
+            ]
+        )
+
+
+async def test_transition_listing_uses_discover_execute_read_fallback(
+    tmp_path: Path,
+) -> None:
+    adapter, factory, _ = make_adapter(
+        tmp_path,
+        tools=[
+            tool("discover", "Discover Atlassian operations", DISCOVER_SCHEMA),
+            tool("executeRead", "Run a read-only Atlassian operation", EXECUTE_READ_SCHEMA),
+            tool(
+                "editJiraIssue",
+                "Edit an existing Jira issue; change status with transitionJiraIssue.",
+                ISSUE_SCHEMA,
+            ),
+            tool("transitionJiraIssue", "Transition a Jira issue", TRANSITION_SCHEMA),
+        ],
+        responses={
+            "discover": result(
+                "discover",
+                structured={
+                    "results": [
+                        {
+                            "name": "listJiraIssueTransitions",
+                            "description": (
+                                "List the workflow transitions this issue can take right now."
+                            ),
+                            "product": "jira",
+                            "executeTool": "executeRead",
+                            "inputs": [
+                                {"name": "cloudId", "required": True},
+                                {"name": "issueIdOrKey", "required": True},
+                                {"name": "expand", "required": False},
+                            ],
+                        }
+                    ]
+                },
+            ),
+            "executeRead": result(
+                "executeRead",
+                structured={
+                    "data": {"transitions": [{"id": "31", "name": "Done", "to": {"name": "Done"}}]}
+                },
+            ),
+        },
+        settings=Settings(
+            _env_file=None,
+            app_env="test",
+            atlassian_cloud_id="cloud-123",
+        ),
+    )
+
+    options = await adapter.list_transitions("alice", "CALC-4")
+
+    assert [(option.id, option.name) for option in options] == [("31", "Done")]
+    discover_call, execute_call = factory.client.calls
+    assert discover_call[0] == "discover"
+    assert "transition" in discover_call[1]["query"]
+    assert execute_call[0] == "executeRead"
+    assert execute_call[1]["name"] == "listJiraIssueTransitions"
+    assert execute_call[1]["cloudId"] == "cloud-123"
+    assert execute_call[1]["inputs"]["issueIdOrKey"] == "CALC-4"
+    assert execute_call[1]["inputs"]["expand"] == "transitions.fields"
+
+
+class SequencedClient(FakeMcpClient):
+    """Return queued results in order for repeated calls to the same tool."""
+
+    def __init__(self, tools: list, results: list) -> None:
+        super().__init__(tools, {})
+        self.queued = list(results)
+
+    async def call_tool(self, name, arguments):
+        self.calls.append((name, arguments))
+        return self.queued.pop(0)
+
+
+async def test_transition_retries_object_shape_on_contract_mismatch(
+    tmp_path: Path,
+) -> None:
+    tools = [tool("transitionJiraIssue", "Transition a Jira issue", BOTH_TRANSITION_SCHEMA)]
+    contract_error = result(
+        "transitionJiraIssue",
+        text=(
+            "MCP error -32602: Input validation error: Invalid arguments for tool "
+            "transitionJiraIssue: Expected object, received string at targetStatus"
+        ),
+        is_error=True,
+    )
+    success = result("transitionJiraIssue", text="moved")
+    client = SequencedClient(tools, [contract_error, success])
+    adapter, factory, _ = make_adapter(tmp_path, tools=tools, responses={}, client=client)
+
+    moved = await adapter.transition_issue(
+        "alice",
+        "PROJ-123",
+        transition_id="32",
+        transition_name="In Review",
+    )
+
+    assert factory.client.calls[0] == (
+        "transitionJiraIssue",
+        {"issueKey": "PROJ-123", "transitionName": "In Review"},
+    )
+    assert factory.client.calls[1] == (
+        "transitionJiraIssue",
+        {"issueKey": "PROJ-123", "targetStatus": {"name": "In Review"}},
+    )
+    assert moved.transition_id == "32"
+    assert moved.transition_name == "In Review"
+
+
+async def test_transition_does_not_retry_unrelated_errors(tmp_path: Path) -> None:
+    tools = [tool("transitionJiraIssue", "Transition a Jira issue", BOTH_TRANSITION_SCHEMA)]
+    denied = result("transitionJiraIssue", text="permission denied", is_error=True)
+    client = SequencedClient(tools, [denied])
+    adapter, factory, _ = make_adapter(tmp_path, tools=tools, responses={}, client=client)
+
+    with pytest.raises(UpstreamError):
+        await adapter.transition_issue(
+            "alice",
+            "PROJ-123",
+            transition_id="32",
+            transition_name="In Review",
+        )
+    assert len(factory.client.calls) == 1

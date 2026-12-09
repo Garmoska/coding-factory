@@ -3,18 +3,22 @@
 **Phase:** 11 — End-to-End Validation, Hardening, and MVP Release
 **Date:** 2026-12-09
 **Branch:** `create-initial-code`
-**HEAD:** `063ab18e5e947e3552de9757862ac8466086deb5` (Phase 7 implementation)
+**HEAD:** `a3830eb3b210ae7e80ce7c7b711f0b06861e5850` (“the whole workflow completed”; live-pilot hardening in the working tree)
 **Authority:** `ai-specs/CODE_FACTORY_MASTER_ARCHITECTURE.md` and
 `ai-specs/PHASE_11_E2E_HARDENING_RELEASE.md`
 
 ## Status
 
-Phase 11 is complete and locally verified. The MVP workflow was exercised
-end-to-end against a real local Git bare remote, the 21 required scenarios were
-validated, the security/recovery invariants were audited, and release/operations
-documentation was produced. Dependency audits found no known vulnerabilities.
+Phase 11 is complete and locally verified, including a **live end-to-end pilot**
+on Jira `CALC-4` and the real GitHub repository
+`Garmoska/coding-factory-calculator`. The pilot completed on the seventh
+Execution: the Reviewer approved the work, Runtime published one commit, and
+Jira received the comment and the **In Review** transition. The 21 required
+scenarios were validated, the security/recovery invariants were audited, and
+release/operations documentation was produced. Dependency audits found no known
+vulnerabilities.
 
-Two production changes were made:
+Two production changes were made in Phase 11:
 
 1. **Scenario 9 defect fixed.** A mandatory test failure reported by a completed
    Tester or E2E Tester now returns to the Developer through the same bounded
@@ -24,15 +28,33 @@ Two production changes were made:
    comment mutation routes now enforce the same `check_origin` used by every
    execution/configuration/publication mutation, in addition to CSRF.
 
-No live Jira, GitHub, or remote push was performed. Validation used
-deterministic LLM/Jira doubles and a real local Git remote. No production
-system was contacted. The user chose the default of no baseline commit, so HEAD
-remains `063ab18` and the working tree contains Phases 8–11.
+The live pilot then added the Planner-contract, LLM completion/truncation,
+retry-budget, transition-discovery, and Jira transition-policy fixes listed in
+`PHASE_11_RELEASE_REPORT.md` §10. Phases 8–11 are committed as `a3830eb`
+(“the whole workflow completed”); the 14 live-pilot files remain in the working
+tree because no commit of them was requested.
 
-Detailed evidence, the full 21-scenario matrix, the security review, and the
-release checklist are in `PHASE_11_RELEASE_REPORT.md`. Operational procedures
-are in `docs/OPERATIONS_RUNBOOK.md`; accepted limitations are in
-`docs/KNOWN_LIMITATIONS.md`.
+Detailed evidence, the full 21-scenario matrix, the security review, the live
+pilot evidence, and the release checklist are in `PHASE_11_RELEASE_REPORT.md`.
+Operational procedures are in `docs/OPERATIONS_RUNBOOK.md`; accepted limitations
+are in `docs/KNOWN_LIMITATIONS.md`.
+
+## Live pilot (2026-12-09)
+
+- **Execution:** `a5719a49-8da2-4859-a4c8-1180b1c715aa` — **Completed**.
+- **Workflow:** INIT → Analyst → Codebase Analyst → Planner → Developer →
+  Tester → E2E Tester → Reviewer **approved** (1 review round).
+- **Git:** commit `6d47ef3b7e35a3fb66373acaa56a415d02b07b20` on
+  `feature/CALC-4-initialize-calculator-web-application`; remote SHA verified;
+  `main` unchanged at `293993e...`.
+- **Published code:** full FastAPI/Uvicorn/Jinja2 SPA; an independent clone of
+  the published branch passed **73 tests**.
+- **Jira:** one comment (branch, commit, base SHA, tests, review, 6 stages);
+  transition **In Review** (id 32) applied; no duplicate comment.
+- **Live fixes:** Planner contract examples, Markdown-only role outputs,
+  `max_tokens=8192` + truncation errors, LLM retry budgets, safe transition
+  lister selection, `discover`/`executeRead` listing, In Review → Done → other
+  policy, and a bounded object-shape transition fallback.
 
 ## Delivered
 
@@ -78,7 +100,7 @@ uv run pytest -o addopts="" --tb=short -q tests/test_workflow_service.py tests/t
 # 21 passed
 
 uv run pytest -o addopts="" --tb=short -q
-# 541 passed in 51.74s
+# 555 passed in 48.37s
 
 uv run --with pip-audit pip-audit
 # No known vulnerabilities found
@@ -92,49 +114,55 @@ npm audit --audit-level=low
 # found 0 vulnerabilities
 ```
 
-Baseline was 506 backend tests; Phase 11 adds 35 (3 E2E, 29 hardening, and
-3 workflow-scenario tests net of the replaced gate test).
+Baseline was 506 backend tests; the suite now has 555, including the Phase 11
+E2E/hardening tests and the live-pilot Planner, LLM, authorization, and Jira
+transition regression tests.
 
 ## Git diff and changed files
 
-Against `063ab18`, the working tree includes Phases 8–11:
+Phases 8–11 are committed as `a3830eb3b210ae7e80ce7c7b711f0b06861e5850`
+(“the whole workflow completed”). The live pilot added 14 modified files:
 
 ```text
-git status --porcelain: 79 entries
-git diff --stat (tracked): 41 files changed, 5,007 insertions(+), 539 deletions(-)
+git status --porcelain: 14 entries
+git diff --stat: 14 files changed, 681 insertions(+), 22 deletions(-)
 ```
-
-Phase 11 production changes:
 
 ```text
-backend/src/code_factory/workflow/service.py
-backend/src/code_factory/api/routes/integrations.py
+backend/.env.example
+backend/src/code_factory/core/config.py
+backend/src/code_factory/integrations/atlassian/adapter.py
+backend/src/code_factory/integrations/atlassian/transitions.py
+backend/src/code_factory/integrations/llm/base.py
+backend/src/code_factory/integrations/llm/openai_compatible.py
+backend/src/code_factory/integrations/mcp/tools.py
+backend/src/code_factory/planner/service.py
+backend/src/code_factory/publication/jira_publisher.py
+backend/tests/test_atlassian_adapter.py
+backend/tests/test_config.py
+backend/tests/test_llm_provider.py
+backend/tests/test_planner_service.py
+backend/tests/test_publication_jira.py
 ```
 
-Phase 11 test changes/additions:
-
-```text
-backend/tests/test_workflow_service.py
-backend/tests/fakes.py
-backend/tests/test_phase11_e2e_release.py
-backend/tests/test_phase11_hardening.py
-```
-
-Phase 11 documentation:
-
-```text
-docs/OPERATIONS_RUNBOOK.md
-docs/KNOWN_LIMITATIONS.md
-docs/AGENT_WORKFLOW.md
-PHASE_11_RELEASE_REPORT.md
-PHASE_HANDOVER.md
-README.md
-CLAUDE.md
-```
+The Phase 11 E2E/hardening tests, docs, workflow repair loop, and origin checks
+are part of the `a3830eb` commit.
 
 ## Configuration inventory
 
-No new environment variables. Phase 11 uses the existing Phase 1–10 settings.
+Phase 11 adds `CODE_FACTORY_LLM_MAX_TOKENS` (default `8192`; validated 1–65536)
+and an explicit `finish_reason: length` error so truncated agent output is not
+reported as invalid JSON. The live pilot used these deployment settings in
+`backend/.env` (excluded from the ZIP):
+
+```text
+CODE_FACTORY_TOOL_COMMAND_ALLOWLIST=python;pytest;uv;pip
+CODE_FACTORY_AGENT_RUNTIME_MAX_TOOL_ROUNDS=60
+CODE_FACTORY_AGENT_TOOL_TIMEOUT_SECONDS=120
+CODE_FACTORY_LLM_MAX_RETRIES=5
+CODE_FACTORY_LLM_MAX_TOKENS=8192
+```
+
 The operations runbook documents the required settings, the SQL-free
 filesystem/JSON storage layout, backup/restore, recovery, retention, and
 incident actions.
@@ -158,11 +186,14 @@ incident actions.
 
 ## Known issues, risks, and deviations
 
-1. **No live external verification.** Live Jira, GitHub OAuth, and remote push
-   remain unverified; the release relies on protocol tests and deterministic
-   doubles. The Phase 4 live DeepSeek probe remains the only live external
-   evidence.
-2. **Phases 8–11 remain uncommitted.** No commit/push was requested.
+1. **Live MCP transition contract mismatch.** The Atlassian Remote MCP server
+   advertises string `transitionId`/`transitionName` inputs but validates object
+   `transition`/`targetStatus` fields. The bounded object-shape fallback
+   (`targetStatus: {"name": ...}`) applied CALC-4's In Review transition; it is
+   used only for that specific validation error.
+2. **Live-pilot changes remain uncommitted.** Phases 8–11 are committed as
+   `a3830eb`; the 14 live-pilot files are in the working tree because no commit
+   of them was requested.
 3. **Dependency audits are clean but no upgrades were applied.** The resolved
    graph remains pinned by `uv.lock` and `package-lock.json`.
 4. **Scenario-9 repair semantics** reuse the five-review-round bound; a
@@ -175,6 +206,8 @@ incident actions.
 |---|---|
 | 21 scenario matrix executed | Yes (21/21) |
 | Full workflow with real local commit/push | Yes |
+| Live E2E on CALC-4 | Yes: Git published, 73 tests, Reviewer approved |
+| Live Jira comment and In Review transition | Yes: comment posted once; In Review applied |
 | No credential exposure | Yes |
 | No automatic rollback/PR/merge/rebase | Yes |
 | One global Worker; no queued execution | Yes |
@@ -187,9 +220,9 @@ incident actions.
 ## Handover package
 
 `PHASE_11_HANDOVER.zip` contains this handover, `PHASE_11_RELEASE_REPORT.md`,
-`docs/`, the Phase 11 tests and changed sources, the updated READMEs/CLAUDE.md,
-and the prior phase reports. It excludes `.git`, `.env`, virtual environments,
-`node_modules`, build output, caches, bytecode, logs, and ZIP archives. No secret
-value is included.
+`docs/`, the Phase 11 tests and changed sources, the 14 live-pilot files, the
+updated READMEs/CLAUDE.md, and the prior phase reports. It excludes `.git`,
+`.env`, virtual environments, `node_modules`, build output, caches, bytecode,
+logs, and ZIP archives. No secret value is included.
 
 **Stop here. Phase 11 is complete; do not start a further phase automatically.**

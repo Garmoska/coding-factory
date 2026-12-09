@@ -55,7 +55,12 @@ Important defaults:
   working directory.
 - `CODE_FACTORY_TOOL_COMMAND_ALLOWLIST` is empty by default. Agents cannot run
   tests/builds until an operator configures exact argv prefixes (for example
-  `pytest;ruff check;npm test;npm run build`).
+  `pytest;ruff check;npm test;npm run build`). The live pilot used
+  `python;pytest;uv;pip` with `CODE_FACTORY_AGENT_RUNTIME_MAX_TOOL_ROUNDS=60`
+  and `CODE_FACTORY_AGENT_TOOL_TIMEOUT_SECONDS=120` for a multi-file scaffold.
+- `CODE_FACTORY_LLM_MAX_RETRIES=5` and `CODE_FACTORY_LLM_MAX_TOKENS=8192` are
+  recommended: the latter prevents long agent envelopes from being truncated
+  mid-JSON. A truncated response is reported as `llm_output_truncated`.
 - `CODE_FACTORY_GITHUB_METADATA_MODE=rest` is the default; `mcp` is optional.
 - One LLM endpoint/model is used for all agents. Do not configure multiple
   providers.
@@ -198,8 +203,12 @@ in the Workspace. It never rolls back a published commit.
 
 - One common commit is created after all blocking gates pass.
 - A successful Push is the irreversible publication boundary.
-- Jira publication (comment + Review/On Hold transition) is independent and
-  retryable: `POST /api/executions/{id}/publication/jira/retry`.
+- Jira publication (comment + review/On Hold transition) is independent and
+  retryable: `POST /api/executions/{id}/publication/jira/retry`. The success
+  path prefers In Review → Done → another review-completion status; blockers
+  attempt On Hold only. When the live MCP tool rejects its advertised string
+  transition inputs, Runtime tries the object-shaped
+  `targetStatus`/`transition` fallback.
 - A Jira failure never reopens development and never undoes Git.
 - No PR creation, merge, rebase, or force push occurs.
 
@@ -223,6 +232,7 @@ in the Workspace. It never rolls back a published commit.
 | Symptom / code | Operator action |
 |---|---|
 | `llm_unavailable` | Check `/api/readiness` and the configured endpoint/key/model; verify native Tool Calling. Launches stay disabled until ready. |
+| `llm_output_truncated` | Raise `CODE_FACTORY_LLM_MAX_TOKENS` (default 8192) or make the agent output more concise; the runtime retries within the plan. |
 | `worker_busy` | One Execution is already running. Inspect `/api/worker`; cancel it if appropriate. There is no queue. |
 | `init_failed` | Inspect the Execution diagnostics and Workspace; INIT failure prevents the ticket run. Retry is a new Execution. |
 | `plan_invalid` | The Planner exhausted five attempts. Inspect plan diagnostics; correct the agent catalog/task or retry. |
@@ -230,6 +240,7 @@ in the Workspace. It never rolls back a published commit.
 | `review_attempts_exhausted` | Five review/repair rounds failed. Inspect persisted blocking findings; fix the requirement/implementation and retry. |
 | Git auth failure / conflict | Not retried automatically. Re-authenticate or resolve the branch state; retry with a new Execution. |
 | Jira publication `failed`/`partial` | Git is already published. Use the safe Jira retry endpoint; do not rerun development. |
+| Jira transition `jira_upstream_error` / object validation | Runtime tries the bounded object-shape `targetStatus`/`transition` fallback. If it still fails, Git remains published and Jira is retryable; inspect the live MCP tool contract and transition the issue manually if needed. |
 | Server restarted | Running Executions are `Interrupted`; inspect History and start a new Execution if needed. |
 
 ## 12. Upgrade / release procedure

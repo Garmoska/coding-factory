@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
+from typing import Any
 
 from ...core.config import Settings
 from ..errors import (
@@ -22,15 +23,21 @@ from ..mcp.tools import (
     McpToolSelectionError,
     TransitionOption,
     build_comment_arguments,
+    build_discover_arguments,
+    build_discovered_transition_list_arguments,
     build_issue_arguments,
     build_transition_execute_arguments,
     build_transition_list_arguments,
+    find_transition_id_property,
+    find_transition_list_operation,
     map_accessible_resources,
     map_issue_result,
     map_transition_options,
     payload_from_result,
     select_accessible_resources_tool,
     select_comment_tool,
+    select_discover_tool,
+    select_execute_read_tool,
     select_issue_tool,
     select_transition_execute_tool,
     select_transition_list_tool,
@@ -203,7 +210,10 @@ class AtlassianJiraAdapter:
                 {"Authorization": f"Bearer {token}"},
             ) as client:
                 tools = await client.list_tools()
-                tool, key_property = select_transition_list_tool(tools)
+                try:
+                    tool, key_property = select_transition_list_tool(tools)
+                except McpToolSelectionError:
+                    return await self._list_transitions_via_discovery(client, tools, issue_key)
                 cloud_id = self._settings.atlassian_cloud_id
                 if cloud_id is None and tool_requires_cloud_id(tool):
                     cloud_id = await self._resolve_cloud_id(client, tools)
@@ -240,6 +250,89 @@ class AtlassianJiraAdapter:
                 f"Atlassian MCP transition listing failed ({type(exc).__name__})."
             ) from exc
 
+    async def _list_transitions_via_discovery(
+        self,
+        client: McpClient,
+        tools: list[McpTool],
+        issue_key: str,
+    ) -> list[TransitionOption]:
+        """List transitions through the MCP discover/executeRead operations.
+
+        The live Atlassian server exposes ``listJiraIssueTransitions`` as a
+        discoverable operation rather than a primary tool. This fallback keeps
+        discovery dynamic: it asks the server for the operation, then runs it
+        through the read-operation runner. No status or transition ID is
+        assumed.
+        """
+        discover_tool = select_discover_tool(tools)
+        execute_tool = select_execute_read_tool(tools)
+        cloud_id = await self._resolve_cloud_id(client, tools)
+        discovered = await client.call_tool(
+            discover_tool.name,
+            build_discover_arguments("list available workflow transitions for a jira issue"),
+        )
+        operation = find_transition_list_operation(payload_from_result(discovered))
+        if operation is None:
+            raise McpToolSelectionError("No transition-listing operation was discovered.")
+        arguments = build_discovered_transition_list_arguments(operation, issue_key, cloud_id)
+        result = await client.call_tool(execute_tool.name, arguments)
+        options = map_transition_options(payload_from_result(result))
+        logger.info(
+            "atlassian_transitions_listed",
+            extra={
+                "context": {
+                    "tool": execute_tool.name,
+                    "operation": operation.name,
+                    "issue_key": issue_key,
+                    "count": len(options),
+                }
+            },
+        )
+        return options
+
+    @staticmethod
+    def _object_transition_candidates(
+        key_property: str,
+        issue_key: str,
+        transition_id: str | None,
+        transition_name: str | None,
+        cloud_id: str | None,
+        error_message: str,
+    ) -> list[dict[str, Any]]:
+        """Build object-shaped transition arguments for a contract mismatch.
+
+        Some live MCP server versions advertise string ``transitionId`` /
+        ``transitionName`` inputs but validate the handler against object
+        ``transition`` / ``targetStatus`` fields. Only retry when the error is
+        that specific object/string validation failure.
+        """
+        text = error_message.casefold()
+        if "expected object, received string at" not in text:
+            return []
+        base: dict[str, Any] = {key_property: issue_key}
+        if cloud_id is not None:
+            base["cloudId"] = cloud_id
+        shapes: list[tuple[str, dict[str, str]]] = []
+        if "at targetstatus" in text and transition_name:
+            shapes.append(("targetStatus", {"name": transition_name}))
+        if "at transition" in text and transition_id:
+            shapes.append(("transition", {"id": transition_id}))
+        if transition_name:
+            shapes.append(("targetStatus", {"name": transition_name}))
+            shapes.append(("transition", {"name": transition_name}))
+        if transition_id:
+            shapes.append(("transition", {"id": transition_id}))
+            shapes.append(("targetStatus", {"id": transition_id}))
+        candidates: list[dict[str, Any]] = []
+        seen: set[tuple[str, str]] = set()
+        for field, value in shapes:
+            marker = (field, repr(value))
+            if marker in seen:
+                continue
+            seen.add(marker)
+            candidates.append({**base, field: value})
+        return candidates
+
     async def transition_issue(
         self,
         user_key: str,
@@ -266,6 +359,12 @@ class AtlassianJiraAdapter:
                 if cloud_id is None and tool_requires_cloud_id(tool):
                     cloud_id = await self._resolve_cloud_id(client, tools)
                 value = transition_id if kind == "id" else transition_name
+                if not value and kind == "name" and transition_id is not None:
+                    # The tool supports a name but the caller supplied only an id.
+                    id_property = find_transition_id_property(tool.input_schema)
+                    if id_property is not None:
+                        transition_property = id_property
+                        value = transition_id
                 if not value:
                     raise McpToolSelectionError(
                         "The discovered transition tool requires a value this integration "
@@ -280,7 +379,30 @@ class AtlassianJiraAdapter:
                     cloud_id,
                 )
                 result = await client.call_tool(tool.name, arguments)
-                payload_from_result(result)
+                try:
+                    payload_from_result(result)
+                except UpstreamError as exc:
+                    candidates = self._object_transition_candidates(
+                        key_property,
+                        issue_key,
+                        transition_id,
+                        transition_name,
+                        cloud_id,
+                        str(exc),
+                    )
+                    if not candidates:
+                        raise
+                    last_error = exc
+                    for candidate in candidates:
+                        result = await client.call_tool(tool.name, candidate)
+                        try:
+                            payload_from_result(result)
+                        except UpstreamError as retry_exc:
+                            last_error = retry_exc
+                            continue
+                        break
+                    else:
+                        raise last_error
                 logger.info(
                     "atlassian_transition_applied",
                     extra={
@@ -294,7 +416,7 @@ class AtlassianJiraAdapter:
                 return TransitionResult(
                     issue_key=issue_key,
                     tool_name=tool.name,
-                    transition_id=value,
+                    transition_id=transition_id or value,
                     transition_name=transition_name,
                     raw_text=result.text,
                 )

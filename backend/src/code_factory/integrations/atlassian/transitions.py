@@ -13,11 +13,21 @@ import re
 
 from ..mcp.tools import TransitionOption
 
-_REVIEW_ALIASES = (
-    "in review",
-    "ready for review",
-    "code review",
-    "review",
+# Product decision (2026-12-09): a successful task prefers "In Review", then
+# "Done", then another review-completion status such as QA/verification. The
+# order is deliberate and must not silently change.
+_REVIEW_TIERS: tuple[tuple[str, ...], ...] = (
+    ("in review", "ready for review", "code review", "peer review", "review"),
+    ("done", "closed", "resolved", "complete", "completed"),
+    (
+        "in qa",
+        "ready for qa",
+        "qa",
+        "verification",
+        "verified",
+        "ready to merge",
+        "merge ready",
+    ),
 )
 _ON_HOLD_ALIASES = (
     "on hold",
@@ -57,8 +67,19 @@ def _best(options: list[TransitionOption], aliases: tuple[str, ...]) -> Transiti
 
 
 def match_review_transition(options: list[TransitionOption]) -> TransitionOption | None:
-    """Return the transition that moves the issue into Review, if any."""
-    return _best(options, _REVIEW_ALIASES)
+    """Return the best review-completion transition.
+
+    Preference order (product decision, 2026-12-09): a Review status first,
+    then Done, then another review-completion status (for example QA). If a
+    tier is ambiguous, the next tier is tried; if nothing suitable exists,
+    ``None`` is returned so publication records the transition as unavailable
+    rather than guessing.
+    """
+    for aliases in _REVIEW_TIERS:
+        match = _best(options, aliases)
+        if match is not None:
+            return match
+    return None
 
 
 def match_on_hold_transition(options: list[TransitionOption]) -> TransitionOption | None:

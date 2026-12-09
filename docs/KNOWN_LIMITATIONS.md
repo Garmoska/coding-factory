@@ -25,17 +25,23 @@ MVP deliberately does **not** do.
 
 ## External integrations
 
-6. **Live Jira, GitHub OAuth, and real remote push were not exercised in this
-   release environment.** The Phase 4 live DeepSeek capability probe remains the
-   only live external evidence. Phase 11 used deterministic LLM/Jira doubles and
-   a real **local** Git remote. See `LLM_CAPABILITY_EVIDENCE.md`.
-7. **Live Atlassian transition contracts are discovered at runtime, not
-   verified here.** If no suitable listing/execution tool is advertised, the
-   comment still publishes and the transition is recorded as `unavailable`
-   rather than guessed.
+6. **Live external behavior was verified on one pilot, not a production fleet.**
+   On 2026-12-09 the live pilot on Jira `CALC-4` exercised real GitHub OAuth, a
+   real push, a real Jira comment, and the In Review transition. The Phase 4
+   DeepSeek capability probe remains the LLM evidence. Other repositories,
+   sites, and workflows may behave differently.
+7. **The live Atlassian MCP transition tool has a contract mismatch.** It
+   advertises string `transitionId`/`transitionName` inputs but validates object
+   `transition`/`targetStatus` fields. Code Factory discovers transitions via
+   the primary lister or `discover`/`executeRead`, never selects a write tool as
+   a lister, prefers In Review → Done → other review-completion statuses, and
+   uses a bounded object-shape fallback only for that validation error. If the
+   server rejects every shape, the comment still publishes and the transition is
+   recorded `unavailable`.
 8. **An uncertain Jira comment may duplicate on retry.** Comment listing is not
-   implemented, so Jira comments are not reconciled by identity. Git push is
-   reconciled by exact SHA or ancestry; Jira is not.
+   implemented. The live pilot posted once and the safe retry skips a posted
+   comment, but an ambiguous comment failure can still duplicate. Git push is
+   reconciled by exact SHA or ancestry; Jira comments are not.
 9. **Git publication has no API retry.** Only Jira publication has a safe retry;
    a failed Git publication requires a new Execution.
 10. **GitHub metadata uses the backend-only REST adapter by default.** The MCP
@@ -54,7 +60,9 @@ MVP deliberately does **not** do.
 13. **One LLM model for all agents.** There is no per-agent model mapping.
 14. **The command tool is disabled until an operator configures an exact argv
     allowlist.** Agents must report that they cannot run tests/builds otherwise.
-    Windows `.cmd`/`.bat`/`.ps1` launchers are rejected.
+    The live pilot used `python;pytest;uv;pip`, 60 tool rounds, a 120 s tool
+    timeout, `CODE_FACTORY_LLM_MAX_TOKENS=8192`, and five LLM retries for a
+    multi-file scaffold. Windows `.cmd`/`.bat`/`.ps1` launchers are rejected.
 15. **Configuration formats are deliberately narrow:** dotenv, properties, and
     top-level JSON/YAML/TOML scalar keys. Nested TOML tables, floats, and
     non-scalar values are rejected; no format is invented when no working file

@@ -47,6 +47,11 @@ class LlmUpstreamError(LlmError):
     status_code = 502
 
 
+class LlmOutputTruncated(LlmError):
+    code = "llm_output_truncated"
+    status_code = 502
+
+
 class LlmProtocolError(LlmError):
     code = "llm_protocol_error"
     status_code = 502

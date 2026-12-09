@@ -13,6 +13,7 @@ from .base import (
     LlmAuthenticationError,
     LlmError,
     LlmNotConfigured,
+    LlmOutputTruncated,
     LlmProtocolError,
     LlmRateLimitError,
     LlmResponse,
@@ -56,6 +57,7 @@ class OpenAICompatibleProvider:
         payload: dict[str, Any] = {
             "model": self._settings.llm_model,
             "messages": messages,
+            "max_tokens": self._settings.llm_max_tokens,
         }
         if tools is not None:
             payload["tools"] = tools
@@ -155,6 +157,11 @@ class OpenAICompatibleProvider:
         message = first.get("message") if isinstance(first, dict) else None
         if not isinstance(message, dict):
             raise LlmProtocolError("The LLM response contained no assistant message.")
+        if isinstance(first, dict) and first.get("finish_reason") == "length":
+            raise LlmOutputTruncated(
+                "The LLM response was truncated at the completion limit; raise "
+                "CODE_FACTORY_LLM_MAX_TOKENS or make the agent output more concise."
+            )
 
         content = message.get("content")
         tool_calls: list[LlmToolCall] = []

@@ -3,19 +3,22 @@
 A tool that creates source code based on Jira tickets.
 
 > **Current status:** Phase 11 end-to-end validation, hardening, and MVP release
-> is complete and awaiting review. All 21 required scenarios were executed
-> (541 backend tests, 12 frontend tests), the full ticket-to-Jira workflow was
-> verified against a real local Git bare remote, and Python/npm vulnerability
-> audits are clean. Phase 11 fixed the mandatory-test return-to-Developer defect
-> and added same-origin checks to integration mutations. Phase 10 added the UI,
+> is complete and awaiting review. The suite has **555 backend tests** and 12
+> frontend tests, and Python/npm vulnerability audits are clean. A **live pilot
+> on Jira CALC-4** completed the full workflow: the Reviewer approved, Runtime
+> published one commit to `feature/CALC-4-initialize-calculator-web-application`
+> (73 tests passed from an independent clone), Jira received one comment, and
+> the issue moved to **In Review**. Phase 11 fixed the mandatory-test
+> return-to-Developer defect, added same-origin checks to integration mutations,
+> and hardened the Planner/LLM/Jira transition paths. Phase 10 added the UI,
 > History, and operational visibility; Phase 9 Runtime-owned Git publication and
 > independent, retryable Jira publication; Phase 8 configuration
 > requests/secrets; Phase 7 the engineering workflow; Phase 6 the Planner; Phase
 > 5 branch selection and INIT; Phase 4 the startup LLM capability check (verified
 > live against DeepSeek on 2026-12-08), Tool Registry, Agent Registry, and
-> Runtime foundation. No live Jira/GitHub/push was performed in Phase 11. Live
-> Jira transition contracts/scopes and live Git/GitHub verification remain
-> outstanding. Corporate OIDC/SSO remains unimplemented. See
+> Runtime foundation. The live Atlassian MCP transition tool advertises string
+> inputs but validates object fields; a bounded object-shape fallback is
+> documented. Corporate OIDC/SSO remains unimplemented. See
 > `PHASE_11_RELEASE_REPORT.md`, `docs/OPERATIONS_RUNBOOK.md`, and
 > `docs/KNOWN_LIMITATIONS.md`.
 
@@ -400,10 +403,19 @@ values are redacted before output.
 
 ## Phase 11 — end-to-end validation, hardening, and release
 
+- **Live pilot (2026-12-09):** Jira `CALC-4` → fresh Workspace → INIT → Analyst
+  → Codebase Analyst → Planner → Developer → Tester → E2E Tester → Reviewer
+  **approved** → one Runtime commit `6d47ef3…` → verified push → Jira comment →
+  **In Review**. An independent clone of the published branch passed 73 tests;
+  `main` stayed unchanged at `293993e…`.
 - **Full workflow:** a consolidated test drives ticket launch → fresh Workspace
   → INIT → plan → engineering workflow → one Runtime commit → real push to a
   local bare remote → Jira comment/Review against a deterministic Jira double.
   An HTTP-level test covers sign-in → launch → monitor → publication → History.
+- **Jira transitions:** dynamic listing via the primary tool or
+  `discover`/`executeRead`; success prefers In Review → Done → other
+  review-completion status; a bounded object-shape fallback handles the live
+  server's `targetStatus`/`transition` contract.
 - **Cancellation:** a mid-development cancellation preserves uncommitted
   Workspace files, never commits, and never publishes.
 - **Authorization:** an AST matrix covers all 32 route functions; every

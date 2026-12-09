@@ -233,7 +233,25 @@ class JiraPublisher:
                 code="execution_not_found",
             )
         if record.status is JiraPublicationStatus.SUCCEEDED:
-            return record
+            # A posted comment can still have an unavailable transition. Allow
+            # an explicit retry to re-evaluate the transition under the current
+            # policy without reposting the comment.
+            if (
+                record.comment_posted
+                and record.transition_status == JiraTransitionStatus.UNAVAILABLE.value
+            ):
+                record.transition_status = JiraTransitionStatus.NOT_REQUESTED.value
+                record.transition_reason = None
+                record.transition_id = None
+                record.transition_name = None
+                record.transition_tool = None
+                record.status = JiraPublicationStatus.PENDING
+                record.next_action = None
+                record.error = None
+                record.updated_at = self._now()
+                self._store.save_jira(record)
+            else:
+                return record
         if not record.comment_body:
             raise JiraPublicationError(
                 "The persisted Jira publication has no comment to retry.",

@@ -39,7 +39,8 @@ Top-level Execution states remain exactly `Running`, `Completed`, `Failed`,
 1. Workflow completes and mandatory gates pass.
 2. Runtime inspects the Workspace, excludes secret files, validates the staged
    diff, creates the commit, and pushes to the task branch.
-3. On verified Push, Runtime posts a Jira comment and attempts Review.
+3. On verified Push, Runtime posts a Jira comment and attempts the preferred
+   review transition (In Review → Done → another review-completion status).
 4. Execution becomes `Completed` only after Git publication succeeded. If Jira
    fails, the Execution still becomes `Completed` with `jira_publication=failed`
    and a safe retry operation; development is never rerun.
@@ -109,13 +110,21 @@ commit preserved, no automatic rerun of the task.
   SHA, review verdict, and stage count.
 - Transition listing and execution tools are selected from the names,
   descriptions, and JSON schemas the MCP server advertises. No tool name,
-  transition ID, or status name is hardcoded.
-- Semantic selection: a transition whose name or destination contains
-  `review` is used for Review; `on hold`/`hold` for On Hold. A destination named
-  `Blocked` is never selected. Ambiguous or missing matches are recorded as
-  `transition_status=unavailable`, and the comment still publishes.
+  transition ID, or status name is hardcoded. Write/edit tools are never treated
+  as listers. When the primary list has no lister, Runtime uses the server's
+  `discover` → `executeRead` operation path to call `listJiraIssueTransitions`.
+- Semantic selection: the success path prefers **In Review**, then **Done**,
+  then another review-completion status (QA/verification); `on hold`/`hold` for
+  On Hold. A destination named `Blocked` is never selected. Ambiguous or missing
+  matches are recorded as `transition_status=unavailable`, and the comment still
+  publishes.
+- Live contract fallback: if the server rejects the advertised string
+  `transitionId`/`transitionName` with an object-validation error
+  (`transition`/`targetStatus`), Runtime retries the specific object shape
+  (`targetStatus: {"name": ...}`) a bounded number of times.
 - Comment and transition are idempotent: a retry skips an already-posted comment
-  and an already-applied transition.
+  and an already-applied transition; a retry may re-evaluate a previously
+  unavailable transition without reposting the comment.
 
 ### Jira retry matrix
 

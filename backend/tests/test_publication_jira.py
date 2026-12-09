@@ -26,6 +26,8 @@ EXECUTION = "11111111-1111-1111-1111-111111111111"
 REVIEW = TransitionOption(id="31", name="Move to Review", target_status="In Review")
 ON_HOLD = TransitionOption(id="41", name="Set On Hold", target_status="On Hold")
 DONE = TransitionOption(id="51", name="Done", target_status="Done")
+IN_PROGRESS = TransitionOption(id="21", name="In Progress", target_status="In Progress")
+IN_QA = TransitionOption(id="61", name="In QA", target_status="In QA")
 
 
 class Recorder:
@@ -96,8 +98,55 @@ async def test_blocked_destination_is_never_selected(tmp_path: Path) -> None:
     assert adapter.transition_calls == []
 
 
-async def test_missing_suitable_transition_is_recorded_not_guessed(tmp_path: Path) -> None:
+async def test_done_transition_is_used_when_no_review_transition(tmp_path: Path) -> None:
+    """Product decision: In Review first, then Done."""
     adapter = FakeJiraAdapter(transitions=[DONE])
+    publisher, _ = build(adapter, tmp_path)
+
+    record = await publish(publisher)
+
+    assert record.status is JiraPublicationStatus.SUCCEEDED
+    assert record.transition_status == "applied"
+    assert record.transition_id == "51"
+    assert record.transition_name == "Done"
+    assert adapter.transition_calls == [("alice", "ABC-1", "51", "Done")]
+
+
+async def test_retry_re_evaluates_a_previously_unavailable_transition(
+    tmp_path: Path,
+) -> None:
+    adapter = FakeJiraAdapter(transitions=[IN_PROGRESS])
+    publisher, _ = build(adapter, tmp_path)
+
+    first = await publish(publisher)
+    assert first.status is JiraPublicationStatus.SUCCEEDED
+    assert first.transition_status == "unavailable"
+    assert len(adapter.comments) == 1
+
+    adapter.transitions = [REVIEW]
+    retried = await publisher.retry(user_key="alice", execution_id=EXECUTION)
+
+    assert retried.status is JiraPublicationStatus.SUCCEEDED
+    assert retried.transition_status == "applied"
+    assert retried.transition_id == "31"
+    assert retried.transition_name == "Move to Review -> In Review"
+    assert len(adapter.comments) == 1
+    assert adapter.transition_calls == [("alice", "ABC-1", "31", "Move to Review")]
+
+
+async def test_other_review_completion_status_is_used_after_done(tmp_path: Path) -> None:
+    adapter = FakeJiraAdapter(transitions=[IN_QA])
+    publisher, _ = build(adapter, tmp_path)
+
+    record = await publish(publisher)
+
+    assert record.status is JiraPublicationStatus.SUCCEEDED
+    assert record.transition_status == "applied"
+    assert record.transition_id == "61"
+
+
+async def test_missing_suitable_transition_is_recorded_not_guessed(tmp_path: Path) -> None:
+    adapter = FakeJiraAdapter(transitions=[IN_PROGRESS])
     publisher, _ = build(adapter, tmp_path)
 
     record = await publish(publisher)

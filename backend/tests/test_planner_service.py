@@ -18,7 +18,12 @@ from code_factory.integrations.llm.base import (
     LlmTimeoutError,
     LlmToolCall,
 )
-from code_factory.planner.service import PlannerContext, PlannerService, PlanningError
+from code_factory.planner.service import (
+    PLANNER_CONTRACT,
+    PlannerContext,
+    PlannerService,
+    PlanningError,
+)
 from code_factory.planner.store import JsonPlanStore, PlanRecord
 from code_factory.storage.filesystem import JsonFileStorage
 from code_factory.tools.builtin import default_agent_tools
@@ -27,6 +32,19 @@ from code_factory.tools.registry import ToolRegistry
 from tests.fakes import FakeLlmProvider
 
 _STORAGE_RETRY = {"max_attempts": 5, "delays_seconds": [2, 4, 8, 16]}
+
+
+def test_planner_contract_documents_exact_shapes_and_role_outputs() -> None:
+    """The live DeepSeek Planner misread these shapes; the contract must be explicit."""
+    assert "N=1 -> []" in PLANNER_CONTRACT
+    assert "N=3 -> [2, 4]" in PLANNER_CONTRACT
+    assert "N=5 -> [2, 4, 8, 16]" in PLANNER_CONTRACT
+    assert "runtime:<artifact>" in PLANNER_CONTRACT
+    assert "agent:<AGENT_ID>:<output_name>" in PLANNER_CONTRACT
+    assert "Runtime result contracts" in PLANNER_CONTRACT
+    assert 'kind "markdown"' in PLANNER_CONTRACT
+    assert "do not invent JSON output schemas" in PLANNER_CONTRACT
+    assert "for every agent" in PLANNER_CONTRACT
 
 
 def _write_agent(

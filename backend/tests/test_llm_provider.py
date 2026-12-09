@@ -9,6 +9,7 @@ from code_factory.core.config import Settings
 from code_factory.integrations.llm.base import (
     LlmAuthenticationError,
     LlmNotConfigured,
+    LlmOutputTruncated,
     LlmProtocolError,
     LlmTimeoutError,
     LlmUpstreamError,
@@ -60,6 +61,42 @@ async def test_chat_completion_uses_configured_endpoint_and_key() -> None:
     assert str(request.url) == "https://api.deepseek.com/chat/completions"
     assert request.headers["Authorization"] == "Bearer secret-key"
     assert b'"model":"deepseek-chat"' in request.content
+
+
+async def test_payload_includes_configured_max_tokens() -> None:
+    requests: list[httpx.Request] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": "ok"}}]},
+        )
+
+    provider = provider_with(handler, make_settings(llm_max_tokens=1234))
+    await provider.complete([{"role": "user", "content": "hi"}])
+
+    assert b'"max_tokens":1234' in requests[0].content
+
+
+async def test_length_finish_reason_is_reported_as_truncation() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "length",
+                        "message": {"content": '{"schema_version": 1, "agent_id"'},
+                    }
+                ]
+            },
+        )
+
+    provider = provider_with(handler, make_settings())
+
+    with pytest.raises(LlmOutputTruncated):
+        await provider.complete([{"role": "user", "content": "hi"}])
 
 
 async def test_custom_base_url_and_model() -> None:

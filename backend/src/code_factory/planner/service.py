@@ -63,18 +63,26 @@ PLANNER_CONTRACT = """Runtime planning contract:
 - Agents must be listed in ascending order. Dependencies must be planned agents
   with a lower order and must not form a cycle.
 - Handoffs may target any other planned agent; an agent cannot hand off to itself.
-- Inputs must reference runtime:code_factory_profile, runtime:jira_issue,
-  runtime:repository, runtime:execution_context, or an earlier agent's output.
+- Input sources use exactly runtime:<artifact> or agent:<AGENT_ID>:<output_name>.
+  Valid runtime artifacts are code_factory_profile, jira_issue, repository, and
+  execution_context. Example: {"name": "spec", "source":
+  "agent:ANALYST_AGENT:technical_specification"}.
 - Every agent declares at least one output. JSON outputs declare a Draft
   2020-12 schema; Markdown outputs do not.
+- The MVP engineering roles (ANALYST_AGENT, CODEBASE_ANALYST_AGENT,
+  DEVELOPER_AGENT, TESTER_AGENT, E2E_TESTER_AGENT, REVIEWER_AGENT) have fixed
+  Runtime result contracts. Declare their outputs with kind "markdown" (a
+  non-empty report); do not invent JSON output schemas for these roles.
 - When both are planned, Analyst and Codebase Analyst precede Developer,
   Developer precedes Tester/E2E Tester/Reviewer, and Tester precedes Reviewer.
   If Reviewer and Developer are both planned, the Reviewer must allow a handoff
   to the Developer for the Review-Fix cycle.
 - The plan declares at least one blocking quality gate and at least one
   task-specific stop condition.
-- Retry policies use max_attempts 1-5 and the corresponding 2/4/8/16-second
-  delay prefix.
+- Retry policies use max_attempts 1-5. For max_attempts N, delays_seconds has
+  exactly N-1 entries and is the prefix of [2, 4, 8, 16]: N=1 -> [],
+  N=2 -> [2], N=3 -> [2, 4], N=4 -> [2, 4, 8], N=5 -> [2, 4, 8, 16].
+- Use max_attempts 5 with delays_seconds [2, 4, 8, 16] for every agent.
 """
 
 PLANNER_OUTPUT_RULES = """Output rules:

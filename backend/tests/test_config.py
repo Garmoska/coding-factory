@@ -21,6 +21,15 @@ def test_invalid_log_level_is_rejected() -> None:
         Settings(_env_file=None, log_level="verbose")
 
 
+def test_default_llm_max_tokens_is_8192() -> None:
+    assert Settings(_env_file=None).llm_max_tokens == 8192
+
+
+def test_llm_max_tokens_must_be_positive() -> None:
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, llm_max_tokens=0)
+
+
 def test_api_prefix_requires_leading_slash() -> None:
     with pytest.raises(ValidationError):
         Settings(_env_file=None, api_prefix="api")

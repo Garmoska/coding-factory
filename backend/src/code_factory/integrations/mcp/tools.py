@@ -35,6 +35,9 @@ WRITE_VERB = re.compile(
     r"(create|update|delete|remove|transition|comment|add|edit|link|assign|set|move|log)"
     r"(?=[^a-z0-9]|$)"
 )
+# CamelCase tool names (for example ``editJiraIssue``) do not expose a word
+# boundary before the verb, so a name-only write check needs substrings.
+_WRITE_NAME = re.compile(r"(?i)(create|update|delete|remove|add|edit|link|assign|move)")
 SEARCH_VERB = re.compile(r"(?:^|[^a-z0-9])(search|list|find|query)(?=[^a-z0-9]|$)")
 MAX_COMMENT_LENGTH = 32767
 
@@ -274,6 +277,10 @@ def score_transition_list_tool(tool: McpTool) -> tuple[int, str] | None:
     ):
         return None
     name = tool.name.lower()
+    # A listing operation is read-only. Never treat a write/edit tool as a
+    # transition lister, even if its description mentions transitions.
+    if _WRITE_NAME.search(name) and not _TRANSITION_READ_VERB.search(name):
+        return None
     score = 3
     if _TRANSITION_READ_VERB.search(name):
         score += 3
@@ -306,10 +313,14 @@ def score_transition_execute_tool(tool: McpTool) -> tuple[int, tuple[str, str, s
     if _TRANSITION_READ_VERB.search(name) and not WRITE_VERB.search(name):
         return None
     score = 3
+    # Prefer the transition name when the tool supports both. The live
+    # Atlassian server's transitionId path currently rejects the value; the
+    # name is the transition's own discovered name, which the tool documents.
+    if transition_name is not None:
+        return score + 3, (key_property, transition_name, "name")
     if transition_id is not None:
-        score += 2
-        return score, (key_property, transition_id, "id")
-    return score, (key_property, transition_name or "", "name")
+        return score + 2, (key_property, transition_id, "id")
+    return None
 
 
 def select_transition_execute_tool(tools: list[McpTool]) -> tuple[McpTool, str, str, str]:
@@ -320,6 +331,143 @@ def select_transition_execute_tool(tools: list[McpTool]) -> tuple[McpTool, str, 
     )
     key_property, transition_property, kind = properties
     return tool, str(key_property), str(transition_property), str(kind)
+
+
+# ---- MCP discover/executeRead fallback ------------------------------------
+
+
+@dataclass(frozen=True)
+class DiscoveredOperation:
+    """A transition-listing operation found through the server's discover tool."""
+
+    name: str
+    issue_key_property: str
+    supports_expand: bool
+
+
+def score_discover_tool(tool: McpTool) -> tuple[int, None] | None:
+    name = tool.name.casefold()
+    if name != "discover" and "discover" not in name:
+        return None
+    if "query" not in _properties(tool.input_schema):
+        return None
+    if WRITE_VERB.search(name):
+        return None
+    return 5, None
+
+
+def select_discover_tool(tools: list[McpTool]) -> McpTool:
+    tool, _ = _select(tools, score_discover_tool, "Atlassian operation discovery")
+    return tool
+
+
+def score_execute_read_tool(tool: McpTool) -> tuple[int, None] | None:
+    name = tool.name.casefold()
+    if name not in {"executeread", "execute_read"} and not ("execute" in name and "read" in name):
+        return None
+    properties = _properties(tool.input_schema)
+    if "name" not in properties or "inputs" not in properties:
+        return None
+    if WRITE_VERB.search(name):
+        return None
+    return 5, None
+
+
+def select_execute_read_tool(tools: list[McpTool]) -> McpTool:
+    tool, _ = _select(tools, score_execute_read_tool, "Atlassian read operation runner")
+    return tool
+
+
+def build_discover_arguments(query: str) -> dict[str, Any]:
+    return {"query": query}
+
+
+def _discover_operations(payload: Any) -> list[dict[str, Any]]:
+    if isinstance(payload, dict):
+        for key in ("results", "data", "items", "operations"):
+            value = payload.get(key)
+            if isinstance(value, list):
+                return [item for item in value if isinstance(item, dict)]
+            if isinstance(value, dict):
+                found = _discover_operations(value)
+                if found:
+                    return found
+        if "name" in payload and "inputs" in payload:
+            return [payload]
+    if isinstance(payload, list):
+        return [item for item in payload if isinstance(item, dict)]
+    return []
+
+
+def _discovered_property(inputs: Any, pattern: re.Pattern[str]) -> str | None:
+    if not isinstance(inputs, list):
+        return None
+    for entry in inputs:
+        if not isinstance(entry, dict):
+            continue
+        name = entry.get("name")
+        if isinstance(name, str) and pattern.match(name):
+            return name
+    return None
+
+
+def find_transition_list_operation(payload: Any) -> DiscoveredOperation | None:
+    """Find a transition-listing operation in a discover response."""
+    scored: list[tuple[int, DiscoveredOperation]] = []
+    for item in _discover_operations(payload):
+        name = str(item.get("name") or "")
+        description = str(item.get("description") or "")
+        product = str(item.get("product") or "")
+        execute_tool = str(item.get("executeTool") or "")
+        text = f"{name} {description}".casefold()
+        if "transition" not in text:
+            continue
+        if "read" not in execute_tool.casefold():
+            continue
+        issue_key_property = _discovered_property(item.get("inputs"), ISSUE_KEY_PROPERTY)
+        if issue_key_property is None:
+            continue
+        score = 3
+        if "list" in name.casefold():
+            score += 3
+        if "available" in text:
+            score += 1
+        if product.casefold() == "jira":
+            score += 1
+        supports_expand = any(
+            isinstance(entry, dict) and entry.get("name") == "expand"
+            for entry in item.get("inputs") or []
+        )
+        scored.append(
+            (
+                score,
+                DiscoveredOperation(
+                    name=name,
+                    issue_key_property=issue_key_property,
+                    supports_expand=supports_expand,
+                ),
+            )
+        )
+    if not scored:
+        return None
+    scored.sort(key=lambda item: item[0], reverse=True)
+    if len(scored) > 1 and scored[0][0] == scored[1][0]:
+        return None
+    return scored[0][1]
+
+
+def build_discovered_transition_list_arguments(
+    operation: DiscoveredOperation,
+    issue_key: str,
+    cloud_id: str | None,
+) -> dict[str, Any]:
+    inputs: dict[str, Any] = {operation.issue_key_property: issue_key}
+    if operation.supports_expand:
+        inputs["expand"] = "transitions.fields"
+    arguments: dict[str, Any] = {"name": operation.name, "inputs": inputs}
+    if cloud_id is not None:
+        arguments["cloudId"] = cloud_id
+    return arguments
 
 
 def build_transition_list_arguments(
@@ -506,7 +654,11 @@ def payload_from_result(result: McpToolResult) -> Any:
     text = result.text.strip()
     if text.startswith("{") or text.startswith("["):
         try:
-            return json.loads(text)
+            # Some MCP tools append human-readable prose after the JSON value
+            # (for example the discover tool's "also matched" list). Parse the
+            # leading value and ignore the trailing text.
+            value, _ = json.JSONDecoder().raw_decode(text)
+            return value
         except json.JSONDecodeError:
             return None
     return None

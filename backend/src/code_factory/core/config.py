@@ -94,6 +94,9 @@ class Settings(BaseSettings):
     llm_auth_scheme: str = "Bearer"
     llm_timeout_seconds: float = 60.0
     llm_max_retries: int = 3
+    # DeepSeek's chat model defaults to 4096 completion tokens; 8192 prevents
+    # long agent envelopes from being truncated mid-JSON.
+    llm_max_tokens: int = 8192
     llm_verify_tls: bool = True
     llm_readiness_timeout_seconds: float = 10.0
     # Periodic system-level capability refresh. Defaults to enabled outside the
@@ -143,6 +146,13 @@ class Settings(BaseSettings):
     def _validate_positive_timeout(cls, value: float) -> float:
         if value <= 0:
             raise ValueError("Timeouts must be positive.")
+        return value
+
+    @field_validator("llm_max_tokens")
+    @classmethod
+    def _validate_llm_max_tokens(cls, value: int) -> int:
+        if not 1 <= value <= 65_536:
+            raise ValueError("llm_max_tokens must be between 1 and 65536.")
         return value
 
     @field_validator("jira_publication_max_attempts")

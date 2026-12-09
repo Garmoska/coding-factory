@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Repository state
 
-Phases 0–3 are complete and accepted as implementation baselines. Phase 4 (LLM capability, Tool Registry, Agent Registry, and sequential Runtime foundation) is implemented and locally verified, including a live DeepSeek capability probe on 2026-12-08. Phase 5 (task branch selection and INIT) is implemented and locally verified. Phase 6 (Planner and Execution Plan) is implemented and locally verified. Phase 7 (engineering agents, role policies, workflow, Review-Fix loop, gates, and workflow persistence) is implemented and locally verified. Phase 8 (configuration requests, secret classification, Backend-only writes, redaction, and Git exclusion) is implemented and locally verified. Phase 9 (Runtime-owned common commit/push and independent, retryable Jira publication) is implemented and locally verified. Phase 10 (UI, History, and operational visibility) is implemented and locally verified. Phase 11 (end-to-end validation, hardening, and MVP release) is complete and locally verified with 541 backend tests and 12 frontend tests; it fixed the mandatory-test return-to-Developer defect and closed an integration origin-check gap. Its handover awaits review. A launch runs INIT → Planner → agent workflow → one Runtime commit → verified Push → Jira comment/Review, ending `Completed` or `Failed`, with Jira publication tracked and retryable separately. The UI provides local sign-in, readiness/LLM state, issue/repository selection, launch with busy-Worker rejection, live monitoring, separate Git/Jira publication panels, configuration forms with non-displayed secrets, and ticket-grouped History. The repository contains the Phase 1–11 backend/frontend implementation plus documentation, the operations runbook, and the known-limitations register.
+Phases 0–3 are complete and accepted as implementation baselines. Phase 4 (LLM capability, Tool Registry, Agent Registry, and sequential Runtime foundation) is implemented and locally verified, including a live DeepSeek capability probe on 2026-12-08. Phase 5 (task branch selection and INIT) is implemented and locally verified. Phase 6 (Planner and Execution Plan) is implemented and locally verified. Phase 7 (engineering agents, role policies, workflow, Review-Fix loop, gates, and workflow persistence) is implemented and locally verified. Phase 8 (configuration requests, secret classification, Backend-only writes, redaction, and Git exclusion) is implemented and locally verified. Phase 9 (Runtime-owned common commit/push and independent, retryable Jira publication) is implemented and locally verified. Phase 10 (UI, History, and operational visibility) is implemented and locally verified. Phase 11 (end-to-end validation, hardening, and MVP release) is complete and locally verified with **555 backend tests** and 12 frontend tests, including a **live end-to-end pilot on Jira CALC-4**: the Reviewer approved, Runtime published one commit, and Jira received the comment and the In Review transition. It fixed the mandatory-test return-to-Developer defect and closed an integration origin-check gap. Phases 8–11 are committed as `a3830eb`; the 14 live-pilot hardening files remain in the working tree. Its handover awaits review. A launch runs INIT → Planner → agent workflow → one Runtime commit → verified Push → Jira comment/Review, ending `Completed` or `Failed`, with Jira publication tracked and retryable separately. The UI provides local sign-in, readiness/LLM state, issue/repository selection, launch with busy-Worker rejection, live monitoring, separate Git/Jira publication panels, configuration forms with non-displayed secrets, and ticket-grouped History. The repository contains the Phase 1–11 backend/frontend implementation plus documentation, the operations runbook, and the known-limitations register.
 
 Do not assume any code path, file, or command exists. Inspect the tree before referencing one.
 
@@ -78,7 +78,7 @@ Per-execution flow details:
 - **Tool Calling** is split into Agent Tools (coarse-grained, per-agent allowlists, validated by Runtime) and System Operations (Runtime-only, inaccessible to agents). The LLM never executes operations directly.
 - **Publication (Phase 9):** after all gates pass, Runtime inspects the Workspace, unstages/validates secret files and known secret values, creates one common commit (including `CODE_FACTORY.md`), and pushes it. No per-agent commits, PRs, merge, rebase, or force push. The final commit SHA, remote SHA, branch, attempts, and result are persisted in a separate Git publication record.
 - **Push retries:** 5 attempts total, delays 2/4/8/16s, transient errors only. Auth failures and Git conflicts are not retried; before retries inspect the remote branch and reconcile an uncertain push by exact SHA or ancestry. Exhaustion fails the Execution while preserving the Workspace and local commit.
-- **Jira publication** is separate from Git publication and retryable: comment as the authenticated user, discover transition tools/IDs semantically from advertised MCP schemas (never hardcode IDs/statuses), transition to Review/On Hold where available, and record `transition unavailable` when none fits. Jira failure never rolls back Git; the Execution still reaches `Completed` with `jira_publication=failed` and a safe retry (`POST /api/executions/{id}/publication/jira/retry`) that does not rerun development. Configuration/requirement blockers comment and attempt On Hold; the Blocked state is never used.
+- **Jira publication** is separate from Git publication and retryable: comment as the authenticated user, discover transition tools/IDs semantically from advertised MCP schemas (never hardcode IDs/statuses), and never treat a write tool as a transition lister. The success path prefers **In Review**, then **Done**, then another review-completion status (QA/verification), and records `transition unavailable` when none fits; blockers attempt On Hold only, never Blocked. When the primary tool list has no transition lister, use the discover/executeRead operation path; the live server's object-shape transition contract is handled by a bounded `targetStatus`/`transition` fallback. Jira failure never rolls back Git; the Execution still reaches `Completed` with a separate Jira status and a safe retry (`POST /api/executions/{id}/publication/jira/retry`) that does not rerun development and may re-evaluate an unavailable transition.
 
 ## Integrations and PoCs
 
@@ -145,12 +145,19 @@ clean; 4 test files / 12 tests passed in 1.79 s; production build succeeded
 made. See `PHASE_10_IMPLEMENTATION_REPORT.md` and `docs/UI_AND_HISTORY.md`.
 
 Phase 11 verified results (2026-12-09): backend `ruff check` and
-`ruff format --check` clean; full backend suite **541 passed in 51.74 s**
-(Phase 11 E2E 3 passed; hardening 29 passed); `pip-audit` found no known
-vulnerabilities; frontend `lint`, `typecheck`, 4 files / 12 tests, and the
-production build all clean; `npm audit` found 0 vulnerabilities. No live
-LLM/Jira/GitHub/push call was made. See `PHASE_11_RELEASE_REPORT.md`,
-`docs/OPERATIONS_RUNBOOK.md`, and `docs/KNOWN_LIMITATIONS.md`.
+`ruff format --check` clean; full backend suite **555 passed in 48.37 s**
+(Phase 11 E2E, hardening, and live-pilot regression tests); `pip-audit` found
+no known vulnerabilities; frontend `lint`, `typecheck`, 4 files / 12 tests, and
+the production build all clean; `npm audit` found 0 vulnerabilities.
+
+Live pilot (2026-12-09): Execution `a5719a49-8da2-4859-a4c8-1180b1c715aa`
+completed on `CALC-4`; commit `6d47ef3b7e35a3fb66373acaa56a415d02b07b20`
+published to `feature/CALC-4-initialize-calculator-web-application`; an
+independent clone passed 73 tests; one Jira comment posted; the In Review
+transition applied. Pilot settings: command allowlist `python;pytest;uv;pip`,
+60 tool rounds, 120 s tool timeout, 5 LLM retries, `LLM_MAX_TOKENS=8192`.
+See `PHASE_11_RELEASE_REPORT.md` §10, `docs/OPERATIONS_RUNBOOK.md`, and
+`docs/KNOWN_LIMITATIONS.md`.
 
 Update this section with the exact commands and results from each phase handover.
 
