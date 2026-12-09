@@ -12,7 +12,7 @@ Python 3.13 / FastAPI modular monolith.
 | `code_factory/identity/` | Pluggable identity contract, open-source local identity provider, and opaque server-side sessions. |
 | `code_factory/integrations/oauth/` | PKCE/state helpers, redacted token models, token encryption, and encrypted per-user token storage. |
 | `code_factory/integrations/mcp/` | MCP client abstraction plus schema-driven tool selection and result mapping. |
-| `code_factory/integrations/atlassian/` | Atlassian Remote MCP OAuth 2.1/DCR and Jira issue/comment adapter. |
+| `code_factory/integrations/atlassian/` | Atlassian Remote MCP OAuth 2.1/DCR, Jira issue/comment adapter, and schema-driven transition discovery/execution. |
 | `code_factory/integrations/github/` | GitHub OAuth App flow plus REST (default) and optional MCP repository-metadata adapters. |
 | `code_factory/integrations/llm/` | OpenAI-compatible LLM provider (DeepSeek development default, configurable base URL), capability probe, and persisted system readiness. |
 | `code_factory/execution/` | Five-state Execution records, atomic global Worker lock/claim, cancellation, startup recovery, append-only History, and the lifecycle service. |
@@ -20,6 +20,8 @@ Python 3.13 / FastAPI modular monolith.
 | `code_factory/project_profile/` | Root `CODE_FACTORY.md` format/freshness rules, deterministic repository analysis, the separate INIT operation/store, and atomic regeneration. |
 | `code_factory/planner/` | Versioned Execution Plan schema, semantic validation, Planner prompt/retry loop, current-plan persistence, and revision. |
 | `code_factory/workflow/` | Runtime-owned engineering workflow: approved role policies, sequential execution, Review-Fix loop, quality gates, escalation, context minimization, and workflow persistence. |
+| `code_factory/configuration/` | Metadata-only config inspection, blocking user-value requests, explicit secret classification, format-preserving writes, Git exclusion, and canary-safe persistence. |
+| `code_factory/publication/` | Runtime-only Git publication (one commit, secret exclusion/validation, five-attempt push with SHA reconciliation) and independent, semantic, retryable Jira publication. |
 | `code_factory/agents/` | Claude Code Agent Definition parser, Agent Registry (`.claude/agents/*.md`), and the MVP role/tool policy registry. |
 | `code_factory/tools/` | Tool Registry, coarse repository tools (including test-only writes), probe tools, redaction, and the closed System Operations boundary. |
 | `code_factory/runtime/` | Sequential Agent Runtime: explicit context assembly, validated output envelopes, bounded tool loop, per-plan retry policy, and final-result storage. |
@@ -76,6 +78,12 @@ uv run pytest tests/test_plan_schema.py tests/test_planner_service.py
 uv run pytest tests/test_phase6_integration.py
 uv run pytest tests/test_agent_roles.py tests/test_workflow_service.py
 uv run pytest tests/test_workflow_integration.py
+uv run pytest tests/test_configuration_secrets.py tests/test_configuration_service.py
+uv run pytest tests/test_configuration_tools.py tests/test_configuration_routes.py
+uv run pytest tests/test_configuration_canaries.py tests/test_configuration_integration.py
+uv run pytest tests/test_publication_git.py tests/test_publication_git_integration.py
+uv run pytest tests/test_publication_jira.py tests/test_publication_service.py
+uv run pytest tests/test_publication_routes.py tests/test_atlassian_adapter.py
 # Live capability probe (approved, fixed probe text only; never prints the key)
 uv run python scripts/llm_capability_probe.py
 ```
@@ -162,9 +170,55 @@ Configuration uses the `CODE_FACTORY_` environment-variable prefix; see
 - **API/persistence:** `GET /api/executions/{id}/workflow`;
   `storage/workflows/<owner_hash>/<execution_id>.json`; per-run reports remain
   at `storage/runtime/...`. Full contract: `../docs/AGENT_WORKFLOW.md`.
-- **Phase boundary:** Git commit/push and Jira publication remain Phase 9. A
-  `Completed` Execution means the engineering workflow and mandatory gates
-  passed, not that a commit was published.
+- **Publication:** Phase 9 adds the Runtime commit/push and Jira publication
+  after these gates. The workflow itself still never commits or transits Jira.
+
+## Phase 8 — configuration and secrets
+
+- **Tools:** `inspect_configuration` (all roles) returns names, types, presence,
+  and templates, never secret values. `request_configuration`
+  (Developer/Tester/E2E) creates a durable pending request and blocks the tool
+  call; the Execution phase becomes `awaiting_configuration`.
+- **Backend writes only:** an authorized owner submits values through
+  `POST /api/executions/{id}/configuration/{request_id}`. The service validates
+  fields and values, resolves paths inside the Workspace, copies a conventional
+  template when the working file is absent, and writes atomically. If neither
+  file nor template exists, no format is invented and the Execution fails.
+- **Secret classification:** secret file names/suffixes, requested secret fields,
+  and sensitive existing keys make a file secret-bearing. Secret targets must be
+  untracked; they get POSIX `0600`, a `.git/info/exclude` entry, and are never
+  returned to the model. Ordinary non-secret config remains commit-eligible.
+- **Leak prevention:** request records contain no values; submitted secrets are
+  added to the shared `SecretRedactor`; API responses, logs, diagnostics,
+  History, and reports contain metadata only.
+- **Failure publication:** Phase 9 posts the Jira explanation and attempts On
+  Hold for configuration/requirement failures; Phase 8 records the actionable
+  error and diagnostics.
+- **Persistence:** `storage/configurations/<owner_hash>/<execution_id>/<request_id>.json`.
+  Full contract: `../docs/CONFIGURATION_AND_SECRETS.md`.
+
+## Phase 9 — Git and Jira publication
+
+- **One Runtime commit:** after all mandatory gates pass, the Runtime stages all
+  task changes, unstages/validates secret-bearing files, scans the staged patch
+  for known secret values, commits once (including `CODE_FACTORY.md`), and pushes
+  to the task branch. Agents never commit/push; there is no PR, merge, rebase, or
+  force push.
+- **Verified Push:** five attempts with 2/4/8/16-second delays; transient network
+  errors only. Auth failures and conflicts are non-retryable. Before a retry the
+  remote branch SHA is inspected; exact SHA or ancestry proves an uncertain
+  successful push, which is recorded without a duplicate commit or Push.
+- **Separate Jira state:** after Push, a comment carries summary, test results,
+  branch, and commit SHA. Transition tools are selected from advertised MCP
+  names/descriptions/schemas and matched semantically to Review or On Hold; IDs
+  and statuses are never hardcoded. Comment/transition publication retries are
+  bounded and idempotent.
+- **Independent failure:** Jira failure after Push never rolls back Git. The
+  Execution remains `Completed` with `jira_publication=failed`, and
+  `POST /api/executions/{id}/publication/jira/retry` retries only Jira.
+- **Persistence:** `storage/publications/git/<execution_id>.json` and
+  `storage/publications/jira/<execution_id>.json`. Full contract:
+  `../docs/GIT_JIRA_PUBLICATION.md`.
 
 ## Phase 5 — task branch selection and INIT
 
@@ -206,15 +260,23 @@ Configuration uses the `CODE_FACTORY_` environment-variable prefix; see
 - `GET /api/executions/{id}/plan` — current validated Phase 6 Execution Plan.
 - `GET /api/executions/{id}/workflow` — current Phase 7 engineering workflow
   result (role stages, reports, verdicts, review rounds, blocking findings).
+- `GET /api/executions/{id}/configuration` — Phase 8 pending/historical
+  configuration request metadata and server-rendered field descriptors.
+- `POST /api/executions/{id}/configuration/{request_id}` — submit values; requires
+  CSRF; response never contains the submitted values.
+- `GET /api/executions/{id}/publication` — separate Git and Jira publication
+  states, attempts, and safe errors.
+- `POST /api/executions/{id}/publication/jira/retry` — safe Jira-only retry;
+  requires CSRF and never reruns development.
 - `POST /api/executions/{id}/cancel` — requires CSRF; idempotent.
 
-The API launch runs the Phase 5 Workspace/INIT path, the Phase 6 Planner, and
-the Phase 7 engineering workflow, ending in `Completed`, `Failed`, or
-`Cancelled`. A launched Execution remains `Running` while the workflow is active;
-if the server restarts, startup recovery marks it `Interrupted` (never
-auto-resumed). Git clone/push and INIT are tested against isolated local Git
-fixtures; live GitHub credential verification is still outstanding. Git
-commit/push and Jira publication are Phase 9.
+The API launch runs the Phase 5 Workspace/INIT path, the Phase 6 Planner, the
+Phase 7 engineering workflow, and Phase 9 Git/Jira publication, ending in
+`Completed` or `Failed` (or `Cancelled`). A launched Execution remains `Running`
+while the workflow is active; if the server restarts, startup recovery marks it
+`Interrupted` (never auto-resumed). Git clone/push and publication are tested
+against isolated local Git fixtures and fake MCP contracts; live GitHub
+credential verification and live Jira transition-tool scopes remain outstanding.
 
 ## Phase 2 endpoints
 

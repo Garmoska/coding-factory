@@ -38,14 +38,26 @@ _TASK = {
 _RETRY = {"max_attempts": 5, "delays_seconds": [2, 4, 8, 16]}
 
 _EXPECTED_TOOLS: dict[str, set[str]] = {
-    ANALYST_AGENT_ID: {"list_files", "read_file", "search_text"},
-    CODEBASE_ANALYST_AGENT_ID: {"list_files", "read_file", "search_text"},
+    ANALYST_AGENT_ID: {
+        "list_files",
+        "read_file",
+        "search_text",
+        "inspect_configuration",
+    },
+    CODEBASE_ANALYST_AGENT_ID: {
+        "list_files",
+        "read_file",
+        "search_text",
+        "inspect_configuration",
+    },
     DEVELOPER_AGENT_ID: {
         "list_files",
         "read_file",
         "search_text",
         "write_file",
         "run_command",
+        "inspect_configuration",
+        "request_configuration",
     },
     TESTER_AGENT_ID: {
         "list_files",
@@ -53,14 +65,23 @@ _EXPECTED_TOOLS: dict[str, set[str]] = {
         "search_text",
         "write_test_file",
         "run_command",
+        "inspect_configuration",
+        "request_configuration",
     },
-    REVIEWER_AGENT_ID: {"list_files", "read_file", "search_text"},
+    REVIEWER_AGENT_ID: {
+        "list_files",
+        "read_file",
+        "search_text",
+        "inspect_configuration",
+    },
     E2E_TESTER_AGENT_ID: {
         "list_files",
         "read_file",
         "search_text",
         "write_test_file",
         "run_command",
+        "inspect_configuration",
+        "request_configuration",
     },
 }
 

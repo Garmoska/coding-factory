@@ -1,0 +1,245 @@
+# Code Factory — Operations Runbook
+
+**Scope:** MVP deployment, configuration, startup, health, backup/restore,
+restart recovery, retention, publication operations, and incident actions.
+Commands are shown for Windows/PowerShell; the same commands work on POSIX with
+the shell equivalents.
+
+## 1. Prerequisites
+
+- Python **3.13+** and [`uv`](https://docs.astral.sh/uv/).
+- Node.js with npm (for the frontend build).
+- Git CLI on `PATH` (local clone/branch/commit/push).
+- Network access to the configured LLM endpoint, Atlassian Remote MCP, and
+  GitHub API, as applicable.
+- A writable directory for persisted state and Workspaces.
+
+The repository has two applications:
+
+```text
+backend/    FastAPI modular monolith (authoritative state)
+frontend/   React + TypeScript + Vite UI (calls the backend API)
+```
+
+## 2. Configuration
+
+Copy `backend/.env.example` to `backend/.env` and set only the values this
+deployment needs. Never commit `.env`.
+
+Required for a usable instance:
+
+| Setting | Purpose |
+|---|---|
+| `CODE_FACTORY_SECRET_KEY` | Session/CSRF secret. Use a long random value. |
+| `CODE_FACTORY_TOKEN_ENCRYPTION_KEY` | Encrypts per-user OAuth tokens at rest. Generate once; changing it makes existing tokens unreadable. |
+| `CODE_FACTORY_LLM_BASE_URL`, `CODE_FACTORY_LLM_MODEL`, `CODE_FACTORY_LLM_API_KEY` | The single configured OpenAI-compatible endpoint. |
+| `CODE_FACTORY_ATLASSIAN_SITE_URL` + OAuth settings or a pre-registered client | Jira issue read/comment/transition. |
+| `CODE_FACTORY_GITHUB_CLIENT_ID`, `CODE_FACTORY_GITHUB_CLIENT_SECRET` | Per-user GitHub OAuth. |
+
+Generate the token-encryption key once:
+
+```powershell
+cd backend
+uv run python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+```
+
+Important defaults:
+
+- `CODE_FACTORY_APP_ENV=development` enables local authentication. In
+  `production`, local auth is off unless `CODE_FACTORY_LOCAL_AUTH_ENABLED=true`.
+- **Local identity is not SSO.** If the instance is reachable beyond a trusted
+  network, put it behind an authenticating reverse proxy or implement the
+  enterprise OIDC/SSO adapter first.
+- `CODE_FACTORY_STORAGE_ROOT=var/storage` and
+  `CODE_FACTORY_WORKSPACE_ROOT=var/workspaces` are relative to the backend
+  working directory.
+- `CODE_FACTORY_TOOL_COMMAND_ALLOWLIST` is empty by default. Agents cannot run
+  tests/builds until an operator configures exact argv prefixes (for example
+  `pytest;ruff check;npm test;npm run build`).
+- `CODE_FACTORY_GITHUB_METADATA_MODE=rest` is the default; `mcp` is optional.
+- One LLM endpoint/model is used for all agents. Do not configure multiple
+  providers.
+
+## 3. Install and start
+
+Backend (development):
+
+```powershell
+cd backend
+uv sync
+uv run uvicorn --factory code_factory.main:create_app --reload --port 8000
+```
+
+Backend (production-style, single process):
+
+```powershell
+cd backend
+uv sync --frozen
+uv run uvicorn --factory code_factory.main:create_app --host 127.0.0.1 --port 8000
+```
+
+Frontend (development):
+
+```powershell
+cd frontend
+npm install
+npm run dev
+```
+
+Frontend (static build served by an operator's web server):
+
+```powershell
+cd frontend
+npm ci
+npm run build
+# serve frontend/dist and proxy /api to the backend
+```
+
+The API prefix defaults to `/api`. CORS is controlled by
+`CODE_FACTORY_CORS_ORIGINS`.
+
+## 4. Health and readiness
+
+| Endpoint | Meaning |
+|---|---|
+| `GET /api/health` | Process/storage liveness. |
+| `GET /api/readiness` | Overall readiness, including LLM and identity state. |
+| `GET /api/integrations/llm/readiness` | LLM reachability and native Tool Calling (authenticated). |
+
+When the LLM is unavailable the server still starts: the UI, Settings, and
+History remain usable, and **new launches are rejected** with `llm_unavailable`.
+Readiness refreshes periodically. A launch is never accepted on an unverified
+capability result.
+
+## 5. Persisted state and Workspaces
+
+```text
+var/storage/
+  executions/                  Execution records (the canonical state)
+  history/<owner>/<issue>/     Immutable History events
+  init/ plans/ workflows/      Per-Execution INIT, plan, workflow records
+  configurations/              Metadata-only configuration requests
+  publications/git|jira/       Separate publication records
+  sessions/ integrations/      Sessions and encrypted OAuth tokens
+  locks/worker.lock            Global Worker lock
+
+var/workspaces/<owner-hash>/<execution-id>/repo/
+                               One ordinary Git clone per Execution
+```
+
+- JSON writes are atomic (temporary file + `os.replace`).
+- **History is the durable record.** It survives Workspace deletion.
+- Secret-bearing configuration files exist only inside the Execution Workspace
+  and are excluded from Git; they disappear with the Workspace.
+- OAuth tokens are encrypted with `CODE_FACTORY_TOKEN_ENCRYPTION_KEY`.
+
+## 6. Backup and restore
+
+Backup the **storage root** (not the Workspaces, which are disposable) and
+protect the encryption key separately.
+
+1. Prefer a consistent snapshot: stop the backend, or snapshot the filesystem
+   while writes are paused.
+2. Copy `CODE_FACTORY_STORAGE_ROOT` to the backup location.
+3. Store `CODE_FACTORY_TOKEN_ENCRYPTION_KEY` in a separate secret store. Without
+   it, restored OAuth tokens cannot be decrypted and users must reconnect.
+4. Do **not** archive `.env` or credential files into shared or unencrypted
+   locations.
+
+Restore:
+
+1. Stop the backend.
+2. Restore the storage directory to the configured root and file permissions.
+3. Restore the same encryption key value.
+4. Start the backend. Startup recovery marks any record that was `Running` as
+   `Interrupted`; nothing resumes automatically.
+5. Verify `/api/health`, sign in, and confirm History is present.
+
+Workspaces may be restored as well if an operator wants to inspect local
+uncommitted changes, but they are not required for History or correctness.
+
+## 7. Restart and recovery behavior
+
+- At startup, every previously `Running` Execution is marked `Interrupted`.
+  Agent execution is **never** resumed automatically.
+- The Worker lock is recovered atomically; if another process holds it, this
+  instance reports the Worker unavailable and does not process executions.
+- Workspace cleanup for inactive Workspaces runs at startup and through the
+  service method. There is no separate background cleanup scheduler.
+- Pending configuration requests are expired on recovery.
+- A retry is a **new Execution** with a new ID and a fresh clone. Cancelled and
+  Interrupted Executions cannot resume.
+- If the process stops mid-operation, durable records and publication state make
+  the outcome deterministic on the next start. A Git push that may have
+  succeeded is reconciled by exact SHA or ancestry before any retry.
+
+## 8. Retention and cleanup
+
+- Inactive Workspaces are eligible after **14 days** since last use
+  (`CODE_FACTORY_WORKSPACE_RETENTION_DAYS`).
+- Active and pending Workspaces are never deleted.
+- Deleting a Workspace never deletes History, plans, workflow results,
+  publication records, or configuration metadata.
+- History retention is bounded only by operator storage policy; Code Factory
+  does not delete History in the MVP.
+
+## 9. Execution operations
+
+**Launch** requires a signed-in user, a connected GitHub OAuth token, and an
+available LLM. The global Worker admits one Execution at a time; a second launch
+is rejected with `worker_busy`/`duplicate_execution` and no queued record is
+created.
+
+**Cancellation** stops further agent actions, terminates registered child
+processes, marks the Execution `Cancelled`, and leaves local uncommitted changes
+in the Workspace. It never rolls back a published commit.
+
+**Publication** is Runtime-owned:
+
+- One common commit is created after all blocking gates pass.
+- A successful Push is the irreversible publication boundary.
+- Jira publication (comment + Review/On Hold transition) is independent and
+  retryable: `POST /api/executions/{id}/publication/jira/retry`.
+- A Jira failure never reopens development and never undoes Git.
+- No PR creation, merge, rebase, or force push occurs.
+
+## 10. Security operations
+
+- All protected routes require a server-side session; state-changing routes
+  require CSRF and same-origin checks.
+- Ownership is enforced on every execution, report, plan, workflow,
+  configuration, publication, cancellation, and History request.
+- Secrets never enter LLM context, agent reports, logs, History, or Git.
+  Submitted secret values are added to the process redactor.
+- Secret-bearing configuration targets must be untracked; the Backend writes
+  them atomically and `0600` on POSIX, and excludes them in
+  `.git/info/exclude`.
+- OAuth tokens are encrypted at rest. Disconnect removes the stored token.
+- Dependency audits: `uv run --with pip-audit pip-audit` and
+  `npm audit --audit-level=low`.
+
+## 11. Incident actions
+
+| Symptom / code | Operator action |
+|---|---|
+| `llm_unavailable` | Check `/api/readiness` and the configured endpoint/key/model; verify native Tool Calling. Launches stay disabled until ready. |
+| `worker_busy` | One Execution is already running. Inspect `/api/worker`; cancel it if appropriate. There is no queue. |
+| `init_failed` | Inspect the Execution diagnostics and Workspace; INIT failure prevents the ticket run. Retry is a new Execution. |
+| `plan_invalid` | The Planner exhausted five attempts. Inspect plan diagnostics; correct the agent catalog/task or retry. |
+| `configuration_unavailable` | No working config file/template exists. Add one to the repository; Code Factory will not invent a format. |
+| `review_attempts_exhausted` | Five review/repair rounds failed. Inspect persisted blocking findings; fix the requirement/implementation and retry. |
+| Git auth failure / conflict | Not retried automatically. Re-authenticate or resolve the branch state; retry with a new Execution. |
+| Jira publication `failed`/`partial` | Git is already published. Use the safe Jira retry endpoint; do not rerun development. |
+| Server restarted | Running Executions are `Interrupted`; inspect History and start a new Execution if needed. |
+
+## 12. Upgrade / release procedure
+
+1. Review `PHASE_11_RELEASE_REPORT.md` and any dependency findings.
+2. Back up the storage root and encryption key.
+3. Deploy the new build with `uv sync --frozen` and `npm ci && npm run build`.
+4. Start the backend and confirm `/api/health` and `/api/readiness`.
+5. Confirm History and integrations still load.
+6. Run the release verification commands in the release report.
+
+No tag, production deployment, or external release is performed by Code Factory
+itself; those remain operator decisions.

@@ -2,19 +2,22 @@
 
 A tool that creates source code based on Jira tickets.
 
-> **Current status:** Phase 7 backend implementation is complete and awaiting
-> review. It adds the six MVP engineering role definitions (Analyst, Codebase
-> Analyst, Developer, Tester, Reviewer, E2E Tester), role tool policies, the
-> Runtime-owned engineering workflow, the Review-Fix loop, quality gates,
-> escalation-only plan revision, conditional E2E selection, report persistence,
-> and `GET /api/executions/{id}/workflow`. A launch now runs INIT → Planner →
-> agent workflow and ends in `Completed`, `Failed`, or `Cancelled`. Phase 6
-> delivered the Execution Plan schema and Planner; Phase 5 delivered branch
-> selection and INIT; Phase 4 delivered the startup LLM capability check
-> (verified live against DeepSeek on 2026-12-08), persisted readiness, the Tool
-> Registry, the Agent Registry, and the sequential Runtime foundation. Git
-> commit/push and Jira publication remain Phase 9. Live Git/Jira/GitHub
-> verification remains outstanding. Corporate OIDC/SSO remains unimplemented.
+> **Current status:** Phase 11 end-to-end validation, hardening, and MVP release
+> is complete and awaiting review. All 21 required scenarios were executed
+> (541 backend tests, 12 frontend tests), the full ticket-to-Jira workflow was
+> verified against a real local Git bare remote, and Python/npm vulnerability
+> audits are clean. Phase 11 fixed the mandatory-test return-to-Developer defect
+> and added same-origin checks to integration mutations. Phase 10 added the UI,
+> History, and operational visibility; Phase 9 Runtime-owned Git publication and
+> independent, retryable Jira publication; Phase 8 configuration
+> requests/secrets; Phase 7 the engineering workflow; Phase 6 the Planner; Phase
+> 5 branch selection and INIT; Phase 4 the startup LLM capability check (verified
+> live against DeepSeek on 2026-12-08), Tool Registry, Agent Registry, and
+> Runtime foundation. No live Jira/GitHub/push was performed in Phase 11. Live
+> Jira transition contracts/scopes and live Git/GitHub verification remain
+> outstanding. Corporate OIDC/SSO remains unimplemented. See
+> `PHASE_11_RELEASE_REPORT.md`, `docs/OPERATIONS_RUNBOOK.md`, and
+> `docs/KNOWN_LIMITATIONS.md`.
 
 ## Repository layout
 
@@ -33,9 +36,10 @@ and the INIT operation), `planner/` (versioned Execution Plan schema, validation
 Planner, and plan persistence), `workflow/` (Runtime-owned engineering roles,
 Review-Fix loop, gates, escalation, and workflow persistence), `agents/` (Claude
 Code Agent Registry and MVP role policies), `tools/` (agent tools and the System
-Operations boundary), `runtime/` (sequential Agent Runtime foundation), and
-`storage/` (interface-first persistence). Agent definitions live in
-`.claude/agents/`.
+Operations boundary), `runtime/` (sequential Agent Runtime foundation),
+`publication/` (Runtime-only Git commit/push, Jira comment/transition, separate
+publication state, and safe Jira retry), and `storage/` (interface-first
+persistence). Agent definitions live in `.claude/agents/`.
 
 ## Prerequisites
 
@@ -64,8 +68,14 @@ Endpoints:
 - `POST /api/executions`, `GET /api/executions`, `GET /api/executions/{id}`,
   `GET /api/executions/{id}/history`, `GET /api/executions/{id}/init`,
   `GET /api/executions/{id}/plan`, `GET /api/executions/{id}/workflow`,
+  `GET /api/executions/{id}/configuration`,
+  `POST /api/executions/{id}/configuration/{request_id}`,
+  `GET /api/executions/{id}/publication`,
+  `POST /api/executions/{id}/publication/jira/retry`,
   `POST /api/executions/{id}/cancel` — launch, status, History, INIT, the current
-  Execution Plan, the engineering workflow result, and cancellation. Launch
+  Execution Plan, the engineering workflow result, pending configuration
+  requests/values, separate Git/Jira publication state, safe Jira retry, and
+  cancellation. Launch
   requires a connected GitHub account and an LLM capability check with status
   `ok`; otherwise it returns `409 llm_unavailable`. The task branch is derived
   from the Jira key/title and repository conventions; `source_branch` is an
@@ -149,6 +159,16 @@ npm run dev
 The dev server runs on `http://localhost:5173` and proxies `/api` to
 `http://127.0.0.1:8000`.
 
+The Phase 10 UI provides local sign-in/logout, readiness and LLM status,
+Jira/GitHub selection, launch with busy-Worker rejection, Execution monitoring
+(separate Execution state, phase, and INIT; planned/completed agent stages;
+reports and structured results; diagnostics and History), separate Git/Jira
+publication panels with attempt numbers and safe Jira retry, configuration forms
+whose secret values are never displayed or pre-filled, History grouped by Jira
+ticket with numbered attempts, and Settings for identity, integrations, LLM
+readiness, and backend health. Polling defaults to about two seconds and never
+overlaps or applies a stale response. See `docs/UI_AND_HISTORY.md`.
+
 Frontend checks:
 
 ```powershell
@@ -157,6 +177,7 @@ npm run lint
 npm run typecheck
 npm test -- --run
 npm run build
+npm audit --audit-level=low
 ```
 
 Run a single test file:
@@ -190,8 +211,14 @@ Phase 4 adds `CODE_FACTORY_LLM_CAPABILITY_CHECK_ENABLED`,
 architecture. Phase 6 adds `CODE_FACTORY_PLANNER_CONTEXT_MAX_CHARS` (default
 `120000`). Phase 7 adds
 `CODE_FACTORY_AGENT_WORKFLOW_MAX_REVIEW_ATTEMPTS` (default `5`, range 1–5) and
-`CODE_FACTORY_AGENT_WORKFLOW_MAX_PLAN_REVISIONS` (default `2`, range 1–5). The
-full commented inventory is in `backend/.env.example`.
+`CODE_FACTORY_AGENT_WORKFLOW_MAX_PLAN_REVISIONS` (default `2`, range 1–5).
+Phase 8 adds `CODE_FACTORY_CONFIGURATION_REQUEST_TIMEOUT_SECONDS` (default
+`1800`), `CODE_FACTORY_CONFIGURATION_MAX_VALUE_CHARS` (default `4096`), and
+`CODE_FACTORY_CONFIGURATION_MAX_FIELDS` (default `50`). Phase 9 adds
+`CODE_FACTORY_GIT_COMMIT_AUTHOR_NAME` / `..._EMAIL`, and
+`CODE_FACTORY_JIRA_PUBLICATION_MAX_ATTEMPTS` (default `3`, range 1–5) with
+`CODE_FACTORY_JIRA_PUBLICATION_RETRY_DELAYS_SECONDS` (default `2,4`). The full
+commented inventory is in `backend/.env.example`.
 
 Execution storage uses `storage/executions/`, `storage/history/`,
 `storage/workspaces/`, `storage/worker/`, and `storage/locks/worker.lock`.
@@ -204,7 +231,15 @@ status/result. Phase 6 adds
 Execution Plan (no plan-version history). Phase 7 adds
 `storage/workflows/<owner_hash>/<execution_id>.json` for the current role-stage
 record: reports, verdicts, review rounds, blocking findings, and the final
-error. Business logic depends on storage interfaces, not this layout.
+error. Phase 8 adds
+`storage/configurations/<owner_hash>/<execution_id>/<request_id>.json` for
+request metadata (target/template, field names, classification, status, applied
+parameter names; never values). Phase 9 adds
+`storage/publications/git/<execution_id>.json` and
+`storage/publications/jira/<execution_id>.json` for the independent Git/Jira
+publication records (SHAs, attempts, transition metadata, safe errors; never
+credentials or secret values). Business logic depends on storage interfaces,
+not this layout.
 Workspace trees live under `workspace_root/<owner_hash>/<execution_id>/repo/`.
 Cleanup never deletes active or pending Workspaces, and History survives
 Workspace deletion.
@@ -259,7 +294,9 @@ Workspace deletion.
   schemas, and enforces planner-assigned retry policies.
 - **Review-Fix:** the initial Reviewer verdict is round 1; changes route
   Reviewer → Developer fix → Tester retest → E2E retest when planned → Reviewer
-  recheck. Five Reviewer verdicts total are allowed. Exhaustion fails with
+  recheck. A mandatory test/e2e failure reported by a completed Tester or E2E
+  Tester also returns to the Developer through the same cycle. Five
+  review/repair rounds total are allowed. Exhaustion fails with
   `review_attempts_exhausted` and preserves the remaining findings.
 - **Gates and escalation:** blocking quality gates must pass before completion.
   An agent can only *request* a plan revision; Runtime routes it to the Planner,
@@ -270,12 +307,120 @@ Workspace deletion.
   `storage/runtime/<owner_hash>/<execution_id>/<run_id>.json`; workflow result at
   `storage/workflows/<owner_hash>/<execution_id>.json`; `GET
   /api/executions/{id}/workflow`. Full contract: `docs/AGENT_WORKFLOW.md`.
-- **Not yet Phase 7:** Git commit/push and Jira publication (Phase 9). A
-  `Completed` execution has passed the engineering gates; it is not a
-  publication claim.
+- **Publication:** Phase 9 adds the Runtime commit/push and Jira publication
+  after these gates. The workflow itself still never commits or transits Jira.
+
+## Phase 8 — configuration and secrets
+
+- **Agent tools:** `inspect_configuration` returns parameter names, types,
+  presence, and templates but never secret values. `request_configuration`
+  (Developer/Tester/E2E) blocks until an authorized user submits values; Runtime
+  writes them and returns names/status only.
+- **Write rules:** values are written atomically into the current Workspace, from
+  an existing working file or a conventional template. If neither exists, the
+  Execution fails with `configuration_unavailable`; no format is invented.
+- **Secret handling:** secret-bearing files are untracked, written with POSIX
+  `0600`, added to `.git/info/exclude`, and never returned to the model. A secret
+  field targeting an already tracked file is rejected before writing. Ordinary
+  non-secret configuration remains commit-eligible.
+- **Redaction:** submitted secret values are registered with the shared redactor
+  so later tool output is redacted. Request records, API responses, logs,
+  diagnostics, History, and reports contain metadata only.
+- **API:** `GET /api/executions/{id}/configuration` returns the server-rendered
+  field descriptors (`text`, `number`, `checkbox`, or `password`);
+  `POST /api/executions/{id}/configuration/{request_id}` accepts values and never
+  echoes them. Both enforce session ownership; POST also requires CSRF/origin.
+- **Lifecycle:** the Execution phase becomes `awaiting_configuration`; timeout
+  fails with `configuration_timeout`, cancellation releases the tool, and
+  restart recovery expires stale requests. Phase 9 publishes the Jira
+  explanation and attempts On Hold for these failures.
+- **Verification:** `backend/tests/test_configuration_canaries.py` checks a
+  secret canary is absent from LLM messages, logs, reports, diagnostics, History,
+  storage, API responses, `git diff`, and a real local commit tree. Full contract:
+  `docs/CONFIGURATION_AND_SECRETS.md`.
+
+## Phase 9 — Git and Jira publication
+
+- **Git:** after every blocking gate passes, the Runtime inspects the Workspace,
+  unstages and validates secret-bearing files, refuses a staged known secret,
+  creates exactly one commit (including `CODE_FACTORY.md`), and pushes to the
+  task branch. No per-agent commits, PRs, merge, rebase, or force push.
+- **Retries:** five attempts total with 2/4/8/16-second delays; only transient
+  network/unavailability errors retry. Auth failures and conflicts are
+  non-retryable. Before retrying, Runtime inspects the remote SHA and reconciles
+  an uncertain successful push by exact SHA or ancestry. Exhaustion fails the
+  Execution while preserving the Workspace and local commit.
+- **Jira:** after a verified push, Runtime comments as the authenticated user
+  (summary, test results, branch, commit SHA) and discovers transition
+  tools/IDs semantically from the MCP-advertised schemas, then transitions to
+  Review where available. Configuration/requirement blockers comment and
+  attempt On Hold; the Blocked state is never used.
+- **Separation:** Git and Jira publication have separate durable states.
+  Jira failure after push never rolls back Git; the Execution remains
+  `Completed` with `jira_publication=failed` and
+  `POST /api/executions/{id}/publication/jira/retry` retries only Jira.
+- **Verification:** fake runners/adapters cover transient/permanent errors,
+  uncertain push, idempotency, secret exclusion, dynamic transitions, Jira
+  outage after push, and retry exhaustion; a real local bare-remote test verifies
+  the commit/push path. Full contract: `docs/GIT_JIRA_PUBLICATION.md`.
 
 Logs are emitted as single-line JSON. Sensitive keys and configured secret
 values are redacted before output.
+
+## Phase 10 — UI, History, and operational visibility
+
+- **Session and readiness:** local sign-in/logout (open-source default, not
+  SSO), server-side session restoration, and a readiness banner that disables
+  new launches while the LLM is unavailable. History and Settings remain usable.
+- **Launch:** Jira issue key/load, GitHub repository search or manual entry, and
+  `POST /api/executions` with CSRF. A busy Worker is shown with the caller's
+  current Jira issue and phase; launches are rejected and never queued.
+- **Monitor:** separate Execution state, internal phase, and INIT badges;
+  branch/base/commit/remote SHAs; planned and completed agent stages; stage
+  summaries, final reports, structured results, review verdicts, test results,
+  blocking findings, diagnostics, and History events.
+- **Publication:** Git and Jira are separate panels with status, attempts,
+  outcomes, computed delays, and next action. The Jira-only retry is offered
+  only after a successful Push and a failed/partial Jira result.
+- **Cancellation:** available only while the Execution is `Running`; the server
+  enforces the same transition.
+- **Configuration:** metadata-only request display; secret inputs are empty
+  password fields, never pre-filled, and cleared after submission. Applied
+  parameters and Git exclusion are shown without values.
+- **History:** grouped by Jira ticket, numbered attempts, and full detail per
+  attempt. History survives Workspace cleanup because it is sourced from
+  Execution records and immutable History events.
+- **Polling:** about two seconds; in-flight guard, AbortController cleanup, stale
+  response checks, and a 401 returns the user to sign-in.
+- **Accessibility:** keyboard-operable tabs, labelled inputs, `aria-live`
+  notices, `progressbar` semantics, focus-visible outlines, and responsive
+  single-column layout.
+- **Tests:** 12 frontend tests plus 6 backend UI-contract tests. Contract and
+  behavior details are in `docs/UI_AND_HISTORY.md`.
+
+## Phase 11 — end-to-end validation, hardening, and release
+
+- **Full workflow:** a consolidated test drives ticket launch → fresh Workspace
+  → INIT → plan → engineering workflow → one Runtime commit → real push to a
+  local bare remote → Jira comment/Review against a deterministic Jira double.
+  An HTTP-level test covers sign-in → launch → monitor → publication → History.
+- **Cancellation:** a mid-development cancellation preserves uncommitted
+  Workspace files, never commits, and never publishes.
+- **Authorization:** an AST matrix covers all 32 route functions; every
+  protected route calls `require_session`, and every mutation except
+  `local_login`/`logout` calls `require_csrf` and `check_origin`. A runtime
+  matrix asserts `401` on every protected GET route, and cross-user
+  configuration/publication access returns `404`.
+- **Hardening:** symlink/traversal escapes are denied in tools; adversarial
+  branch/repository inputs are rejected before Git; five concurrent launches
+  admit exactly one; the Git token is absent from storage and Workspaces; the
+  Git surface has no merge/rebase/PR operation and never uses a shell.
+- **Dependencies:** `pip-audit` and `npm audit` found no known vulnerabilities.
+- **Operations:** install, configuration, health, backup/restore, restart
+  recovery, retention, incident actions, and upgrade steps are in
+  `docs/OPERATIONS_RUNBOOK.md`. Accepted limitations and explicit non-goals are
+  in `docs/KNOWN_LIMITATIONS.md`. The full matrix is in
+  `PHASE_11_RELEASE_REPORT.md`.
 
 ## Development workflow
 

@@ -79,6 +79,11 @@ class Settings(BaseSettings):
     git_executable: str = "git"
     git_clone_timeout_seconds: float = 300.0
     github_clone_base_url: str = "https://github.com"
+    # Runtime-owned publication identity and Jira retry policy.
+    git_commit_author_name: str = "Code Factory"
+    git_commit_author_email: str = "code-factory@localhost"
+    jira_publication_max_attempts: int = 3
+    jira_publication_retry_delays_seconds: str = "2,4"
 
     # OpenAI-compatible LLM provider (DeepSeek development default).
     llm_base_url: str = "https://api.deepseek.com"
@@ -108,6 +113,11 @@ class Settings(BaseSettings):
     agent_workflow_max_review_attempts: int = 5
     agent_workflow_max_plan_revisions: int = 2
     planner_context_max_chars: int = 120000
+    # User-supplied configuration values are written by the Backend only. The
+    # request blocks an agent tool call until the user submits or it times out.
+    configuration_request_timeout_seconds: float = 1800.0
+    configuration_max_value_chars: int = 4096
+    configuration_max_fields: int = 50
     # Semicolon-separated argv prefixes, e.g. "pytest;ruff check;npm test".
     # Empty disables the command tool.
     tool_command_allowlist: str = ""
@@ -127,6 +137,7 @@ class Settings(BaseSettings):
         "llm_readiness_timeout_seconds",
         "llm_readiness_refresh_seconds",
         "agent_tool_timeout_seconds",
+        "configuration_request_timeout_seconds",
     )
     @classmethod
     def _validate_positive_timeout(cls, value: float) -> float:
@@ -134,11 +145,27 @@ class Settings(BaseSettings):
             raise ValueError("Timeouts must be positive.")
         return value
 
+    @field_validator("jira_publication_max_attempts")
+    @classmethod
+    def _validate_jira_attempts(cls, value: int) -> int:
+        if not 1 <= value <= 5:
+            raise ValueError("jira_publication_max_attempts must be between 1 and 5.")
+        return value
+
+    @field_validator("git_commit_author_name", "git_commit_author_email")
+    @classmethod
+    def _validate_commit_identity(cls, value: str) -> str:
+        if not value.strip() or "\n" in value or "\r" in value:
+            raise ValueError("The Git commit author name/email must be a non-empty single line.")
+        return value.strip()
+
     @field_validator(
         "agent_tool_max_result_chars",
         "agent_context_max_chars",
         "agent_runtime_max_tool_rounds",
         "planner_context_max_chars",
+        "configuration_max_value_chars",
+        "configuration_max_fields",
     )
     @classmethod
     def _validate_positive_agent_limit(cls, value: int) -> int:
@@ -265,6 +292,22 @@ class Settings(BaseSettings):
     def llm_tls_verify(self) -> bool | str:
         """httpx ``verify`` value: an optional corporate CA bundle or a bool."""
         return self.llm_ca_bundle or self.llm_verify_tls
+
+    @property
+    def jira_publication_delays(self) -> tuple[float, ...]:
+        """Parsed, positive retry delays for Jira publication."""
+        delays: list[float] = []
+        for raw in self.jira_publication_retry_delays_seconds.split(","):
+            raw = raw.strip()
+            if not raw:
+                continue
+            try:
+                value = float(raw)
+            except ValueError:
+                continue
+            if value > 0:
+                delays.append(value)
+        return tuple(delays) or (2.0, 4.0)
 
     @property
     def tool_command_prefixes(self) -> tuple[tuple[str, ...], ...]:

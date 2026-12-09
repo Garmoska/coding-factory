@@ -9,13 +9,29 @@ decides whether the configured quality gates have passed.
 
 | Role ID | Definition | Retained methods | Tools |
 |---|---|---|---|
-| `ANALYST_AGENT` | `.claude/agents/analyst.md` | Problem/outcome framing, defect RCA, evidence vs assumptions, requirements, acceptance criteria, open questions | `list_files`, `read_file`, `search_text` |
-| `CODEBASE_ANALYST_AGENT` | `.claude/agents/codebase-analyst.md` | Repository/subsystem map, behavior tracing, conventions, tests, uncertainty | `list_files`, `read_file`, `search_text` |
+| `ANALYST_AGENT` | `.claude/agents/analyst.md` | Problem/outcome framing, defect RCA, evidence vs assumptions, requirements, acceptance criteria, open questions | read tools + `inspect_configuration` |
+| `CODEBASE_ANALYST_AGENT` | `.claude/agents/codebase-analyst.md` | Repository/subsystem map, behavior tracing, conventions, tests, uncertainty | read tools + `inspect_configuration` |
 | `PLANNER_AGENT` | `.claude/agents/planner.md` | Phase 6 Planner; not an execution role | none |
-| `DEVELOPER_AGENT` | `.claude/agents/developer.md` | Smallest coherent change, project conventions, TDD, local checks, complete-diff review | read tools + `write_file`, `run_command` |
-| `TESTER_AGENT` | `.claude/agents/tester.md` | Acceptance-derived tests, test levels, deterministic fixtures, regression scope, defect reporting | read tools + `write_test_file`, `run_command` |
-| `REVIEWER_AGENT` | `.claude/agents/reviewer.md` | Priority checklist, severity/location/impact/correction, approved or changes_required verdict | read tools only |
-| `E2E_TESTER_AGENT` | `.claude/agents/e2e-tester.md` | Conditional complete-workflow scenarios, prerequisites, expected results, cleanup | read tools + `write_test_file`, `run_command` |
+| `DEVELOPER_AGENT` | `.claude/agents/developer.md` | Smallest coherent change, project conventions, TDD, local checks, complete-diff review | read tools + `inspect_configuration`, `request_configuration`, `write_file`, `run_command` |
+| `TESTER_AGENT` | `.claude/agents/tester.md` | Acceptance-derived tests, test levels, deterministic fixtures, regression scope, defect reporting | read tools + `inspect_configuration`, `request_configuration`, `write_test_file`, `run_command` |
+| `REVIEWER_AGENT` | `.claude/agents/reviewer.md` | Priority checklist, severity/location/impact/correction, approved or changes_required verdict | read tools + `inspect_configuration` only |
+| `E2E_TESTER_AGENT` | `.claude/agents/e2e-tester.md` | Conditional complete-workflow scenarios, prerequisites, expected results, cleanup | read tools + `inspect_configuration`, `request_configuration`, `write_test_file`, `run_command` |
+
+## Configuration requests
+
+Agents inspect configuration with `inspect_configuration`, which returns
+parameter names, types, presence, and template paths but never secret values.
+When required values are missing, Developer, Tester, or E2E Tester may call
+`request_configuration`. The tool blocks while Runtime records a pending request
+and the Execution phase becomes `awaiting_configuration`; an authorized user
+submits values through the configuration API, and the Backend writes them into
+the current Workspace. The tool then returns only the request ID, applied
+parameter names, and classification metadata.
+
+If no working configuration file or template exists, the tool fails the
+Execution with `configuration_unavailable`; no configuration format is invented.
+Secret files must be untracked, are excluded from Git, and are never returned to
+an agent. See `CONFIGURATION_AND_SECRETS.md`.
 
 The toolkit's Architect, Decomposition, Decomposition Reviewer, Data Engineer,
 Frontend Engineer, DevOps, Documentation, Retrospective, and Delivery
@@ -54,9 +70,12 @@ language, framework, conventions, and commands from the Workspace and the
    reasoning are never passed.
 5. After the initial sequence, if a Reviewer is planned, the Review-Fix cycle
    runs. Otherwise Runtime evaluates the blocking quality gates directly.
-6. Completion requires every blocking gate to pass. The Execution then becomes
-   `Completed`; a gate or agent failure makes it `Failed`; cancellation makes it
-   `Cancelled`. Git and Jira publication remain Phase 9 work.
+6. A completed mandatory test that reports a failure is routed back to the
+   Developer through the same bounded cycle instead of failing immediately.
+7. Completion requires every blocking gate to pass. The Execution then becomes
+   `Completed`; an unresolvable gate or agent failure makes it `Failed`;
+   cancellation makes it `Cancelled`. Git and Jira publication remain Phase 9
+   work.
 
 ## Review-Fix cycle
 
@@ -64,13 +83,18 @@ language, framework, conventions, and commands from the Workspace and the
 - A `changes_required` verdict routes the blocking findings to the Developer for
   a fix, then to the Tester for the retest scope it chooses, then to the E2E
   Tester when the plan selected it, then back to the Reviewer for a recheck.
-- The cycle accepts at most **five Reviewer verdicts total**. Exhaustion fails
-  the Execution with `review_attempts_exhausted`; the remaining blocking
+- A blocking **test** or **e2e** gate that fails because a completed Tester or
+  E2E Tester reported failure is also routed to the Developer with the reported
+  defects as blocking findings. This applies whether the Reviewer approved or no
+  Reviewer is planned; the mandatory retest decides whether the gate now passes.
+- The cycle accepts at most **five review/repair rounds total**. Exhaustion
+  fails the Execution with `review_attempts_exhausted`; the remaining blocking
   findings are persisted and shown as diagnostics.
 - Review rounds are counted across plan revisions; a revision cannot reset the
   five-attempt bound.
-- If a Reviewer requests changes but no Developer is planned, the workflow fails
-  with `review_fix_unavailable`.
+- If repair is required but no Developer is planned, the workflow fails with
+  `review_fix_unavailable` (or the normal gate failure when no Reviewer is
+  planned and the gate cannot be repaired).
 
 ## Quality gates
 
@@ -85,8 +109,10 @@ blocking gate from the role outcomes:
 | `spec`, `requirement`, `analysis` | An Analyst or Codebase Analyst completed, or the Reviewer approved. |
 | other | Every planned agent completed; the Reviewer approved if planned; the Tester passed if planned. |
 
-Any unsatisfied blocking gate fails the Execution with `quality_gate_failed` and
-the gate IDs in the error details.
+A failed mandatory test/e2e gate first enters the bounded repair cycle above.
+If it remains unsatisfied after the cycle (or the failure is not a repairable
+test failure), the Execution fails with `quality_gate_failed` and the gate IDs
+in the error details.
 
 ## Role result contracts
 
@@ -161,9 +187,13 @@ Runtime allows at most two revisions.
 - `tests/test_agent_roles.py` — definitions, retained methods, tool policies,
   plan role ordering, Reviewer handoff, unsupported roles.
 - `tests/test_workflow_service.py` — successful sequence, Review-Fix success and
-  five-attempt exhaustion, conditional E2E, context minimization/redaction, plan
-  tool narrowing, schema validation, escalation/revision, cancellation, gate
-  failures, per-plan retry policy, and role-boundary preflight.
+  five-attempt exhaustion, mandatory-test repair with and without a Reviewer,
+  conditional E2E, context minimization/redaction, plan tool narrowing, schema
+  validation, escalation/revision, cancellation, gate failures, per-plan retry
+  policy, and role-boundary preflight.
+- `tests/test_phase11_e2e_release.py` — consolidated ticket-to-publication
+  scenario against a real local bare remote, HTTP launch/monitor flow, and
+  cancellation preserving uncommitted changes.
 - `tests/test_workflow_integration.py` — launch to `Completed`/`Failed`/
   `Cancelled`, Worker release, and History events.
 - `tests/test_builtin_tools.py` — `write_test_file` allows test code and denies

@@ -1163,7 +1163,118 @@ async def test_cancellation_stops_the_workflow(tmp_path: Path) -> None:
     assert result.stages == ()
 
 
-async def test_failed_agent_and_blocking_test_gate_fail_the_workflow(
+async def test_mandatory_test_failure_returns_to_developer_then_passes(
+    tmp_path: Path,
+) -> None:
+    def tester(agent_id: str, call: int, messages, tools) -> LlmResponse:
+        if call == 1:
+            return envelope(
+                agent_id,
+                structured={
+                    "role": "tester",
+                    "tests_passed": False,
+                    "retest_scope": ["unit"],
+                    "defects": [
+                        {
+                            "severity": "high",
+                            "location": "src/app.py",
+                            "issue": "The new test fails.",
+                            "why": "The implementation is incomplete.",
+                            "correction": "Fix the implementation and rerun the test.",
+                        }
+                    ],
+                },
+            )
+        return envelope(agent_id)
+
+    handler = RoleHandler({TESTER_AGENT_ID: tester})
+    (
+        service,
+        context,
+        provider,
+        storage,
+        workflow_store,
+        run_store,
+        registry,
+        repo,
+        _,
+    ) = build_workflow(tmp_path, handler=handler)
+    plan = _plan_record(registry, context, _full_plan(context))
+
+    result = await service.run(context, plan=plan)
+
+    assert result.status == "completed"
+    assert result.review_rounds == 2
+    assert handler.counts[DEVELOPER_AGENT_ID] == 2
+    assert handler.counts[TESTER_AGENT_ID] == 2
+    assert handler.counts[REVIEWER_AGENT_ID] == 2
+    tester_stages = [stage for stage in result.stages if stage.agent_id == TESTER_AGENT_ID]
+    assert [stage.tests_passed for stage in tester_stages] == [False, True]
+    assert [stage.agent_id for stage in result.stages][-3:] == [
+        DEVELOPER_AGENT_ID,
+        TESTER_AGENT_ID,
+        REVIEWER_AGENT_ID,
+    ]
+
+    fix_call = next(
+        call
+        for call in handler.calls
+        if call["agent_id"] == DEVELOPER_AGENT_ID and call["call"] == 2
+    )
+    user_content = fix_call["messages"][1]["content"]
+    assert "## ARTIFACT: review_findings" in user_content
+    assert "The new test fails." in user_content
+
+
+async def test_mandatory_test_failure_without_reviewer_repairs_and_completes(
+    tmp_path: Path,
+) -> None:
+    def tester(agent_id: str, call: int, messages, tools) -> LlmResponse:
+        if call == 1:
+            return envelope(
+                agent_id,
+                structured={
+                    "role": "tester",
+                    "tests_passed": False,
+                    "retest_scope": ["unit"],
+                    "defects": [
+                        {
+                            "severity": "high",
+                            "location": "src/app.py",
+                            "issue": "Regression test fails.",
+                        }
+                    ],
+                },
+            )
+        return envelope(agent_id)
+
+    handler = RoleHandler({TESTER_AGENT_ID: tester})
+    (
+        service,
+        context,
+        provider,
+        storage,
+        workflow_store,
+        run_store,
+        registry,
+        repo,
+        _,
+    ) = build_workflow(tmp_path, handler=handler)
+    plan_without_reviewer = _full_plan(context)
+    plan_without_reviewer["agents"] = [
+        agent for agent in plan_without_reviewer["agents"] if agent["agent_id"] != REVIEWER_AGENT_ID
+    ]
+    plan = _plan_record(registry, context, plan_without_reviewer)
+
+    result = await service.run(context, plan=plan)
+
+    assert result.status == "completed"
+    assert handler.counts[DEVELOPER_AGENT_ID] == 2
+    assert handler.counts[TESTER_AGENT_ID] == 2
+    assert handler.counts.get(REVIEWER_AGENT_ID, 0) == 0
+
+
+async def test_exhausted_mandatory_test_repairs_fail_the_workflow(
     tmp_path: Path,
 ) -> None:
     def tester(agent_id: str, call: int, messages, tools) -> LlmResponse:
@@ -1201,10 +1312,14 @@ async def test_failed_agent_and_blocking_test_gate_fail_the_workflow(
 
     assert result.status == "failed"
     assert result.error is not None
-    assert result.error["code"] == "quality_gate_failed"
-    assert "tests_executed" in result.error["details"]["failed_gates"]
-    assert "tests_pass" in result.error["details"]["failed_gates"]
+    assert result.error["code"] == "review_attempts_exhausted"
+    assert result.error["details"]["blocking_findings"][0]["issue"] == "Test failed."
+    assert result.review_rounds == 5
+    assert handler.counts[DEVELOPER_AGENT_ID] == 5
+    assert handler.counts[TESTER_AGENT_ID] == 5
 
+
+async def test_failed_agent_fails_the_workflow(tmp_path: Path) -> None:
     def failing_analyst(agent_id: str, call: int, messages, tools) -> LlmResponse:
         return envelope(agent_id, status="failed", errors=[])
 
@@ -1219,7 +1334,7 @@ async def test_failed_agent_and_blocking_test_gate_fail_the_workflow(
         registry,
         repo,
         _,
-    ) = build_workflow(tmp_path / "agent-fail", handler=handler)
+    ) = build_workflow(tmp_path, handler=handler)
     plan = _plan_record(registry, context, _full_plan(context))
     failed = await service.run(context, plan=plan)
     assert failed.status == "failed"

@@ -16,7 +16,7 @@ from ...integrations.errors import IntegrationError
 from ...integrations.github.oauth import PendingAuthorization as GitHubPending
 from ...integrations.oauth.pkce import states_match
 from ..errors import AppError
-from ..security import require_csrf, require_session
+from ..security import check_origin, require_csrf, require_session
 
 router = APIRouter(tags=["integrations"])
 
@@ -48,6 +48,7 @@ async def atlassian_connect(request: Request) -> dict[str, str]:
     session_id, session = require_session(request)
     require_csrf(request, session)
     settings = request.app.state.settings
+    check_origin(request, settings)
     if not settings.atlassian_configured:
         raise AppError(
             "Atlassian is not configured.",
@@ -110,6 +111,7 @@ async def atlassian_callback(
 def atlassian_disconnect(request: Request) -> dict[str, str]:
     _, session = require_session(request)
     require_csrf(request, session)
+    check_origin(request, request.app.state.settings)
     request.app.state.atlassian.disconnect(session.user_key)
     return {"provider": "atlassian", "status": "not_connected"}
 
@@ -134,6 +136,7 @@ async def atlassian_add_comment(
 ) -> dict[str, str]:
     _, session = require_session(request)
     require_csrf(request, session)
+    check_origin(request, request.app.state.settings)
     try:
         result = await request.app.state.atlassian.add_comment(
             session.user_key, issue_key, payload.comment
@@ -162,6 +165,7 @@ def github_connect(request: Request) -> dict[str, str]:
     session_id, session = require_session(request)
     require_csrf(request, session)
     settings = request.app.state.settings
+    check_origin(request, settings)
     if not settings.github_client_id or settings.github_client_secret is None:
         raise AppError(
             "GitHub OAuth is not configured.",
@@ -226,6 +230,7 @@ async def github_callback(
 def github_disconnect(request: Request) -> dict[str, str]:
     _, session = require_session(request)
     require_csrf(request, session)
+    check_origin(request, request.app.state.settings)
     request.app.state.github.disconnect(session.user_key)
     return {"provider": "github", "status": "not_connected"}
 

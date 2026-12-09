@@ -384,9 +384,85 @@ async def test_expired_token_refreshes_and_uses_new_token(tmp_path: Path) -> Non
     assert factory.requests[0][1] == {"Authorization": "Bearer new-atlassian"}
 
 
-async def test_transitions_and_comment_listing_are_unsupported(tmp_path: Path) -> None:
+LIST_TRANSITIONS_SCHEMA = {
+    "type": "object",
+    "properties": {"issueKey": {"type": "string"}},
+    "required": ["issueKey"],
+}
+TRANSITION_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "issueKey": {"type": "string"},
+        "transitionId": {"type": "string"},
+    },
+    "required": ["issueKey", "transitionId"],
+}
+
+
+async def test_transition_listing_and_execution_are_discovered_dynamically(
+    tmp_path: Path,
+) -> None:
+    adapter, factory, _ = make_adapter(
+        tmp_path,
+        tools=[
+            tool(
+                "getTransitionsForJiraIssue",
+                "Get available transitions for a Jira issue",
+                LIST_TRANSITIONS_SCHEMA,
+            ),
+            tool(
+                "transitionJiraIssue",
+                "Transition a Jira issue",
+                TRANSITION_SCHEMA,
+            ),
+        ],
+        responses={
+            "getTransitionsForJiraIssue": result(
+                "getTransitionsForJiraIssue",
+                structured={
+                    "transitions": [
+                        {"id": "31", "name": "In Review", "to": {"name": "In Review"}},
+                        {"id": "41", "name": "On Hold"},
+                    ]
+                },
+            ),
+            "transitionJiraIssue": result("transitionJiraIssue", text="moved"),
+        },
+    )
+
+    options = await adapter.list_transitions("alice", "proj-123")
+    assert [(option.id, option.name) for option in options] == [
+        ("31", "In Review"),
+        ("41", "On Hold"),
+    ]
+
+    moved = await adapter.transition_issue(
+        "alice",
+        "PROJ-123",
+        transition_id="31",
+        transition_name="In Review",
+    )
+
+    assert moved.transition_id == "31"
+    assert factory.client.calls[-1] == (
+        "transitionJiraIssue",
+        {"issueKey": "PROJ-123", "transitionId": "31"},
+    )
+
+
+async def test_comment_listing_remains_unsupported(tmp_path: Path) -> None:
     adapter, _, _ = make_adapter(tmp_path, tools=[], responses={})
     with pytest.raises(UnsupportedIntegrationOperation):
         await adapter.list_comments("alice", "PROJ-1")
-    with pytest.raises(UnsupportedIntegrationOperation):
-        await adapter.transition_issue("alice", "PROJ-1", "Done")
+
+
+async def test_transition_requires_a_discovered_value(tmp_path: Path) -> None:
+    adapter, _, _ = make_adapter(tmp_path, tools=[], responses={})
+    with pytest.raises(McpInvalidInputError):
+        await adapter.transition_issue("alice", "PROJ-1")
+
+
+async def test_transition_without_a_matching_tool_is_rejected(tmp_path: Path) -> None:
+    adapter, _, _ = make_adapter(tmp_path, tools=[], responses={})
+    with pytest.raises(McpToolSelectionError):
+        await adapter.list_transitions("alice", "PROJ-1")

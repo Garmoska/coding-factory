@@ -209,4 +209,6 @@ def test_default_tool_set_has_coarse_agent_tools() -> None:
         "write_file",
         "write_test_file",
         "run_command",
+        "inspect_configuration",
+        "request_configuration",
     }

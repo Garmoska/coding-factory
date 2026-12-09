@@ -15,10 +15,14 @@ from . import __version__
 from .agents.registry import AgentRegistry
 from .api.errors import install_error_handlers
 from .api.routes.auth import router as auth_router
+from .api.routes.configuration import router as configuration_router
 from .api.routes.executions import router as executions_router
 from .api.routes.health import router as health_router
 from .api.routes.integrations import router as integrations_router
+from .api.routes.publication import router as publication_router
 from .api.routes.test_page import router as test_page_router
+from .configuration.service import ConfigurationService
+from .configuration.store import JsonConfigurationStore
 from .core.config import Settings, load_settings
 from .core.logging import configure_logging
 from .execution.history import JsonExecutionHistory
@@ -43,6 +47,10 @@ from .planner.service import PlannerService
 from .planner.store import JsonPlanStore
 from .project_profile.service import InitService
 from .project_profile.store import JsonInitStore
+from .publication.git_publisher import GitPublisher
+from .publication.jira_publisher import JiraPublisher
+from .publication.service import PublicationService
+from .publication.store import JsonPublicationStore
 from .runtime.agent_runtime import AgentRuntime
 from .runtime.context import ContextAssembler
 from .runtime.store import JsonAgentRunStore
@@ -70,6 +78,7 @@ def create_app(
     git_credentials: GitCredentialProvider | None = None,
     planner_service: PlannerService | None = None,
     agent_workflow: AgentWorkflowService | None | object = _UNSET,
+    publication: PublicationService | None | object = _UNSET,
 ) -> FastAPI:
     """Build the application; kept as a factory to avoid import-time side effects.
 
@@ -118,6 +127,9 @@ def create_app(
     atlassian_oauth = AtlassianOAuthService(settings, http_client=atlassian_http)
     github_oauth = GitHubOAuthService(settings, http_client=github_http)
     llm = OpenAICompatibleProvider(settings, http_client=llm_http)
+    atlassian_adapter = AtlassianJiraAdapter(
+        settings, atlassian_oauth, token_store, sdk_mcp_client_factory
+    )
 
     execution_store = JsonExecutionStore(storage)
     execution_history = JsonExecutionHistory(storage)
@@ -150,6 +162,16 @@ def create_app(
         if value is not None
     ]
     redactor = SecretRedactor(secret_values)
+    configuration_store = JsonConfigurationStore(storage)
+    configuration_service = ConfigurationService(
+        configuration_store,
+        timeout_seconds=settings.configuration_request_timeout_seconds,
+        max_value_chars=settings.configuration_max_value_chars,
+        max_fields=settings.configuration_max_fields,
+        redactor=redactor,
+        tracked_path_checker=active_git.is_tracked,
+        now=utc_now,
+    )
     tool_registry = ToolRegistry(
         workspace_root=settings.workspace_root,
         timeout_seconds=settings.agent_tool_timeout_seconds,
@@ -160,6 +182,7 @@ def create_app(
     for tool in default_agent_tools(
         allowed_command_prefixes=settings.tool_command_prefixes,
         command_timeout_seconds=settings.agent_tool_timeout_seconds,
+        configuration_service=configuration_service,
     ):
         tool_registry.register(tool)
     for probe in probe_tools():
@@ -211,6 +234,36 @@ def create_app(
         )
     else:
         workflow = agent_workflow  # type: ignore[assignment]
+
+    publication_store = JsonPublicationStore(storage)
+    publication_service = PublicationService(
+        GitPublisher(
+            active_git,
+            publication_store,
+            redactor=redactor,
+            author_name=settings.git_commit_author_name,
+            author_email=settings.git_commit_author_email,
+        ),
+        JiraPublisher(
+            atlassian_adapter,
+            publication_store,
+            max_attempts=settings.jira_publication_max_attempts,
+            retry_delays=settings.jira_publication_delays,
+        ),
+        publication_store,
+        configuration=configuration_service,
+        redactor=redactor,
+    )
+    if publication is _UNSET:
+        # The real publication path is enabled for the production workflow.
+        # Injected Planner/Workflow seams (tests) keep their historical
+        # behavior unless they inject a publication service explicitly.
+        publication_for_manager = (
+            publication_service if planner_service is None and agent_workflow is _UNSET else None
+        )
+    else:
+        publication_for_manager = publication  # type: ignore[assignment]
+
     executions = ExecutionManager(
         store=execution_store,
         history=execution_history,
@@ -221,7 +274,10 @@ def create_app(
         planner_service=planner,
         clone_base_url=settings.github_clone_base_url,
         agent_workflow=workflow,
+        configuration=configuration_service,
+        publication=publication_for_manager,  # type: ignore[arg-type]
     )
+    configuration_service.attach_observer(executions)
     readiness = LlmReadinessService(
         settings=settings,
         provider=llm,
@@ -246,9 +302,7 @@ def create_app(
     app.state.identity = LocalIdentityProvider(settings)
     app.state.tokens = token_store
     app.state.atlassian_oauth = atlassian_oauth
-    app.state.atlassian = AtlassianJiraAdapter(
-        settings, atlassian_oauth, token_store, sdk_mcp_client_factory
-    )
+    app.state.atlassian = atlassian_adapter
     app.state.github_oauth = github_oauth
     app.state.github = (
         GitHubMcpAdapter(settings, github_oauth, token_store, sdk_mcp_client_factory)
@@ -267,6 +321,10 @@ def create_app(
     app.state.plans = plan_store
     app.state.workflow = workflow
     app.state.workflows = workflow_store
+    app.state.configuration = configuration_service
+    app.state.configurations = configuration_store
+    app.state.publication = publication_service
+    app.state.publications = publication_store
     app.state.git_credentials = git_credentials or GitHubCredentialProvider(app.state.github)
 
     app.add_middleware(
@@ -282,6 +340,8 @@ def create_app(
     app.include_router(auth_router, prefix=settings.api_prefix)
     app.include_router(integrations_router, prefix=settings.api_prefix)
     app.include_router(executions_router, prefix=settings.api_prefix)
+    app.include_router(configuration_router, prefix=settings.api_prefix)
+    app.include_router(publication_router, prefix=settings.api_prefix)
     if settings.app_env != "production":
         app.include_router(test_page_router)
 

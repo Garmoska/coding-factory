@@ -19,13 +19,21 @@ TESTER_AGENT_ID = "TESTER_AGENT"
 REVIEWER_AGENT_ID = "REVIEWER_AGENT"
 E2E_TESTER_AGENT_ID = "E2E_TESTER_AGENT"
 
-READ_ONLY_TOOL_NAMES: frozenset[str] = frozenset({"list_files", "read_file", "search_text"})
+CONFIGURATION_INSPECT_TOOL_NAMES: frozenset[str] = frozenset({"inspect_configuration"})
+CONFIGURATION_REQUEST_TOOL_NAMES: frozenset[str] = frozenset({"request_configuration"})
+
+READ_ONLY_TOOL_NAMES: frozenset[str] = (
+    frozenset({"list_files", "read_file", "search_text"}) | CONFIGURATION_INSPECT_TOOL_NAMES
+)
 SOURCE_WRITE_TOOL_NAMES: frozenset[str] = frozenset({"write_file"})
 TEST_WRITE_TOOL_NAMES: frozenset[str] = frozenset({"write_test_file"})
 COMMAND_TOOL_NAMES: frozenset[str] = frozenset({"run_command"})
 
 WRITE_OR_COMMAND_TOOL_NAMES: frozenset[str] = (
-    SOURCE_WRITE_TOOL_NAMES | TEST_WRITE_TOOL_NAMES | COMMAND_TOOL_NAMES
+    SOURCE_WRITE_TOOL_NAMES
+    | TEST_WRITE_TOOL_NAMES
+    | COMMAND_TOOL_NAMES
+    | CONFIGURATION_REQUEST_TOOL_NAMES
 )
 
 
@@ -54,14 +62,24 @@ ROLE_POLICIES: dict[str, RolePolicy] = {
     ),
     DEVELOPER_AGENT_ID.casefold(): RolePolicy(
         agent_id=DEVELOPER_AGENT_ID,
-        allowed_tool_names=(READ_ONLY_TOOL_NAMES | SOURCE_WRITE_TOOL_NAMES | COMMAND_TOOL_NAMES),
+        allowed_tool_names=(
+            READ_ONLY_TOOL_NAMES
+            | SOURCE_WRITE_TOOL_NAMES
+            | COMMAND_TOOL_NAMES
+            | CONFIGURATION_REQUEST_TOOL_NAMES
+        ),
         may_edit_production_code=True,
         may_edit_test_code=True,
         may_run_commands=True,
     ),
     TESTER_AGENT_ID.casefold(): RolePolicy(
         agent_id=TESTER_AGENT_ID,
-        allowed_tool_names=(READ_ONLY_TOOL_NAMES | TEST_WRITE_TOOL_NAMES | COMMAND_TOOL_NAMES),
+        allowed_tool_names=(
+            READ_ONLY_TOOL_NAMES
+            | TEST_WRITE_TOOL_NAMES
+            | COMMAND_TOOL_NAMES
+            | CONFIGURATION_REQUEST_TOOL_NAMES
+        ),
         may_edit_test_code=True,
         may_run_commands=True,
     ),
@@ -72,7 +90,12 @@ ROLE_POLICIES: dict[str, RolePolicy] = {
     ),
     E2E_TESTER_AGENT_ID.casefold(): RolePolicy(
         agent_id=E2E_TESTER_AGENT_ID,
-        allowed_tool_names=(READ_ONLY_TOOL_NAMES | TEST_WRITE_TOOL_NAMES | COMMAND_TOOL_NAMES),
+        allowed_tool_names=(
+            READ_ONLY_TOOL_NAMES
+            | TEST_WRITE_TOOL_NAMES
+            | COMMAND_TOOL_NAMES
+            | CONFIGURATION_REQUEST_TOOL_NAMES
+        ),
         may_edit_test_code=True,
         may_run_commands=True,
     ),
@@ -157,6 +180,8 @@ __all__ = [
     "ANALYST_AGENT_ID",
     "CODEBASE_ANALYST_AGENT_ID",
     "COMMAND_TOOL_NAMES",
+    "CONFIGURATION_INSPECT_TOOL_NAMES",
+    "CONFIGURATION_REQUEST_TOOL_NAMES",
     "DEVELOPER_AGENT_ID",
     "E2E_TESTER_AGENT_ID",
     "EXECUTABLE_ROLE_IDS",

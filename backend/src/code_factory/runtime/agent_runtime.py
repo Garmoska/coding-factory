@@ -19,7 +19,7 @@ from ..integrations.llm.base import (
     LlmProvider,
     LlmResponse,
 )
-from ..tools.base import ToolCancelled, ToolContext, ToolError
+from ..tools.base import ToolCancelled, ToolContext, ToolError, ToolFatalError
 from ..tools.registry import ToolRegistry
 from .context import ContextArtifact, ContextAssembler, ContextAssemblyError
 from .envelope import AgentOutputEnvelope, AgentOutputError, parse_agent_envelope
@@ -214,6 +214,13 @@ class AgentRuntime:
                                 )
                                 content = result.content
                             except ToolCancelled as exc:
+                                raise AgentRuntimeError(
+                                    exc.message,
+                                    code=exc.code,
+                                    retryable=False,
+                                    attempts=attempt,
+                                ) from exc
+                            except ToolFatalError as exc:
                                 raise AgentRuntimeError(
                                     exc.message,
                                     code=exc.code,

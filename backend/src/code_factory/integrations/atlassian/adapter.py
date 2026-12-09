@@ -18,15 +18,22 @@ from ..errors import (
 from ..mcp.client import McpClient, McpClientFactory, McpTool
 from ..mcp.tools import (
     IssueView,
+    McpInvalidInputError,
     McpToolSelectionError,
+    TransitionOption,
     build_comment_arguments,
     build_issue_arguments,
+    build_transition_execute_arguments,
+    build_transition_list_arguments,
     map_accessible_resources,
     map_issue_result,
+    map_transition_options,
     payload_from_result,
     select_accessible_resources_tool,
     select_comment_tool,
     select_issue_tool,
+    select_transition_execute_tool,
+    select_transition_list_tool,
     tool_names,
     tool_requires_cloud_id,
     validate_comment,
@@ -42,6 +49,15 @@ logger = logging.getLogger(__name__)
 class CommentResult:
     issue_key: str
     tool_name: str
+    raw_text: str
+
+
+@dataclass(frozen=True)
+class TransitionResult:
+    issue_key: str
+    tool_name: str
+    transition_id: str
+    transition_name: str | None
     raw_text: str
 
 
@@ -173,11 +189,133 @@ class AtlassianJiraAdapter:
             "contract and scopes are verified."
         )
 
-    async def transition_issue(self, user_key: str, raw_key: str, target: str) -> None:
-        raise UnsupportedIntegrationOperation(
-            "Jira transitions are not implemented until the live MCP tool "
-            "contract, transition discovery, and scopes are verified."
-        )
+    async def list_transitions(self, user_key: str, raw_key: str) -> list[TransitionOption]:
+        """Discover the transitions the issue currently permits.
+
+        The listing tool is selected from the tool names/descriptions/schemas
+        the MCP server advertises; no tool name or transition ID is assumed.
+        """
+        issue_key = validate_issue_key(raw_key)
+        token = await self._access_token(user_key)
+        try:
+            async with self._mcp_factory(
+                self._settings.atlassian_mcp_url,
+                {"Authorization": f"Bearer {token}"},
+            ) as client:
+                tools = await client.list_tools()
+                tool, key_property = select_transition_list_tool(tools)
+                cloud_id = self._settings.atlassian_cloud_id
+                if cloud_id is None and tool_requires_cloud_id(tool):
+                    cloud_id = await self._resolve_cloud_id(client, tools)
+                arguments = build_transition_list_arguments(tool, key_property, issue_key, cloud_id)
+                result = await client.call_tool(tool.name, arguments)
+                options = map_transition_options(payload_from_result(result))
+                logger.info(
+                    "atlassian_transitions_listed",
+                    extra={
+                        "context": {
+                            "tool": tool.name,
+                            "issue_key": issue_key,
+                            "count": len(options),
+                        }
+                    },
+                )
+                return options
+        except IntegrationError:
+            raise
+        except Exception as exc:
+            nested = unwrap_integration_error(exc)
+            if nested is not None:
+                raise nested from exc
+            logger.warning(
+                "atlassian_mcp_request_failed",
+                extra={
+                    "context": {
+                        "operation": "list_transitions",
+                        "exception_type": type(exc).__name__,
+                    }
+                },
+            )
+            raise UpstreamError(
+                f"Atlassian MCP transition listing failed ({type(exc).__name__})."
+            ) from exc
+
+    async def transition_issue(
+        self,
+        user_key: str,
+        raw_key: str,
+        *,
+        transition_id: str | None = None,
+        transition_name: str | None = None,
+    ) -> TransitionResult:
+        """Apply a transition discovered by ``list_transitions``."""
+        issue_key = validate_issue_key(raw_key)
+        if not transition_id and not transition_name:
+            raise McpInvalidInputError("A discovered transition id or name is required.")
+        token = await self._access_token(user_key)
+        try:
+            async with self._mcp_factory(
+                self._settings.atlassian_mcp_url,
+                {"Authorization": f"Bearer {token}"},
+            ) as client:
+                tools = await client.list_tools()
+                tool, key_property, transition_property, kind = select_transition_execute_tool(
+                    tools
+                )
+                cloud_id = self._settings.atlassian_cloud_id
+                if cloud_id is None and tool_requires_cloud_id(tool):
+                    cloud_id = await self._resolve_cloud_id(client, tools)
+                value = transition_id if kind == "id" else transition_name
+                if not value:
+                    raise McpToolSelectionError(
+                        "The discovered transition tool requires a value this integration "
+                        "cannot supply."
+                    )
+                arguments = build_transition_execute_arguments(
+                    tool,
+                    key_property,
+                    transition_property,
+                    issue_key,
+                    value,
+                    cloud_id,
+                )
+                result = await client.call_tool(tool.name, arguments)
+                payload_from_result(result)
+                logger.info(
+                    "atlassian_transition_applied",
+                    extra={
+                        "context": {
+                            "tool": tool.name,
+                            "issue_key": issue_key,
+                            "transition_id": transition_id,
+                        }
+                    },
+                )
+                return TransitionResult(
+                    issue_key=issue_key,
+                    tool_name=tool.name,
+                    transition_id=value,
+                    transition_name=transition_name,
+                    raw_text=result.text,
+                )
+        except IntegrationError:
+            raise
+        except Exception as exc:
+            nested = unwrap_integration_error(exc)
+            if nested is not None:
+                raise nested from exc
+            logger.warning(
+                "atlassian_mcp_request_failed",
+                extra={
+                    "context": {
+                        "operation": "transition_issue",
+                        "exception_type": type(exc).__name__,
+                    }
+                },
+            )
+            raise UpstreamError(
+                f"Atlassian MCP transition request failed ({type(exc).__name__})."
+            ) from exc
 
     async def _resolve_cloud_id(self, client: McpClient, tools: list[McpTool]) -> str:
         """Resolve the Atlassian cloudId from the MCP server or configured site."""

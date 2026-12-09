@@ -11,11 +11,19 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, NoReturn
 
+from ..configuration.models import ConfigurationRequest, RequestStatus
+from ..configuration.service import ConfigurationService
 from ..identity.base import UserIdentity
 from ..planner.service import PlannerContext, PlannerService, PlanningError
 from ..planner.store import PlanRecord
 from ..project_profile.service import InitFailure, InitService
 from ..project_profile.store import InitRecord
+from ..publication.models import GitPublicationStatus, JiraPublicationStatus
+from ..publication.service import (
+    ExecutionPublicationContext,
+    PublicationService,
+    WorkflowPublicationSummary,
+)
 from ..workflow.service import AgentWorkflowService, WorkflowContext, WorkflowResult
 from ..workflow.store import WorkflowRecord
 from ..workspace.branches import BranchPlan, BranchSelectionError, BranchSelector
@@ -74,6 +82,11 @@ class ExecutionManager:
         planner_service: PlannerService,
         clone_base_url: str,
         agent_workflow: AgentWorkflowService | None = None,
+        configuration: ConfigurationService | None = None,
+        configuration_failure_notifier: (
+            Callable[[ExecutionRecord, dict[str, Any]], None] | None
+        ) = None,
+        publication: PublicationService | None = None,
         now: Callable[[], datetime] = utc_now,
     ) -> None:
         self._store = store
@@ -85,6 +98,9 @@ class ExecutionManager:
         self._planner_service = planner_service
         self._clone_base_url = clone_base_url
         self._agent_workflow = agent_workflow
+        self._configuration = configuration
+        self._configuration_failure_notifier = configuration_failure_notifier
+        self._publication = publication
         self._now = now
         self._controllers: dict[str, CancellationController] = {}
         self._locks: dict[str, threading.RLock] = {}
@@ -332,12 +348,13 @@ class ExecutionManager:
         plan_ready = self._record_plan_ready(execution_id, record, plan)
         if self._agent_workflow is None:
             return plan_ready
-        return await self._run_agent_workflow(plan_ready, plan)
+        return await self._run_agent_workflow(plan_ready, plan, github_token)
 
     async def _run_agent_workflow(
         self,
         record: ExecutionRecord,
         plan: PlanRecord,
+        github_token: str,
     ) -> ExecutionRecord:
         """Run the engineering roles after a valid plan is durable."""
         execution_id = record.execution_id
@@ -381,7 +398,12 @@ class ExecutionManager:
                 "agent_workflow_error",
                 "The agent workflow failed unexpectedly.",
             )
-        return self._record_workflow_result(execution_id, record, result)
+        if result.status != "completed":
+            await self._publish_blocked_to_jira(record, result)
+            return self._record_workflow_result(execution_id, record, result)
+        if self._publication is None:
+            return self._record_workflow_result(execution_id, record, result)
+        return await self._complete_with_publication(record, result, github_token=github_token)
 
     def _start_agent_workflow(self, execution_id: str) -> None:
         with self._lock_for(execution_id):
@@ -414,24 +436,7 @@ class ExecutionManager:
         try:
             with self._lock_for(execution_id):
                 current = self._load_or_record(execution_id, fallback)
-                for stage in result.stages:
-                    self._append_history(
-                        current,
-                        "agent_stage_completed",
-                        at=self._now(),
-                        details={
-                            "agent_id": stage.agent_id,
-                            "order": stage.order,
-                            "run_id": stage.run_id,
-                            "status": stage.status,
-                            "summary": stage.summary[:500],
-                            "review_verdict": stage.review_verdict,
-                            "tests_passed": stage.tests_passed,
-                            "review_round": stage.review_round,
-                            "plan_revision": stage.plan_revision,
-                            "requested_plan_revision": stage.requested_plan_revision,
-                        },
-                    )
+                self._append_stage_events(current, result)
 
                 if current.status is not ExecutionStatus.RUNNING:
                     if current.status is ExecutionStatus.CANCELLED:
@@ -519,6 +524,520 @@ class ExecutionManager:
                 "blocking_findings": [dict(finding) for finding in result.blocking_findings[:10]],
             },
         )
+
+    async def _complete_with_publication(
+        self,
+        record: ExecutionRecord,
+        result: WorkflowResult,
+        *,
+        github_token: str,
+    ) -> ExecutionRecord:
+        """Publish Git first, then Jira, keeping the two states independent."""
+        assert self._publication is not None
+        execution_id = record.execution_id
+        controller = self._controller_for(execution_id)
+        try:
+            with self._lock_for(execution_id):
+                current = self._load_or_record(execution_id, record)
+                self._append_stage_events(current, result)
+                if current.status is not ExecutionStatus.RUNNING:
+                    self._raise_not_running(current)
+                current.git_publication = {
+                    "status": "pending",
+                    "branch": current.task_branch or current.source_branch,
+                }
+                current.update_phase(ExecutionPhase.PUBLISHING_GIT.value, at=self._now())
+                self._store.save(current)
+                self._append_history(
+                    current,
+                    "git_publication_started",
+                    at=current.last_used_at,
+                    details={"branch": current.git_publication["branch"]},
+                )
+            self._update_worker_phase(execution_id, ExecutionPhase.PUBLISHING_GIT.value)
+
+            if controller is not None and controller.is_cancelled:
+                self._raise_cancelled(execution_id)
+
+            context = self._publication_context(current, github_token)
+            try:
+                git_record = await asyncio.to_thread(self._publication.publish_git, context)
+            except Exception:
+                logger.exception(
+                    "git_publication_error",
+                    extra={"context": {"execution_id": execution_id}},
+                )
+                git_record = None
+
+            if git_record is None:
+                return self._fail_git_publication(
+                    execution_id,
+                    code="git_publication_error",
+                    message="Git publication failed unexpectedly.",
+                )
+
+            git_published = git_record.status is GitPublicationStatus.PUBLISHED
+            with self._lock_for(execution_id):
+                current = self._store.get(execution_id) or current
+                current.git_publication = git_record.to_summary()
+                self._store.save(current)
+                self._append_history(
+                    current,
+                    "git_published" if git_published else "git_publication_failed",
+                    at=current.last_used_at,
+                    details={
+                        "branch": git_record.branch,
+                        "commit_sha": git_record.commit_sha,
+                        "remote_sha": git_record.remote_sha,
+                        "attempts": len(git_record.attempts),
+                        "error_code": (git_record.error or {}).get("code"),
+                    },
+                )
+                if not git_published and current.status is ExecutionStatus.RUNNING:
+                    error = git_record.error or {
+                        "code": "git_publication_failed",
+                        "message": "Git publication failed.",
+                    }
+                    current.transition(
+                        ExecutionStatus.FAILED,
+                        at=self._now(),
+                        error={
+                            "code": str(error.get("code", "git_publication_failed")),
+                            "message": str(error.get("message", "Git publication failed.")),
+                        },
+                    )
+                    current.diagnostics = [current.error["message"]]
+                    self._store.save(current)
+                    self._append_history(
+                        current,
+                        "status_changed",
+                        at=current.last_used_at,
+                        details={"error_code": current.error["code"]},
+                    )
+
+            if not git_published:
+                if current.status is ExecutionStatus.CANCELLED:
+                    self._raise_cancelled(execution_id)
+                error = git_record.error or {
+                    "code": "git_publication_failed",
+                    "message": "Git publication failed.",
+                }
+                raise ExecutionServiceError(
+                    str(error.get("message", "Git publication failed.")),
+                    code=str(error.get("code", "git_publication_failed")),
+                    status_code=500,
+                    details={
+                        "execution_id": execution_id,
+                        "commit_sha": git_record.commit_sha,
+                        "branch": git_record.branch,
+                        "workspace_preserved": True,
+                    },
+                )
+
+            with self._lock_for(execution_id):
+                current = self._store.get(execution_id) or current
+                if current.status is not ExecutionStatus.RUNNING:
+                    return current
+                current.update_phase(ExecutionPhase.GIT_PUBLISHED.value, at=self._now())
+                self._store.save(current)
+            self._update_worker_phase(execution_id, ExecutionPhase.GIT_PUBLISHED.value)
+
+            with self._lock_for(execution_id):
+                current = self._store.get(execution_id) or current
+                if current.status is not ExecutionStatus.RUNNING:
+                    return current
+                current.update_phase(ExecutionPhase.PUBLISHING_JIRA.value, at=self._now())
+                self._store.save(current)
+                self._append_history(
+                    current,
+                    "jira_publication_started",
+                    at=current.last_used_at,
+                    details={"issue_key": current.jira_issue_key},
+                )
+            self._update_worker_phase(execution_id, ExecutionPhase.PUBLISHING_JIRA.value)
+
+            try:
+                jira_record = await self._publication.publish_jira_success(
+                    context=context,
+                    git_record=git_record,
+                    summary=self._workflow_summary(result),
+                )
+            except Exception:
+                logger.exception(
+                    "jira_publication_error",
+                    extra={"context": {"execution_id": execution_id}},
+                )
+                jira_record = None
+
+            with self._lock_for(execution_id):
+                current = self._store.get(execution_id) or current
+                if jira_record is not None:
+                    current.jira_publication = jira_record.to_summary()
+                if current.status is ExecutionStatus.RUNNING:
+                    current.plan_revision = result.plan_revision
+                    current.update_phase(ExecutionPhase.COMPLETED.value, at=self._now())
+                    current.transition(ExecutionStatus.COMPLETED, at=self._now())
+                    if jira_record is not None and (
+                        jira_record.status is not JiraPublicationStatus.SUCCEEDED
+                    ):
+                        current.diagnostics = [
+                            "Git publication succeeded, but Jira publication "
+                            f"is {jira_record.status.value}; use the safe retry operation."
+                        ]
+                    self._store.save(current)
+                    self._append_history(
+                        current,
+                        "agent_workflow_completed",
+                        at=current.last_used_at,
+                        details={
+                            "stages": len(result.stages),
+                            "review_rounds": result.review_rounds,
+                            "git_commit_sha": git_record.commit_sha,
+                        },
+                    )
+                    if jira_record is not None:
+                        self._append_history(
+                            current,
+                            self._jira_event(jira_record),
+                            at=current.last_used_at,
+                            details={
+                                "status": jira_record.status.value,
+                                "comment_posted": jira_record.comment_posted,
+                                "transition_status": jira_record.transition_status,
+                                "transition_name": jira_record.transition_name,
+                                "attempts": len(jira_record.attempts),
+                                "next_action": jira_record.next_action,
+                            },
+                        )
+                else:
+                    self._store.save(current)
+                return current
+        finally:
+            self._release_for(execution_id)
+
+    def _fail_git_publication(
+        self,
+        execution_id: str,
+        *,
+        code: str,
+        message: str,
+    ) -> ExecutionRecord:
+        with self._lock_for(execution_id):
+            current = self._store.get(execution_id)
+            if current is None:
+                raise ExecutionServiceError(
+                    "The Execution record disappeared during publication.",
+                    code="execution_state_lost",
+                    status_code=500,
+                    details={"execution_id": execution_id},
+                )
+            current.git_publication = {
+                "status": "failed",
+                "branch": current.task_branch or current.source_branch,
+                "error": {"code": code, "message": message},
+            }
+            if current.status is ExecutionStatus.RUNNING:
+                current.transition(
+                    ExecutionStatus.FAILED,
+                    at=self._now(),
+                    error={"code": code, "message": message},
+                )
+                current.diagnostics = [message]
+                self._store.save(current)
+                self._append_history(
+                    current,
+                    "status_changed",
+                    at=current.last_used_at,
+                    details={"error_code": code},
+                )
+            else:
+                self._store.save(current)
+        if current.status is ExecutionStatus.CANCELLED:
+            self._raise_cancelled(execution_id)
+        raise ExecutionServiceError(
+            message,
+            code=code,
+            status_code=500,
+            details={"execution_id": execution_id, "workspace_preserved": True},
+        )
+
+    async def _publish_blocked_to_jira(
+        self,
+        record: ExecutionRecord,
+        result: WorkflowResult,
+    ) -> None:
+        """Comment and attempt On Hold for requirement/configuration blockers."""
+        error = result.error or {}
+        code = str(error.get("code", ""))
+        self._notify_configuration_failure(record, error)
+        if self._publication is None or not self._blocked_publication_applies(code):
+            return
+        current = self._store.get(record.execution_id) or record
+        context = self._publication_context(current, None)
+        try:
+            jira_record = await self._publication.publish_jira_blocked(
+                context=context,
+                error_code=code or "agent_workflow_failed",
+                error_message=str(error.get("message", "")),
+                diagnostics=self._workflow_diagnostics(result),
+            )
+        except Exception:
+            logger.exception(
+                "jira_blocked_publication_error",
+                extra={"context": {"execution_id": record.execution_id}},
+            )
+            return
+        self._record_jira_publication_summary(record.execution_id, jira_record)
+
+    @staticmethod
+    def _blocked_publication_applies(code: str) -> bool:
+        if code.startswith("configuration_"):
+            return True
+        return code in {
+            "insufficient_requirements",
+            "requirements_contradictory",
+            "requirements_unclear",
+            "missing_information",
+        }
+
+    def _record_jira_publication_summary(self, execution_id: str, jira_record: Any) -> None:
+        try:
+            with self._lock_for(execution_id):
+                current = self._store.get(execution_id)
+                if current is None:
+                    return
+                current.jira_publication = jira_record.to_summary()
+                current.last_used_at = self._now()
+                self._store.save(current)
+                self._append_history(
+                    current,
+                    self._jira_event(jira_record),
+                    at=current.last_used_at,
+                    details={
+                        "status": jira_record.status.value,
+                        "mode": jira_record.mode,
+                        "comment_posted": jira_record.comment_posted,
+                        "transition_status": jira_record.transition_status,
+                        "attempts": len(jira_record.attempts),
+                        "next_action": jira_record.next_action,
+                    },
+                )
+        except Exception:
+            logger.exception(
+                "jira_publication_summary_failed",
+                extra={"context": {"execution_id": execution_id}},
+            )
+
+    @staticmethod
+    def _jira_event(jira_record: Any) -> str:
+        status = jira_record.status.value
+        if status == JiraPublicationStatus.SUCCEEDED.value:
+            return "jira_publication_succeeded"
+        if status == JiraPublicationStatus.PARTIAL.value:
+            return "jira_publication_partial"
+        return "jira_publication_failed"
+
+    def _append_stage_events(self, current: ExecutionRecord, result: WorkflowResult) -> None:
+        for stage in result.stages:
+            self._append_history(
+                current,
+                "agent_stage_completed",
+                at=self._now(),
+                details={
+                    "agent_id": stage.agent_id,
+                    "order": stage.order,
+                    "run_id": stage.run_id,
+                    "status": stage.status,
+                    "summary": stage.summary[:500],
+                    "review_verdict": stage.review_verdict,
+                    "tests_passed": stage.tests_passed,
+                    "review_round": stage.review_round,
+                    "plan_revision": stage.plan_revision,
+                    "requested_plan_revision": stage.requested_plan_revision,
+                },
+            )
+
+    def _publication_context(
+        self,
+        record: ExecutionRecord,
+        token: str | None,
+    ) -> ExecutionPublicationContext:
+        return ExecutionPublicationContext(
+            execution_id=record.execution_id,
+            owner_key=record.owner.user_key,
+            jira_issue_key=record.jira_issue_key,
+            jira_issue_summary=record.jira_issue_summary,
+            branch=record.task_branch or record.source_branch,
+            clone_url=record.repository.clone_url,
+            workspace_path=record.workspace_path or "",
+            base_commit_sha=record.base_commit_sha,
+            token=token,
+        )
+
+    @staticmethod
+    def _workflow_summary(result: WorkflowResult) -> WorkflowPublicationSummary:
+        tests_passed: bool | None = None
+        review_verdict: str | None = None
+        for stage in result.stages:
+            if stage.agent_id.endswith("TESTER_AGENT") and stage.tests_passed is not None:
+                tests_passed = stage.tests_passed
+            if stage.agent_id.endswith("REVIEWER_AGENT") and stage.review_verdict:
+                review_verdict = stage.review_verdict
+        return WorkflowPublicationSummary(
+            stages=len(result.stages),
+            tests_passed=tests_passed,
+            review_verdict=review_verdict,
+            review_rounds=result.review_rounds,
+        )
+
+    def _raise_not_running(self, current: ExecutionRecord) -> NoReturn:
+        if current.status is ExecutionStatus.CANCELLED:
+            self._raise_cancelled(current.execution_id)
+        raise ExecutionServiceError(
+            f"A {current.status.value} Execution cannot publish.",
+            code="invalid_transition",
+            status_code=409,
+            details={"execution_id": current.execution_id, "status": current.status.value},
+        )
+
+    @staticmethod
+    def _raise_cancelled(execution_id: str) -> NoReturn:
+        raise ExecutionServiceError(
+            "The Execution was cancelled.",
+            code="execution_cancelled",
+            status_code=409,
+            details={"execution_id": execution_id},
+        )
+
+    # ---- publication reads / retry -------------------------------------
+
+    def publication_for_user(self, user_key: str, execution_id: str) -> dict[str, Any]:
+        """Return the separate Git and Jira publication states."""
+        record = self.get_for_user(user_key, execution_id)
+        if self._publication is None:
+            return {
+                "execution_id": record.execution_id,
+                "git": record.git_publication,
+                "jira": record.jira_publication,
+            }
+        git_record = self._publication.git_record(record.execution_id)
+        jira_record = self._publication.jira_record(record.execution_id)
+        return {
+            "execution_id": record.execution_id,
+            "git": git_record.to_public_dict() if git_record else record.git_publication,
+            "jira": jira_record.to_public_dict() if jira_record else record.jira_publication,
+        }
+
+    async def retry_jira_publication(self, user_key: str, execution_id: str) -> dict[str, Any]:
+        """Retry only Jira publication; development is never rerun."""
+        record = self.get_for_user(user_key, execution_id)
+        if self._publication is None:
+            raise ExecutionServiceError(
+                "Jira publication is not configured for this instance.",
+                code="publication_not_configured",
+                status_code=409,
+                details={"execution_id": execution_id},
+            )
+        git_record = self._publication.git_record(record.execution_id)
+        if git_record is None or git_record.status is not GitPublicationStatus.PUBLISHED:
+            raise ExecutionServiceError(
+                "Git publication has not succeeded; Jira publication cannot be retried.",
+                code="git_not_published",
+                status_code=409,
+                details={"execution_id": execution_id},
+            )
+        if record.status is ExecutionStatus.RUNNING:
+            raise ExecutionServiceError(
+                "The Execution is still running.",
+                code="execution_running",
+                status_code=409,
+                details={"execution_id": execution_id},
+            )
+        try:
+            jira_record = await self._publication.retry_jira(
+                user_key=user_key,
+                execution_id=record.execution_id,
+            )
+        except Exception as exc:
+            code = getattr(exc, "code", "jira_publication_failed")
+            status_code = (
+                404 if code in {"jira_publication_not_found", "execution_not_found"} else 409
+            )
+            raise ExecutionServiceError(
+                str(exc),
+                code=str(code),
+                status_code=status_code,
+                details={"execution_id": execution_id},
+            ) from exc
+        self._record_jira_publication_summary(record.execution_id, jira_record)
+        return {
+            "execution_id": record.execution_id,
+            "git": git_record.to_public_dict(),
+            "jira": jira_record.to_public_dict(),
+        }
+
+    _CONFIGURATION_FAILURE_CODES = frozenset(
+        {
+            "configuration_unavailable",
+            "configuration_timeout",
+            "configuration_secret_target_tracked",
+            "configuration_store_error",
+            "configuration_write_failed",
+            "configuration_expired",
+            "configuration_superseded",
+            "git_exclusion_unavailable",
+            "git_check_failed",
+            "secret_template",
+            "template_format_mismatch",
+            "template_missing",
+            "template_unreadable",
+            "template_not_text",
+            "unsupported_config_format",
+            "invalid_config_file",
+            "invalid_configuration_path",
+            "invalid_config_value",
+            "field_type_mismatch",
+            "non_scalar_config_key",
+            "unsupported_field_type",
+            "duplicate_config_key",
+            "nested_config_key",
+            "config_file_unreadable",
+            "config_file_too_large",
+            "config_file_not_text",
+            "workspace_missing",
+            "path_escape",
+            "git_path_denied",
+        }
+    )
+
+    def _notify_configuration_failure(
+        self,
+        record: ExecutionRecord,
+        error: Mapping[str, Any],
+    ) -> None:
+        """Give Phase 9 a safe hook for Jira comment/On Hold publication.
+
+        No Jira call is made in Phase 8. The default notifier is ``None``.
+        """
+        notifier = self._configuration_failure_notifier
+        if notifier is None:
+            return
+        code = str(error.get("code", ""))
+        if code not in self._CONFIGURATION_FAILURE_CODES and not code.startswith("configuration_"):
+            return
+        try:
+            notifier(
+                record,
+                {
+                    "code": code,
+                    "message": str(error.get("message", ""))[:2000],
+                },
+            )
+        except Exception:
+            logger.exception(
+                "configuration_failure_notification_failed",
+                extra={"context": {"execution_id": record.execution_id}},
+            )
 
     @staticmethod
     def _workflow_diagnostics(result: WorkflowResult) -> list[str]:
@@ -1232,6 +1751,73 @@ class ExecutionManager:
             )
         return workflow
 
+    # ---- configuration progress ----------------------------------------
+
+    def configuration_requested(self, request: ConfigurationRequest) -> None:
+        """Runtime observer: expose that the workflow is waiting for the user."""
+        running = False
+        with self._lock_for(request.execution_id):
+            current = self._store.get(request.execution_id)
+            if current is None or current.status is not ExecutionStatus.RUNNING:
+                return
+            running = True
+            current.update_phase(ExecutionPhase.AWAITING_CONFIGURATION.value, at=self._now())
+            self._store.save(current)
+            self._append_history(
+                current,
+                "configuration_requested",
+                at=current.last_used_at,
+                details=self._configuration_details(request),
+            )
+        if running:
+            self._update_worker_phase(
+                request.execution_id,
+                ExecutionPhase.AWAITING_CONFIGURATION.value,
+            )
+
+    def configuration_resolved(self, request: ConfigurationRequest) -> None:
+        """Runtime observer: record the terminal outcome of a request."""
+        event = {
+            RequestStatus.APPLIED: "configuration_applied",
+            RequestStatus.FAILED: "configuration_failed",
+            RequestStatus.CANCELLED: "configuration_cancelled",
+            RequestStatus.EXPIRED: "configuration_expired",
+        }.get(request.status, "configuration_resolved")
+        running = False
+        with self._lock_for(request.execution_id):
+            current = self._store.get(request.execution_id)
+            if current is None:
+                return
+            if current.status is ExecutionStatus.RUNNING:
+                running = True
+                current.update_phase(ExecutionPhase.AGENT_WORKFLOW.value, at=self._now())
+                self._store.save(current)
+            self._append_history(
+                current,
+                event,
+                at=current.last_used_at,
+                details=self._configuration_details(request),
+            )
+        if running:
+            self._update_worker_phase(
+                request.execution_id,
+                ExecutionPhase.AGENT_WORKFLOW.value,
+            )
+
+    @staticmethod
+    def _configuration_details(request: ConfigurationRequest) -> dict[str, Any]:
+        return {
+            "request_id": request.request_id,
+            "target_file": request.target_file,
+            "template_file": request.template_file,
+            "status": request.status.value,
+            "secret_bearing": request.secret_bearing,
+            "excluded_from_git": request.excluded_from_git,
+            "parameters": [field.name for field in request.fields],
+            "applied_parameters": list(request.applied_parameters),
+            "error_code": (request.error.get("code") if isinstance(request.error, dict) else None),
+        }
+
     def history_for_user(
         self, user_key: str, execution_id: str
     ) -> tuple[ExecutionRecord, list[dict[str, Any]]]:
@@ -1255,6 +1841,8 @@ class ExecutionManager:
                 details={"status": record.status.value},
             )
 
+        if self._configuration is not None:
+            self._configuration.cancel_pending(execution_id)
         controller = self._controller_for(execution_id)
         if controller is not None:
             controller.request_cancel()
@@ -1342,6 +1930,11 @@ class ExecutionManager:
                         "execution_recovery_failed",
                         extra={"context": {"execution_id": record.execution_id}},
                     )
+            if self._configuration is not None:
+                try:
+                    self._configuration.expire_all_pending()
+                except Exception:
+                    logger.exception("configuration_expiry_failed", extra={"context": {}})
             try:
                 self._cleanup_locked()
             except Exception:

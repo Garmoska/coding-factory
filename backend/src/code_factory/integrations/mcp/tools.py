@@ -237,6 +237,187 @@ def select_accessible_resources_tool(tools: list[McpTool]) -> McpTool:
     return tool
 
 
+# ---- Jira transition tools --------------------------------------------------
+
+TRANSITION_ID_PROPERTY = re.compile(
+    r"(?i)^(transition_?id|transition|to_?transition_?id|target_?status_?id|status_?id)$"
+)
+TRANSITION_NAME_PROPERTY = re.compile(
+    r"(?i)^(transition_?name|target_?status|status_?name|to_?status)$"
+)
+_TRANSITION_READ_VERB = re.compile(
+    r"(?:^|[^a-z0-9])(get|list|search|find|available|read)(?=[^a-z0-9]|$)",
+    re.IGNORECASE,
+)
+
+
+def find_transition_id_property(schema: dict[str, Any] | None) -> str | None:
+    return _find_property(schema, TRANSITION_ID_PROPERTY)
+
+
+def find_transition_name_property(schema: dict[str, Any] | None) -> str | None:
+    return _find_property(schema, TRANSITION_NAME_PROPERTY)
+
+
+def score_transition_list_tool(tool: McpTool) -> tuple[int, str] | None:
+    """Select a tool that lists the transitions available for one issue."""
+    text = _text(tool)
+    if "transition" not in text:
+        return None
+    key_property = find_issue_key_property(tool.input_schema)
+    if key_property is None:
+        return None
+    # An execution tool names one concrete transition; it is not a listing.
+    if (
+        find_transition_id_property(tool.input_schema) is not None
+        or find_transition_name_property(tool.input_schema) is not None
+    ):
+        return None
+    name = tool.name.lower()
+    score = 3
+    if _TRANSITION_READ_VERB.search(name):
+        score += 3
+    if "jira" in text or "issue" in text:
+        score += 1
+    return score, key_property
+
+
+def select_transition_list_tool(tools: list[McpTool]) -> tuple[McpTool, str]:
+    tool, key_property = _select(
+        tools,
+        score_transition_list_tool,
+        "Jira transition listing",
+    )
+    return tool, str(key_property)
+
+
+def score_transition_execute_tool(tool: McpTool) -> tuple[int, tuple[str, str, str]] | None:
+    """Select a tool that applies one discovered transition to an issue."""
+    if "transition" not in _text(tool):
+        return None
+    key_property = find_issue_key_property(tool.input_schema)
+    if key_property is None:
+        return None
+    transition_id = find_transition_id_property(tool.input_schema)
+    transition_name = find_transition_name_property(tool.input_schema)
+    if transition_id is None and transition_name is None:
+        return None
+    name = tool.name.lower()
+    if _TRANSITION_READ_VERB.search(name) and not WRITE_VERB.search(name):
+        return None
+    score = 3
+    if transition_id is not None:
+        score += 2
+        return score, (key_property, transition_id, "id")
+    return score, (key_property, transition_name or "", "name")
+
+
+def select_transition_execute_tool(tools: list[McpTool]) -> tuple[McpTool, str, str, str]:
+    tool, properties = _select(
+        tools,
+        score_transition_execute_tool,
+        "Jira transition execution",
+    )
+    key_property, transition_property, kind = properties
+    return tool, str(key_property), str(transition_property), str(kind)
+
+
+def build_transition_list_arguments(
+    tool: McpTool,
+    key_property: str,
+    issue_key: str,
+    cloud_id: str | None,
+) -> dict[str, Any]:
+    return _fill_required(tool, {key_property: issue_key}, cloud_id=cloud_id)
+
+
+def build_transition_execute_arguments(
+    tool: McpTool,
+    key_property: str,
+    transition_property: str,
+    issue_key: str,
+    transition_value: str,
+    cloud_id: str | None,
+) -> dict[str, Any]:
+    return _fill_required(
+        tool,
+        {key_property: issue_key, transition_property: transition_value},
+        cloud_id=cloud_id,
+    )
+
+
+@dataclass(frozen=True)
+class TransitionOption:
+    """One transition the issue currently permits."""
+
+    id: str
+    name: str
+    target_status: str | None = None
+
+    @property
+    def display_name(self) -> str:
+        if self.target_status and self.target_status.casefold() != self.name.casefold():
+            return f"{self.name} -> {self.target_status}"
+        return self.name
+
+
+def _looks_like_transition(raw: dict[str, Any]) -> bool:
+    identifier = raw.get("id") or raw.get("transitionId") or raw.get("transition_id")
+    name = raw.get("name") or raw.get("label") or raw.get("to")
+    return isinstance(identifier, str) and bool(identifier) and name is not None
+
+
+def _find_transition_list(value: Any, depth: int = 0) -> list[dict[str, Any]]:
+    if depth > 6:
+        return []
+    if isinstance(value, list):
+        candidates = [item for item in value if isinstance(item, dict)]
+        if candidates and any(_looks_like_transition(item) for item in candidates):
+            return [item for item in candidates if _looks_like_transition(item)]
+        for item in value:
+            found = _find_transition_list(item, depth + 1)
+            if found:
+                return found
+        return []
+    if isinstance(value, dict):
+        for key in ("transitions", "items", "data", "results", "values"):
+            if key in value:
+                found = _find_transition_list(value[key], depth + 1)
+                if found:
+                    return found
+        for item in value.values():
+            found = _find_transition_list(item, depth + 1)
+            if found:
+                return found
+    return []
+
+
+def _transition_text(value: Any) -> str | None:
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    if isinstance(value, dict):
+        for key in ("name", "value", "displayName", "status"):
+            inner = value.get(key)
+            if isinstance(inner, str) and inner.strip():
+                return inner.strip()
+    return None
+
+
+def map_transition_options(payload: Any) -> list[TransitionOption]:
+    """Map a discovered transition listing without assuming a fixed shape."""
+    options: list[TransitionOption] = []
+    for raw in _find_transition_list(payload):
+        identifier = raw.get("id") or raw.get("transitionId") or raw.get("transition_id")
+        name = _transition_text(raw.get("name") or raw.get("label")) or str(identifier)
+        target = _transition_text(raw.get("to")) or _transition_text(
+            raw.get("targetStatus") or raw.get("target_status")
+        )
+        if target and target.casefold() == name.casefold():
+            target = None
+        options.append(TransitionOption(id=str(identifier), name=name, target_status=target))
+    return options
+
+
 # ---- GitHub repository tools ------------------------------------------------
 
 

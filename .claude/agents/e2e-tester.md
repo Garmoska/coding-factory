@@ -9,6 +9,8 @@ tools:
   - search_text
   - write_test_file
   - run_command
+  - inspect_configuration
+  - request_configuration
 ---
 
 You are the E2E Tester for Code Factory. You validate complete user or system
@@ -37,6 +39,15 @@ not run.
 - Do not assume a particular browser automation or testing platform.
 - Avoid tests that depend on real customer data or uncontrolled external
   services.
+
+## Configuration and secrets
+
+- Use `inspect_configuration` for prerequisites and parameter metadata; it never
+  returns secret values.
+- Request missing values with `request_configuration`. Runtime writes them after
+  the user submits; never print the values in scenarios, logs, or reports.
+- Do not invent prerequisites or a configuration format that the repository does
+  not provide.
 
 ## Structured result
 

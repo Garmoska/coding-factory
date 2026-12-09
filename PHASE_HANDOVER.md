@@ -1,103 +1,62 @@
-# Phase 7 Handover — Core Engineering Agents
+# Phase 11 Handover — End-to-End Validation, Hardening, and MVP Release
 
-**Phase:** 7 — Core Engineering Agents
-**Date:** 2026-12-08
+**Phase:** 11 — End-to-End Validation, Hardening, and MVP Release
+**Date:** 2026-12-09
 **Branch:** `create-initial-code`
-**Base commit:** `e1495c1` ("phase 7 completed"; the commit message is
-misleading — its content is the Phase 6 Planner implementation)
-**Phase 7 commit:** the commit containing this handover on
-`create-initial-code`; the exact SHA and push result are reported with the
-handover.
-**Authority:** `ai-specs/CODE_FACTORY_MASTER_ARCHITECTURE.md` §10–§15 and
-`ai-specs/PHASE_7_ENGINEERING_AGENTS.md`
+**HEAD:** `063ab18e5e947e3552de9757862ac8466086deb5` (Phase 7 implementation)
+**Authority:** `ai-specs/CODE_FACTORY_MASTER_ARCHITECTURE.md` and
+`ai-specs/PHASE_11_E2E_HARDENING_RELEASE.md`
 
 ## Status
 
-Phase 7 is complete and locally verified. The Agent Registry now contains the
-Planner plus all six approved MVP engineering roles. A launch runs INIT →
-Planner → the Runtime-owned engineering workflow and ends `Completed`, `Failed`,
-or `Cancelled`. The workflow enforces role tool boundaries, sequential
-handoffs, the Review–Fix loop, blocking quality gates, escalation-only plan
-revision, conditional E2E selection, context minimization, and report
-persistence. The backend suite passes **405 tests**. No live LLM, Jira, GitHub,
-or remote Git call was made. Phase 8 has not started.
+Phase 11 is complete and locally verified. The MVP workflow was exercised
+end-to-end against a real local Git bare remote, the 21 required scenarios were
+validated, the security/recovery invariants were audited, and release/operations
+documentation was produced. Dependency audits found no known vulnerabilities.
 
-Git commit/push and Jira publication remain Phase 9. A `Completed` Execution
-means the engineering workflow and mandatory gates passed; it is **not** a
-publication claim.
+Two production changes were made:
 
-Detailed design, mapping, and evidence are in
-`PHASE_7_IMPLEMENTATION_REPORT.md` and `docs/AGENT_WORKFLOW.md`.
+1. **Scenario 9 defect fixed.** A mandatory test failure reported by a completed
+   Tester or E2E Tester now returns to the Developer through the same bounded
+   Review-Fix cycle. Previously the Execution failed immediately with
+   `quality_gate_failed`.
+2. **Origin-check hardening.** Atlassian/GitHub connect, disconnect, and Jira
+   comment mutation routes now enforce the same `check_origin` used by every
+   execution/configuration/publication mutation, in addition to CSRF.
+
+No live Jira, GitHub, or remote push was performed. Validation used
+deterministic LLM/Jira doubles and a real local Git remote. No production
+system was contacted. The user chose the default of no baseline commit, so HEAD
+remains `063ab18` and the working tree contains Phases 8–11.
+
+Detailed evidence, the full 21-scenario matrix, the security review, and the
+release checklist are in `PHASE_11_RELEASE_REPORT.md`. Operational procedures
+are in `docs/OPERATIONS_RUNBOOK.md`; accepted limitations are in
+`docs/KNOWN_LIMITATIONS.md`.
 
 ## Delivered
 
-- Six native Claude Code definitions under `.claude/agents/`:
-  `ANALYST_AGENT`, `CODEBASE_ANALYST_AGENT`, `DEVELOPER_AGENT`,
-  `TESTER_AGENT`, `REVIEWER_AGENT`, conditional `E2E_TESTER_AGENT`.
-- Retained toolkit methods: evidence-led analysis/RCA, repository mapping,
-  smallest coherent implementation, TDD, systematic debugging, independent
-  testing, verification-before-completion, severity/location/impact/correction
-  review, and complete-workflow E2E scenarios. CRTKU/Java/Struts/Oracle/JSP/
-  JUnit and IDE-specific assumptions are removed. Docs and DevOps roles remain
-  excluded.
-- Role policy registry (`agents/roles.py`): Reviewer and Analyst/Codebase
-  Analyst are read-only; Tester/E2E Tester may only write test code; Developer
-  may edit production code; unknown roles are rejected; plan tool narrowing is
-  enforced.
-- `write_test_file` tool: conventional test directories/filenames only;
-  production files, documentation, configuration, secret paths, and path
-  escapes are denied.
-- Runtime-owned workload (`workflow/`):
-  - sequential plan execution with explicit artifacts only;
-  - output-envelope and plan-declared JSON output schema validation;
-  - per-agent plan retry policies;
-  - Review–Fix loop with Developer fix, Tester retest, E2E retest when planned,
-    and Reviewer recheck;
-  - five Reviewer verdicts maximum; exhaustion fails with remaining findings;
-  - blocking quality-gate evaluation;
-  - escalation to the Planner only, at most two revisions, task block immutable;
-  - conditional E2E execution;
-  - cancellation between stages;
-  - redacted workflow-stage persistence.
-- Execution integration: launch runs the workflow after `plan_ready` and
-  terminalizes the Execution; History receives workflow/stage events; the
-  Worker is released; `GET /api/executions/{id}/workflow` exposes the
-  owner-authorized result.
-- Plan schema extension: role ordering (Analyst/Codebase Analyst before
-  Developer, Developer before Tester/E2E/Reviewer, Tester before Reviewer) and
-  the Reviewer→Developer handoff for the Review–Fix cycle.
-- Configuration: `CODE_FACTORY_AGENT_WORKFLOW_MAX_REVIEW_ATTEMPTS` (default 5)
-  and `CODE_FACTORY_AGENT_WORKFLOW_MAX_PLAN_REVISIONS` (default 2).
-- Documentation: `docs/AGENT_WORKFLOW.md`, updated root/backend READMEs,
-  `CLAUDE.md`, and `.env.example`.
-
-## Role and tool matrix
-
-| Role | Tools | Boundary |
-|---|---|---|
-| `ANALYST_AGENT` | list/read/search | Read-only; requirements, RCA, acceptance criteria, specification |
-| `CODEBASE_ANALYST_AGENT` | list/read/search | Read-only; evidence-based repository research |
-| `DEVELOPER_AGENT` | list/read/search + `write_file`, `run_command` | Task-relevant implementation; no requirement/plan changes |
-| `TESTER_AGENT` | list/read/search + `write_test_file`, `run_command` | Test code only; never production code |
-| `REVIEWER_AGENT` | list/read/search | Strictly read-only; approved or changes_required verdict |
-| `E2E_TESTER_AGENT` | list/read/search + `write_test_file`, `run_command` | Conditional; test code only |
-| `PLANNER_AGENT` | none | Phase 6 Planner; not an execution role |
-
-No role receives a System Operation. No role commits, pushes, creates pull
-requests, or changes Jira.
-
-## Review–Fix semantics
-
-- The initial Reviewer verdict is round 1.
-- `changes_required` routes Reviewer findings → Developer fix → Tester retest →
-  E2E retest when planned → Reviewer recheck.
-- At most **five Reviewer verdicts total**. Exhaustion fails with
-  `review_attempts_exhausted`, preserves the remaining blocking findings, and
-  marks the Execution `Failed`.
-- Review rounds are counted across plan revisions; a revision cannot reset the
-  bound.
-- A Reviewer rejection without a planned Developer fails with
-  `review_fix_unavailable`.
+- **Consolidated E2E tests** (`backend/tests/test_phase11_e2e_release.py`):
+  - Full ticket → fresh Workspace → INIT → plan → workflow → one Runtime commit
+    → real local push → Jira comment/Review, with owner-authorized History.
+  - HTTP login → launch → monitor → publication → History over real local Git.
+  - Cancellation during development preserves uncommitted files and never
+    commits or publishes.
+- **Hardening tests** (`backend/tests/test_phase11_hardening.py`):
+  - Exhaustive authorization matrix over all 32 route functions; runtime 401
+    matrix for every protected GET route.
+  - Cross-user configuration/publication denial.
+  - Symlink and traversal escape denial in tools.
+  - Adversarial branch/repository input rejection.
+  - Five-thread launch race: exactly one admitted, four `worker_busy`, one record.
+  - Git token absent from persisted storage and Workspaces.
+  - Git surface excludes merge/rebase/PR, uses `shell=False`, and creates
+    branches create-only.
+- **Scenario-9 workflow repair** in `backend/src/code_factory/workflow/service.py`
+  with tests for success, no-Reviewer plans, and five-round exhaustion.
+- **Origin-check hardening** in `backend/src/code_factory/api/routes/integrations.py`.
+- **Documentation:** `docs/OPERATIONS_RUNBOOK.md`, `docs/KNOWN_LIMITATIONS.md`,
+  updated `docs/AGENT_WORKFLOW.md`, `README.md`, and this handover.
 
 ## Exact commands and actual results
 
@@ -107,145 +66,130 @@ uv run ruff check src tests scripts
 # All checks passed!
 
 uv run ruff format --check src tests
-# 128 files already formatted
+# 160 files already formatted
 
-uv run pytest -o addopts="" --tb=short -q tests/test_agent_roles.py tests/test_workflow_service.py tests/test_workflow_integration.py tests/test_builtin_tools.py tests/test_execution_routes.py
-# 45 passed in 5.90s
+uv run pytest -o addopts="" --tb=short -q tests/test_phase11_e2e_release.py
+# 3 passed
+
+uv run pytest -o addopts="" --tb=short -q tests/test_phase11_hardening.py
+# 29 passed
+
+uv run pytest -o addopts="" --tb=short -q tests/test_workflow_service.py tests/test_workflow_integration.py
+# 21 passed
 
 uv run pytest -o addopts="" --tb=short -q
-# 405 passed in 23.35s
+# 541 passed in 51.74s
+
+uv run --with pip-audit pip-audit
+# No known vulnerabilities found
+
+cd ../frontend
+npm run lint          # clean
+npm run typecheck     # clean
+npm test -- --run     # 4 files / 12 tests passed
+npm run build         # 31 modules; 273.59 kB JS (81.52 kB gzip); built
+npm audit --audit-level=low
+# found 0 vulnerabilities
 ```
 
-Frontend baseline (unchanged by this phase):
-
-```powershell
-cd frontend
-npm run lint        # pass (exit 0)
-npm run typecheck   # pass (exit 0)
-npm test -- --run   # 1 file, 2 tests passed
-npm run build       # built successfully (19 modules transformed)
-```
-
-No live capability probe, Jira, GitHub, or remote Git operation was run.
+Baseline was 506 backend tests; Phase 11 adds 35 (3 E2E, 29 hardening, and
+3 workflow-scenario tests net of the replaced gate test).
 
 ## Git diff and changed files
 
-Phase 7 commit against base `e1495c1`: **37 files changed, approximately 5.47k
-insertions and 177 deletions** (21 modified tracked files and 16 new files).
-Paths are reported below; the current branch is `create-initial-code`.
-
-New code/test/doc files (15, 4,144 lines); the new
-`PHASE_7_IMPLEMENTATION_REPORT.md` is the 16th new file:
+Against `063ab18`, the working tree includes Phases 8–11:
 
 ```text
-.claude/agents/analyst.md
-.claude/agents/codebase-analyst.md
-.claude/agents/developer.md
-.claude/agents/e2e-tester.md
-.claude/agents/reviewer.md
-.claude/agents/tester.md
-backend/src/code_factory/agents/roles.py
-backend/src/code_factory/workflow/__init__.py
-backend/src/code_factory/workflow/contracts.py
-backend/src/code_factory/workflow/service.py
-backend/src/code_factory/workflow/store.py
-backend/tests/test_agent_roles.py
-backend/tests/test_workflow_integration.py
-backend/tests/test_workflow_service.py
-docs/AGENT_WORKFLOW.md
+git status --porcelain: 79 entries
+git diff --stat (tracked): 41 files changed, 5,007 insertions(+), 539 deletions(-)
 ```
 
-Modified: `.claude/agents/planner.md`, `CLAUDE.md`, `README.md`,
-`backend/.env.example`, `backend/README.md`, `agents/__init__.py`,
-`api/routes/executions.py`, `core/config.py`, `execution/{models,naming,service}.py`,
-`main.py`, `planner/{schema,service}.py`, `runtime/agent_runtime.py`,
-`tools/{__init__,builtin}.py`, and
-`tests/{fakes,test_builtin_tools,test_execution_routes}.py`.
+Phase 11 production changes:
 
-## Dependency and configuration inventory
+```text
+backend/src/code_factory/workflow/service.py
+backend/src/code_factory/api/routes/integrations.py
+```
 
-- **No new dependencies.** `jsonschema`, `pydantic`, and `pyyaml` were already
-  present.
-- New settings:
-  `CODE_FACTORY_AGENT_WORKFLOW_MAX_REVIEW_ATTEMPTS` (default `5`, range 1–5)
-  and `CODE_FACTORY_AGENT_WORKFLOW_MAX_PLAN_REVISIONS` (default `2`, range 1–5).
-- New storage:
-  `storage/workflows/<owner_hash>/<execution_id>.json` behind `WorkflowStore`.
-  Per-run reports/results remain at
-  `storage/runtime/<owner_hash>/<execution_id>/<run_id>.json`.
+Phase 11 test changes/additions:
+
+```text
+backend/tests/test_workflow_service.py
+backend/tests/fakes.py
+backend/tests/test_phase11_e2e_release.py
+backend/tests/test_phase11_hardening.py
+```
+
+Phase 11 documentation:
+
+```text
+docs/OPERATIONS_RUNBOOK.md
+docs/KNOWN_LIMITATIONS.md
+docs/AGENT_WORKFLOW.md
+PHASE_11_RELEASE_REPORT.md
+PHASE_HANDOVER.md
+README.md
+CLAUDE.md
+```
+
+## Configuration inventory
+
+No new environment variables. Phase 11 uses the existing Phase 1–10 settings.
+The operations runbook documents the required settings, the SQL-free
+filesystem/JSON storage layout, backup/restore, recovery, retention, and
+incident actions.
 
 ## Security notes
 
-- Role policies are Runtime-owned. The Reviewer cannot receive write/command
-  tools; the Tester/E2E Tester cannot receive `write_file`; unknown roles are
-  rejected. Plan tool narrowing is applied to the run-specific definition.
-- `write_test_file` resolves the path inside the Workspace before checking the
-  test-path heuristic; traversal and symlink escapes are rejected by the
-  existing Workspace guard.
-- No agent receives Git commit/push, Jira publication/transition, Workspace
-  lifecycle, secrets, or privileged-persistence tools.
-- Context is explicit artifacts only; no conversation history or tool
-  transcripts. Secrets are redacted from assembled artifacts, stage records,
-  workflow records, diagnostics, and API responses.
-- The Reviewer is read-only and cannot modify the plan or implementation.
-- Only the Planner edits a plan; an agent can only request a revision with a
-  reason. The task block is compared on every revision.
-- No secrets or live credentials are included in this handover.
+- Every one of the 32 route functions is covered by the authorization matrix;
+  all protected routes call `require_session`, and all mutations except
+  `local_login`/`logout` call `require_csrf` and `check_origin`.
+- Cross-user execution resources return `404`; ownership is never inferred from
+  request input.
+- Workspace tool paths reject traversal and symlink escape; the configuration
+  writer has its own guard.
+- Secrets are redacted, OAuth tokens are encrypted at rest, and a full storage/
+  Workspace scan for the test Git token found no persistence.
+- Git uses argument lists with `shell=False`; branch/repository inputs are
+  validated before any Git call; no merge, rebase, PR, or force-push surface
+  exists.
+- Reference to `--force-with-lease` is confined to create-only branch creation
+  with an empty expected value.
 
-## External verification still required
+## Known issues, risks, and deviations
 
-1. Live LLM planning and agent execution against the configured endpoint
-   (deterministic fakes used here).
-2. Real repository test/lint/build commands via the operator-configured
-   `CODE_FACTORY_TOOL_COMMAND_ALLOWLIST`.
-3. Live Jira reporting after workflow exhaustion (Phase 9).
-4. Git commit/push and Jira publication (Phase 9).
-5. Protected/restricted repository behavior and real GitHub credentials.
-
-## Decisions and known issues
-
-1. **Review-Fix counting:** five Reviewer verdicts total (initial review plus up
-   to four rechecks). Documented in `docs/AGENT_WORKFLOW.md`.
-2. **Workflow wiring:** production runs the workflow after planning. Existing
-   Phase 6 tests inject a fake Planner; the workflow is then disabled unless a
-   workflow is explicitly injected, preserving the `plan_ready` test seam.
-3. **Tester boundary:** a dedicated `write_test_file` tool rather than a
-   role-specific mutation of `write_file`.
-4. **Unknown custom roles** are not executable until a role policy is defined;
-   the Planner catalog also excludes them. This is fail-safe for the MVP.
-5. **Jira reporting after five failed reviews** is deferred to Phase 9; the
-   Execution and workflow record preserve the remaining findings.
-6. **No API/UI report viewer** beyond `GET /api/executions/{id}/workflow`;
-   Phase 10 builds the full UI and History views.
-7. **No live external verification** was performed.
+1. **No live external verification.** Live Jira, GitHub OAuth, and remote push
+   remain unverified; the release relies on protocol tests and deterministic
+   doubles. The Phase 4 live DeepSeek probe remains the only live external
+   evidence.
+2. **Phases 8–11 remain uncommitted.** No commit/push was requested.
+3. **Dependency audits are clean but no upgrades were applied.** The resolved
+   graph remains pinned by `uv.lock` and `package-lock.json`.
+4. **Scenario-9 repair semantics** reuse the five-review-round bound; a
+   non-test gate failure is reported normally rather than repaired.
+5. The consolidated limitations register is in `docs/KNOWN_LIMITATIONS.md`.
 
 ## Acceptance criteria
 
 | Criterion | Result |
 |---|---|
-| All approved roles represented in Agent Registry | Yes — six roles plus Planner |
-| Analyst / Codebase Analyst / Developer / Tester / Reviewer / conditional E2E | Yes |
-| Planner integrated, not duplicated | Yes — Phase 6 Planner consumes the larger catalog |
-| Reviewer read-only | Yes — definition + policy + tool allowlist |
-| Tester cannot modify production code | Yes — `write_test_file` only |
-| Developer cannot change requirements | Yes — escalation routes to Planner |
-| Agent output schema validation | Yes — envelope + plan-declared JSON schema |
-| Review–Fix loop and five-attempt exhaustion | Yes |
-| Conditional E2E selection | Yes — plan-selected only |
-| Context minimization and report persistence | Yes — explicit artifacts; run/workflow stores |
-| No agent can commit/push or mutate Jira | Yes — no such tools exist |
-| Mandatory quality gates govern completion | Yes — blocking-gate evaluation |
-| Deterministic tests, no live external calls | Yes — 405 backend tests |
+| 21 scenario matrix executed | Yes (21/21) |
+| Full workflow with real local commit/push | Yes |
+| No credential exposure | Yes |
+| No automatic rollback/PR/merge/rebase | Yes |
+| One global Worker; no queued execution | Yes |
+| Deterministic, documented recovery | Yes |
+| History survives Workspace cleanup | Yes |
+| No unresolved high-severity defect | Yes (scenario-9 fixed) |
+| Installation/configuration/health/operations documented | Yes |
+| Architecture review and user acceptance | Pending |
 
 ## Handover package
 
-`PHASE_7_HANDOVER.zip` contains this handover, the implementation report,
-`docs/`, the updated root/backend documentation and `CLAUDE.md`,
-`.claude/agents/` (all seven definitions), the `backend/` source/tests/scripts/
-config (including `uv.lock` and `.env.example`), the unchanged `frontend/`
-source/config, `.github/`, and `ai-specs/`. It excludes `.git`, `.idea`, `.venv`,
-`.env`, `node_modules`, `dist`, `var`, caches, bytecode, logs, and all ZIP
-archives. No secrets or live credentials are included.
+`PHASE_11_HANDOVER.zip` contains this handover, `PHASE_11_RELEASE_REPORT.md`,
+`docs/`, the Phase 11 tests and changed sources, the updated READMEs/CLAUDE.md,
+and the prior phase reports. It excludes `.git`, `.env`, virtual environments,
+`node_modules`, build output, caches, bytecode, logs, and ZIP archives. No secret
+value is included.
 
-**Stop here. Phase 8 must not begin until this handover is reviewed and
-approved.**
+**Stop here. Phase 11 is complete; do not start a further phase automatically.**

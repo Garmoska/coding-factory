@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import hashlib
+import re
 import uuid
 from pathlib import Path
 
 from .models import validate_issue_key
+
+UUID_HEX_PATTERN = re.compile(r"^[0-9a-f]{32}$")
 
 
 def owner_hash(user_key: str) -> str:
@@ -53,6 +56,33 @@ def plan_key(*, user_key: str, execution_id: str) -> str:
 def workflow_key(*, user_key: str, execution_id: str) -> str:
     """One current workflow result per Execution, grouped by owner."""
     return f"workflows/{grouped_owner_hash(user_key)}/{canonical_execution_id(execution_id)}.json"
+
+
+def configuration_prefix(*, user_key: str, execution_id: str) -> str:
+    """Storage prefix for one Execution's configuration requests."""
+    return f"configurations/{grouped_owner_hash(user_key)}/{canonical_execution_id(execution_id)}"
+
+
+def configuration_request_key(
+    *,
+    user_key: str,
+    execution_id: str,
+    request_id: str,
+) -> str:
+    """Storage key for one configuration request (metadata only)."""
+    if not UUID_HEX_PATTERN.fullmatch(request_id):
+        raise ValueError(f"Invalid configuration request ID: {request_id!r}.")
+    return f"{configuration_prefix(user_key=user_key, execution_id=execution_id)}/{request_id}"
+
+
+def git_publication_key(execution_id: str) -> str:
+    """One Git publication record per Execution."""
+    return f"publications/git/{canonical_execution_id(execution_id)}"
+
+
+def jira_publication_key(execution_id: str) -> str:
+    """One Jira publication record per Execution."""
+    return f"publications/jira/{canonical_execution_id(execution_id)}"
 
 
 def history_event_key(

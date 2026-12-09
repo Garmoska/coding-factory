@@ -12,6 +12,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+from code_factory.configuration.service import ConfigurationService
 from code_factory.execution.cancellation import CancellationController
 from code_factory.execution.history import JsonExecutionHistory
 from code_factory.execution.models import (
@@ -125,6 +126,14 @@ class FakeGitRunner:
         remote_default: str = "main",
         remote_heads: tuple[str, ...] = ("main",),
         push_error: GitError | None = None,
+        tracked_paths: set[str] | None = None,
+        status_output: str = "",
+        staged: tuple[str, ...] = ("file.txt",),
+        staged_diff_text: str = "+safe change\n",
+        commit_sha: str = "c" * 40,
+        push_errors: list[GitError] | None = None,
+        remote_sha: str | None = None,
+        ancestor: bool = False,
     ) -> None:
         self.sha = sha
         self.error = error
@@ -132,11 +141,22 @@ class FakeGitRunner:
         self.remote_default = remote_default
         self.remote_heads = tuple(remote_heads)
         self.push_error = push_error
+        self.tracked_paths = set(tracked_paths or ())
+        self.status_output = status_output
+        self.staged = tuple(staged)
+        self.staged_diff_text = staged_diff_text
+        self.commit_sha = commit_sha
+        self.push_errors = list(push_errors or ())
+        self.remote_sha = remote_sha
+        self.ancestor = ancestor
         self.clones: list[SimpleNamespace] = []
         self.tokens: list[str] = []
         self.last_env: dict[str, str] = {}
         self.current_branch_name = remote_default
         self.pushes: list[str] = []
+        self.publish_pushes: list[str] = []
+        self.commits: list[str] = []
+        self.staged_calls = 0
         self.fetches: list[str] = []
         self.checkouts: list[str] = []
 
@@ -224,6 +244,64 @@ class FakeGitRunner:
     def head_sha(self, destination: Path) -> str:
         return self.sha
 
+    def is_tracked(self, destination: Path, relative_path: str) -> bool:
+        return relative_path in self.tracked_paths
+
+    def workspace_status(self, destination: Path) -> str:
+        return self.status_output
+
+    def stage_all(self, destination: Path) -> None:
+        self.staged_calls += 1
+
+    def staged_paths(self, destination: Path) -> list[str]:
+        return list(self.staged)
+
+    def unstage_paths(self, destination: Path, paths: list[str]) -> None:
+        removed = set(paths)
+        self.staged = tuple(path for path in self.staged if path not in removed)
+
+    def staged_diff(self, destination: Path) -> str:
+        return self.staged_diff_text
+
+    def commit(
+        self,
+        destination: Path,
+        *,
+        message: str,
+        author_name: str,
+        author_email: str,
+    ) -> str:
+        self.commits.append(message)
+        self.sha = self.commit_sha
+        return self.sha
+
+    def push_branch(
+        self,
+        *,
+        destination: Path,
+        branch: str,
+        env_overrides: dict[str, str] | None = None,
+        cancellation: CancellationController | None = None,
+    ) -> None:
+        self.publish_pushes.append(branch)
+        if self.push_errors:
+            raise self.push_errors.pop(0)
+        self.remote_heads = tuple(sorted(set(self.remote_heads) | {branch}))
+        self.remote_sha = self.sha
+
+    def remote_branch_sha(
+        self,
+        clone_url: str,
+        branch: str,
+        *,
+        env_overrides: dict[str, str] | None = None,
+        cancellation: CancellationController | None = None,
+    ) -> str | None:
+        return self.remote_sha
+
+    def is_ancestor(self, destination: Path, ancestor: str, descendant: str) -> bool:
+        return self.ancestor
+
 
 class FakeBranchSelector:
     """Return a fixed or caller-derived branch plan."""
@@ -288,6 +366,65 @@ class FakeCredentialProvider:
         if self.error is not None:
             raise self.error
         return self.token
+
+
+class FakeJiraAdapter:
+    """Async Jira double for publication tests; records operations."""
+
+    def __init__(
+        self,
+        *,
+        transitions: list | None = None,
+        comment_error: Exception | list[Exception] | None = None,
+        list_error: Exception | list[Exception] | None = None,
+        transition_error: Exception | list[Exception] | None = None,
+        comment_tool: str = "add_comment_to_issue",
+        transition_tool: str = "transition_issue",
+    ) -> None:
+        self.transitions = list(transitions or [])
+        self.comment_errors = _error_sequence(comment_error)
+        self.list_errors = _error_sequence(list_error)
+        self.transition_errors = _error_sequence(transition_error)
+        self.comment_tool = comment_tool
+        self.transition_tool = transition_tool
+        self.comments: list[tuple[str, str, str]] = []
+        self.list_calls: list[tuple[str, str]] = []
+        self.transition_calls: list[tuple[str, str, str | None, str | None]] = []
+
+    async def add_comment(self, user_key: str, raw_key: str, raw_comment: str):
+        self.comments.append((user_key, raw_key, raw_comment))
+        _raise_next(self.comment_errors)
+        return SimpleNamespace(tool_name=self.comment_tool, raw_text="added")
+
+    async def list_transitions(self, user_key: str, raw_key: str):
+        self.list_calls.append((user_key, raw_key))
+        _raise_next(self.list_errors)
+        return list(self.transitions)
+
+    async def transition_issue(
+        self,
+        user_key: str,
+        raw_key: str,
+        *,
+        transition_id: str | None = None,
+        transition_name: str | None = None,
+    ):
+        self.transition_calls.append((user_key, raw_key, transition_id, transition_name))
+        _raise_next(self.transition_errors)
+        return SimpleNamespace(tool_name=self.transition_tool, raw_text="moved")
+
+
+def _error_sequence(value):
+    if value is None:
+        return []
+    if isinstance(value, list):
+        return list(value)
+    return [value]
+
+
+def _raise_next(errors: list) -> None:
+    if errors:
+        raise errors.pop(0)
 
 
 class FakePlannerService:
@@ -522,6 +659,7 @@ class ExecutionHarness:
     init_service: InitService
     planner: FakePlannerService
     agent_workflow: FakeAgentWorkflow | None
+    publication: Any = None
 
 
 def build_execution_harness(
@@ -534,6 +672,10 @@ def build_execution_harness(
     init_service: InitService | None = None,
     planner_service: FakePlannerService | None = None,
     agent_workflow: FakeAgentWorkflow | None = None,
+    configuration: ConfigurationService | None = None,
+    configuration_failure_notifier: Callable | None = None,
+    publication: Any = None,
+    clone_base_url: str = "https://github.com",
 ) -> ExecutionHarness:
     storage = JsonFileStorage(tmp_path / "storage")
     runner = git or FakeGitRunner()
@@ -562,8 +704,11 @@ def build_execution_harness(
         branch_selector=selector,  # type: ignore[arg-type]
         init_service=init,
         planner_service=planner,  # type: ignore[arg-type]
-        clone_base_url="https://github.com",
+        clone_base_url=clone_base_url,
         agent_workflow=agent_workflow,  # type: ignore[arg-type]
+        configuration=configuration,
+        configuration_failure_notifier=configuration_failure_notifier,
+        publication=publication,
         now=test_clock,
     )
     return ExecutionHarness(
@@ -579,6 +724,7 @@ def build_execution_harness(
         init_service=init,
         planner=planner,
         agent_workflow=agent_workflow,
+        publication=publication,
     )
 
 

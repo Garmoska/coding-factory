@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Repository state
 
-Phases 0–3 are complete and accepted as implementation baselines. Phase 4 (LLM capability, Tool Registry, Agent Registry, and sequential Runtime foundation) is implemented and locally verified, including a live DeepSeek capability probe on 2026-12-08. Phase 5 (task branch selection and INIT) is implemented and locally verified. Phase 6 (Planner and Execution Plan) is implemented and locally verified. Phase 7 (engineering agents, role policies, workflow, Review-Fix loop, gates, and workflow persistence) is implemented and locally verified with 405 backend tests; its handover awaits review. Phase 8 has not started. The Planner and all six MVP engineering roles are registered, so a launch now runs INIT → Planner → agent workflow and ends `Completed`, `Failed`, or `Cancelled`; Git commit/push and Jira publication remain Phase 9. The repository contains the Phase 1–7 backend/frontend foundation plus documentation.
+Phases 0–3 are complete and accepted as implementation baselines. Phase 4 (LLM capability, Tool Registry, Agent Registry, and sequential Runtime foundation) is implemented and locally verified, including a live DeepSeek capability probe on 2026-12-08. Phase 5 (task branch selection and INIT) is implemented and locally verified. Phase 6 (Planner and Execution Plan) is implemented and locally verified. Phase 7 (engineering agents, role policies, workflow, Review-Fix loop, gates, and workflow persistence) is implemented and locally verified. Phase 8 (configuration requests, secret classification, Backend-only writes, redaction, and Git exclusion) is implemented and locally verified. Phase 9 (Runtime-owned common commit/push and independent, retryable Jira publication) is implemented and locally verified. Phase 10 (UI, History, and operational visibility) is implemented and locally verified. Phase 11 (end-to-end validation, hardening, and MVP release) is complete and locally verified with 541 backend tests and 12 frontend tests; it fixed the mandatory-test return-to-Developer defect and closed an integration origin-check gap. Its handover awaits review. A launch runs INIT → Planner → agent workflow → one Runtime commit → verified Push → Jira comment/Review, ending `Completed` or `Failed`, with Jira publication tracked and retryable separately. The UI provides local sign-in, readiness/LLM state, issue/repository selection, launch with busy-Worker rejection, live monitoring, separate Git/Jira publication panels, configuration forms with non-displayed secrets, and ticket-grouped History. The repository contains the Phase 1–11 backend/frontend implementation plus documentation, the operations runbook, and the known-limitations register.
 
 Do not assume any code path, file, or command exists. Inspect the tree before referencing one.
 
@@ -73,10 +73,12 @@ Per-execution flow details:
 - **Task branch selection:** discover the actual default branch from the remote (`git ls-remote --symref`), derive the task branch from the Jira key/title and existing branch conventions (documented default `feature/<JIRA-KEY>-<slug>`), reuse an existing branch containing the key, or create it from the default with a create-only push. A creation race re-queries and uses the branch that already exists; never merge/rebase a task branch. `source_branch` is an optional explicit override.
 - **INIT** is separate but, when auto-triggered at launch, runs in the same new Workspace and hands it to the Ticket Execution. It fully regenerates root `CODE_FACTORY.md`; staleness is determined solely by the file's `Last Updated` date (>14 days); invalid/future dates are treated as stale. INIT has its own persisted status/result, validates the format, writes atomically, and does not commit. Failure fails the Execution (`init_failed`) and prevents the Ticket Execution.
 - **Planner:** every API launch then generates a schema-v1 Execution Plan from the task, `CODE_FACTORY.md`, and the available-agent catalog. Runtime validates agents/tools, dependencies/cycles, handoffs, inputs/outputs and JSON schemas, gates, stop conditions, and retry policies. Invalid plans retry up to 5 attempts with 2/4/8/16-second delays; exhaustion fails the Execution (`plan_invalid`). Only the Planner edits a plan; an agent may request a revision with a reason, and Runtime validates it before replacement. The Phase 7 role ordering invariants (Analyst/Codebase Analyst before Developer, Developer before Tester/E2E/Reviewer, Tester before Reviewer, and the Reviewer→Developer handoff) are validated with the plan.
-- **Engineering workflow:** Runtime executes the validated plan through the registered MVP roles (`ANALYST_AGENT`, `CODEBASE_ANALYST_AGENT`, `DEVELOPER_AGENT`, `TESTER_AGENT`, `REVIEWER_AGENT`, conditional `E2E_TESTER_AGENT`). Agents run sequentially in plan order with explicit artifacts only (no conversation history). The Reviewer is read-only; Tester/E2E Tester may write only conventional test files via `write_test_file`. The Review-Fix cycle allows five Reviewer verdicts total (initial review plus rechecks), with Developer fix, Tester retest, and E2E retest when planned between verdicts; exhaustion fails with `review_attempts_exhausted`. Blocking quality gates must pass before completion. An agent can only request a plan revision; Runtime routes it to the Planner (at most two revisions), and the task block can never change. Reports/results persist in the Agent Run Store and the workflow store; `GET /api/executions/{id}/workflow` exposes the owner-authorized workflow record.
+- **Engineering workflow:** Runtime executes the validated plan through the registered MVP roles (`ANALYST_AGENT`, `CODEBASE_ANALYST_AGENT`, `DEVELOPER_AGENT`, `TESTER_AGENT`, `REVIEWER_AGENT`, conditional `E2E_TESTER_AGENT`). Agents run sequentially in plan order with explicit artifacts only (no conversation history). The Reviewer is read-only; Tester/E2E Tester may write only conventional test files via `write_test_file`. The Review-Fix cycle allows five review/repair rounds total (initial review plus rechecks), with Developer fix, Tester retest, and E2E retest when planned between verdicts; a mandatory test failure reported by a completed Tester/E2E Tester returns to the Developer through the same cycle, and exhaustion fails with `review_attempts_exhausted`. Blocking quality gates must pass before completion. An agent can only request a plan revision; Runtime routes it to the Planner (at most two revisions), and the task block can never change. Reports/results persist in the Agent Run Store and the workflow store; `GET /api/executions/{id}/workflow` exposes the owner-authorized workflow record.
+- **Configuration and secrets:** Developer/Tester/E2E may call `request_configuration`, which blocks while Runtime stores a metadata-only pending request and the Execution phase becomes `awaiting_configuration`. An authorized owner submits values through the configuration API; the Backend writes them atomically into an existing config file or a template-derived working file. Secret-bearing files must be untracked, are written `0600` on POSIX, added to `.git/info/exclude`, and never returned to the model. If no working file or template exists, the Execution fails with `configuration_unavailable`; no format is invented. Submitted secrets are added to the shared redactor. Live Jira On Hold publication is wired through a Phase 9 notifier hook.
 - **Tool Calling** is split into Agent Tools (coarse-grained, per-agent allowlists, validated by Runtime) and System Operations (Runtime-only, inaccessible to agents). The LLM never executes operations directly.
-- **Push retries:** 5 attempts total, delays 2/4/8/16s, transient errors only. Auth failures and Git conflicts are not retried; reconcile uncertain pushes by remote SHA.
-- **Jira publication** is separate from Git publication and retryable: comment as the authenticated user, discover transitions semantically (never hardcode IDs), transition to Review/On Hold where available. Jira failure never rolls back Git.
+- **Publication (Phase 9):** after all gates pass, Runtime inspects the Workspace, unstages/validates secret files and known secret values, creates one common commit (including `CODE_FACTORY.md`), and pushes it. No per-agent commits, PRs, merge, rebase, or force push. The final commit SHA, remote SHA, branch, attempts, and result are persisted in a separate Git publication record.
+- **Push retries:** 5 attempts total, delays 2/4/8/16s, transient errors only. Auth failures and Git conflicts are not retried; before retries inspect the remote branch and reconcile an uncertain push by exact SHA or ancestry. Exhaustion fails the Execution while preserving the Workspace and local commit.
+- **Jira publication** is separate from Git publication and retryable: comment as the authenticated user, discover transition tools/IDs semantically from advertised MCP schemas (never hardcode IDs/statuses), transition to Review/On Hold where available, and record `transition unavailable` when none fits. Jira failure never rolls back Git; the Execution still reaches `Completed` with `jira_publication=failed` and a safe retry (`POST /api/executions/{id}/publication/jira/retry`) that does not rerun development. Configuration/requirement blockers comment and attempt On Hold; the Blocked state is never used.
 
 ## Integrations and PoCs
 
@@ -105,6 +107,14 @@ uv run pytest tests/test_phase5_integration.py
 uv run pytest tests/test_branch_selection.py tests/test_project_profile.py
 uv run pytest tests/test_plan_schema.py tests/test_planner_service.py tests/test_phase6_integration.py
 uv run pytest tests/test_agent_roles.py tests/test_workflow_service.py tests/test_workflow_integration.py
+uv run pytest tests/test_configuration_secrets.py tests/test_configuration_service.py tests/test_configuration_tools.py
+uv run pytest tests/test_configuration_routes.py tests/test_configuration_canaries.py tests/test_configuration_integration.py
+uv run pytest tests/test_publication_git.py tests/test_publication_git_integration.py
+uv run pytest tests/test_publication_jira.py tests/test_publication_service.py tests/test_publication_routes.py
+uv run pytest tests/test_phase10_ui_contracts.py
+uv run pytest tests/test_phase11_e2e_release.py tests/test_phase11_hardening.py
+uv run --with pip-audit pip-audit
+uv run pytest tests/test_atlassian_adapter.py
 uv run pytest tests/test_config.py::test_invalid_log_level_is_rejected
 # Live capability probe (approved; fixed probe text only, never prints the key)
 uv run python scripts/llm_capability_probe.py
@@ -120,8 +130,27 @@ npm run lint
 npm run typecheck
 npm test -- --run
 npm test -- --run src/App.test.tsx
+npm test -- --run src/features/monitor/ConfigurationPanel.test.tsx
+npm test -- --run src/features/monitor/PublicationPanel.test.tsx
+npm test -- --run src/hooks/usePolling.test.tsx
 npm run build
+npm audit --audit-level=low
 ```
+
+Phase 10 verified results (2026-12-08): backend `ruff check` and
+`ruff format --check` clean; `tests/test_phase10_ui_contracts.py` 6 passed;
+full backend suite 506 passed in 39.68 s; frontend `lint` and `typecheck`
+clean; 4 test files / 12 tests passed in 1.79 s; production build succeeded
+(31 modules; 273.59 kB JS, 81.52 kB gzip). No live LLM/Jira/GitHub/push call was
+made. See `PHASE_10_IMPLEMENTATION_REPORT.md` and `docs/UI_AND_HISTORY.md`.
+
+Phase 11 verified results (2026-12-09): backend `ruff check` and
+`ruff format --check` clean; full backend suite **541 passed in 51.74 s**
+(Phase 11 E2E 3 passed; hardening 29 passed); `pip-audit` found no known
+vulnerabilities; frontend `lint`, `typecheck`, 4 files / 12 tests, and the
+production build all clean; `npm audit` found 0 vulnerabilities. No live
+LLM/Jira/GitHub/push call was made. See `PHASE_11_RELEASE_REPORT.md`,
+`docs/OPERATIONS_RUNBOOK.md`, and `docs/KNOWN_LIMITATIONS.md`.
 
 Update this section with the exact commands and results from each phase handover.
 

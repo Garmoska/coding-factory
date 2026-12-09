@@ -12,6 +12,12 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from ..configuration.secrets import is_secret_file
+from ..configuration.service import ConfigurationService
+from ..configuration.tools import (
+    InspectConfigurationTool,
+    RequestConfigurationTool,
+)
 from .base import (
     TOOL_NAME_PATTERN,
     Tool,
@@ -39,19 +45,6 @@ IGNORED_DIRECTORIES = frozenset(
     }
 )
 
-_SECRET_FILE_NAMES = frozenset(
-    {
-        ".env",
-        ".netrc",
-        ".git-credentials",
-        "credentials.json",
-        "auth.json",
-        "id_rsa",
-        "id_ed25519",
-    }
-)
-_SECRET_FILE_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".keystore", ".jks")
-_SAFE_ENV_EXAMPLE = frozenset({".env.example", ".env.sample", ".env.template"})
 _MAX_TEXT_BYTES = 1_000_000
 _MAX_COMMAND_OUTPUT_CHARS = 60_000
 _MAX_WRITE_CHARS = 500_000
@@ -71,17 +64,6 @@ _TEST_FILE_PATTERNS = (
     re.compile(r"^.+Tests?\.(java|kt|cs)$", re.IGNORECASE),
     re.compile(r"^.+_test\.go$", re.IGNORECASE),
 )
-
-
-def is_secret_file(name: str) -> bool:
-    lower = name.lower()
-    if lower in _SAFE_ENV_EXAMPLE:
-        return False
-    if lower in _SECRET_FILE_NAMES:
-        return True
-    if lower.startswith(".env"):
-        return True
-    return lower.endswith(_SECRET_FILE_SUFFIXES)
 
 
 def is_test_path(relative: str) -> bool:
@@ -569,8 +551,14 @@ def default_agent_tools(
     *,
     allowed_command_prefixes: tuple[tuple[str, ...], ...] = (),
     command_timeout_seconds: float = 30.0,
+    configuration_service: ConfigurationService | None = None,
 ) -> list[Tool]:
-    """Return the Phase 4 reference agent tool set."""
+    """Return the reference agent tool set.
+
+    ``configuration_service`` is injected in production. When it is ``None`` the
+    configuration request tool is registered but reports that requests are not
+    enabled, which keeps agent definitions and tests consistent.
+    """
     return [
         ListFilesTool(),
         ReadFileTool(),
@@ -581,4 +569,6 @@ def default_agent_tools(
             allowed_prefixes=allowed_command_prefixes,
             timeout_seconds=command_timeout_seconds,
         ),
+        InspectConfigurationTool(),
+        RequestConfigurationTool(configuration_service),
     ]

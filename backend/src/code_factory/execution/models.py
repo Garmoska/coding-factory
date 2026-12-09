@@ -49,6 +49,10 @@ class ExecutionPhase(StrEnum):
     PLANNING = "planning"
     PLAN_READY = "plan_ready"
     AGENT_WORKFLOW = "agent_workflow"
+    AWAITING_CONFIGURATION = "awaiting_configuration"
+    PUBLISHING_GIT = "publishing_git"
+    GIT_PUBLISHED = "git_published"
+    PUBLISHING_JIRA = "publishing_jira"
     COMPLETED = "completed"
 
 
@@ -168,6 +172,8 @@ class ExecutionRecord:
     plan_id: str | None = None
     plan_revision: int | None = None
     plan_status: str | None = None
+    git_publication: dict[str, Any] | None = None
+    jira_publication: dict[str, Any] | None = None
     error: dict[str, Any] | None = None
     diagnostics: list[str] = field(default_factory=list)
     schema_version: int = SCHEMA_VERSION
@@ -236,6 +242,8 @@ class ExecutionRecord:
             "plan_id": self.plan_id,
             "plan_revision": self.plan_revision,
             "plan_status": self.plan_status,
+            "git_publication": self.git_publication,
+            "jira_publication": self.jira_publication,
             "error": self.error,
             "diagnostics": list(self.diagnostics),
         }
@@ -275,6 +283,8 @@ class ExecutionRecord:
                 plan_id=raw.get("plan_id"),
                 plan_revision=raw.get("plan_revision"),
                 plan_status=raw.get("plan_status"),
+                git_publication=raw.get("git_publication"),
+                jira_publication=raw.get("jira_publication"),
                 error=raw.get("error"),
                 diagnostics=[str(item) for item in (raw.get("diagnostics") or [])],
                 schema_version=schema_version,
@@ -310,6 +320,8 @@ class ExecutionRecord:
             "plan_id": self.plan_id,
             "plan_revision": self.plan_revision,
             "plan_status": self.plan_status,
+            "git_publication": self.git_publication,
+            "jira_publication": self.jira_publication,
             "error": self.error,
             "diagnostics": list(self.diagnostics),
         }

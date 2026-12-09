@@ -96,6 +96,16 @@ class ToolCancelled(ToolError):
     code = "tool_cancelled"
 
 
+class ToolFatalError(ToolError):
+    """A tool outcome that must fail the Execution rather than the model turn.
+
+    Used for configuration outcomes that require the Execution to stop with an
+    actionable error (missing template, timeout, unsafe secret target).
+    """
+
+    code = "tool_fatal"
+
+
 @dataclass(frozen=True)
 class ToolSpec:
     """One coarse-grained tool exposed to a specific agent allowlist."""

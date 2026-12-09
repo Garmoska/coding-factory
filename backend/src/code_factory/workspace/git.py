@@ -162,6 +162,233 @@ class GitCliRunner:
             raise GitError("Git did not return a valid commit SHA.")
         return sha
 
+    def is_tracked(self, destination: Path, relative_path: str) -> bool:
+        """Return whether a workspace-relative path is tracked by Git.
+
+        Secret configuration targets must be untracked so a value can never
+        appear in ``git diff`` or a commit tree. A Git failure is raised rather
+        than treated as "untracked"; callers fail closed for secret writes.
+        """
+        if not relative_path or "\x00" in relative_path:
+            raise GitError("Invalid repository-relative path.")
+        if not (destination / ".git").exists():
+            return False
+        command = [
+            self._executable,
+            "-C",
+            str(destination),
+            "ls-files",
+            "--error-unmatch",
+            "--",
+            relative_path,
+        ]
+        if sys.platform == "win32":
+            command[1:1] = ["-c", "core.longpaths=true"]
+        creation_flags = 0
+        if sys.platform == "win32":
+            creation_flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        try:
+            process = subprocess.run(
+                command,
+                env=_child_environment(None),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=min(self._timeout, 30.0),
+                shell=False,
+                creationflags=creation_flags,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise GitError("Git could not determine whether the path is tracked.") from exc
+        if process.returncode == 0:
+            return True
+        if process.returncode == 1:
+            return False
+        raise GitError(
+            "Git could not determine whether the path is tracked.",
+            returncode=process.returncode,
+            stderr=process.stderr,
+        )
+
+    def workspace_status(self, destination: Path) -> str:
+        """Return porcelain status, including untracked files, NUL-separated."""
+        return self.run(
+            [
+                self._executable,
+                "-C",
+                str(destination),
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--untracked-files=all",
+            ]
+        )
+
+    def stage_all(self, destination: Path) -> None:
+        """Stage every tracked modification, addition, and deletion."""
+        self.run(
+            [
+                self._executable,
+                "-C",
+                str(destination),
+                "add",
+                "--all",
+                "--",
+                ".",
+            ]
+        )
+
+    def unstage_paths(self, destination: Path, paths: Sequence[str]) -> None:
+        """Remove paths from the index without touching workspace files."""
+        candidates = [path for path in paths if path and "\x00" not in path]
+        if not candidates:
+            return
+        self.run(
+            [
+                self._executable,
+                "-C",
+                str(destination),
+                "reset",
+                "--quiet",
+                "HEAD",
+                "--",
+                *candidates,
+            ]
+        )
+
+    def staged_paths(self, destination: Path) -> list[str]:
+        """Return staged repository-relative paths."""
+        output = self.run(
+            [
+                self._executable,
+                "-C",
+                str(destination),
+                "diff",
+                "--cached",
+                "--name-only",
+                "-z",
+            ]
+        )
+        return [item for item in output.split("\x00") if item]
+
+    def staged_diff(self, destination: Path) -> str:
+        """Return the full staged patch for secret-canary inspection."""
+        return self.run(
+            [
+                self._executable,
+                "-C",
+                str(destination),
+                "diff",
+                "--cached",
+                "--no-color",
+                "--no-ext-diff",
+                "--unified=0",
+            ]
+        )
+
+    def commit(
+        self,
+        destination: Path,
+        *,
+        message: str,
+        author_name: str,
+        author_email: str,
+    ) -> str:
+        """Create exactly one commit with an explicit, non-secret identity."""
+        if not message.strip():
+            raise GitError("A commit message is required.")
+        self.run(
+            [
+                self._executable,
+                "-C",
+                str(destination),
+                "-c",
+                f"user.name={author_name}",
+                "-c",
+                f"user.email={author_email}",
+                "commit",
+                "-m",
+                message,
+            ]
+        )
+        return self.head_sha(destination)
+
+    def push_branch(
+        self,
+        *,
+        destination: Path,
+        branch: str,
+        env_overrides: Mapping[str, str] | None = None,
+        cancellation: CancellationController | None = None,
+    ) -> None:
+        """Push the current HEAD to the remote task branch without force."""
+        validate_source_branch(branch)
+        command = [
+            self._executable,
+            "-C",
+            str(destination),
+            "push",
+            "origin",
+            f"HEAD:refs/heads/{branch}",
+        ]
+        self.run(
+            command,
+            env_overrides=env_overrides,
+            cancellation=cancellation,
+        )
+
+    def remote_branch_sha(
+        self,
+        clone_url: str,
+        branch: str,
+        *,
+        env_overrides: Mapping[str, str] | None = None,
+        cancellation: CancellationController | None = None,
+    ) -> str | None:
+        """Return the remote task branch SHA, or ``None`` when it is absent."""
+        validate_source_branch(branch)
+        output = self.run(
+            [
+                self._executable,
+                "ls-remote",
+                clone_url,
+                f"refs/heads/{branch}",
+            ],
+            env_overrides=env_overrides,
+            cancellation=cancellation,
+        )
+        for line in output.splitlines():
+            sha, _, ref = line.partition("\t")
+            if ref.strip() == f"refs/heads/{branch}" and re.fullmatch(
+                r"[0-9a-f]{40,64}", sha.strip()
+            ):
+                return sha.strip()
+        return None
+
+    def is_ancestor(self, destination: Path, ancestor: str, descendant: str) -> bool:
+        """Return whether ``ancestor`` is contained in ``descendant``."""
+        for value in (ancestor, descendant):
+            if not re.fullmatch(r"[0-9a-f]{40,64}", value):
+                raise GitError("Invalid commit SHA for ancestry check.")
+        try:
+            self.run(
+                [
+                    self._executable,
+                    "-C",
+                    str(destination),
+                    "merge-base",
+                    "--is-ancestor",
+                    ancestor,
+                    descendant,
+                ]
+            )
+        except GitError as exc:
+            if exc.returncode == 1:
+                return False
+            raise
+        return True
+
     def ls_remote(
         self,
         clone_url: str,

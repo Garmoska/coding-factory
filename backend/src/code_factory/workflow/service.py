@@ -48,6 +48,7 @@ from .contracts import (
     parse_escalation,
     parse_review_outcome,
     parse_tester_outcome,
+    safe_finding,
     safe_findings,
     validate_declared_outputs,
 )
@@ -321,41 +322,45 @@ class AgentWorkflowService:
                 continue
 
             reviewer = current.get(REVIEWER_AGENT_ID.casefold())
-            if reviewer is None:
-                self._evaluate_gates(state.plan_record, current)
-                return
+            if reviewer is not None:
+                # Count every Reviewer verdict across plan revisions so a
+                # revision cannot reset the five-attempt Review-Fix bound.
+                state.review_rounds = max(
+                    1,
+                    sum(
+                        1
+                        for stage in state.stages
+                        if stage.agent_id.casefold() == REVIEWER_AGENT_ID.casefold()
+                        and stage.review_verdict is not None
+                    ),
+                )
 
-            # Count every Reviewer verdict across plan revisions so a revision
-            # cannot reset the five-attempt Review-Fix bound.
-            state.review_rounds = max(
-                1,
-                sum(
-                    1
-                    for stage in state.stages
-                    if stage.agent_id.casefold() == REVIEWER_AGENT_ID.casefold()
-                    and stage.review_verdict is not None
-                ),
-            )
             while True:
-                outcome = parse_review_outcome(reviewer.structured_result)
-                if outcome.verdict == "approved":
+                # A failed mandatory test is routed to the Developer exactly
+                # like a Reviewer changes_required verdict. Both consume the
+                # same bounded Review-Fix attempts.
+                findings = self._repair_findings(state.plan_record, current, reviewer)
+                if findings is None:
                     state.blocking_findings = []
                     self._evaluate_gates(state.plan_record, current)
                     return
 
-                state.blocking_findings = self._redact_findings(list(outcome.blocking_findings))
+                state.blocking_findings = self._redact_findings(findings)
                 if state.review_rounds >= self._max_review_attempts:
                     raise WorkflowError(
-                        "The Reviewer rejected the implementation after "
-                        f"{state.review_rounds} attempts.",
+                        self._exhaustion_message(state, reviewer),
                         code="review_attempts_exhausted",
                         details={"blocking_findings": state.blocking_findings},
                     )
 
                 developer_plan = self._plan_agent(state.plan_record, DEVELOPER_AGENT_ID)
                 if developer_plan is None:
+                    if reviewer is None:
+                        # No Developer can repair the mandatory test failure;
+                        # surface the real gate failure.
+                        self._evaluate_gates(state.plan_record, current)
                     raise WorkflowError(
-                        "The Reviewer requested changes but no Developer is planned.",
+                        "The workflow requires changes but no Developer is planned.",
                         code="review_fix_unavailable",
                     )
 
@@ -449,10 +454,10 @@ class AgentWorkflowService:
 
                 reviewer_plan = self._plan_agent(state.plan_record, REVIEWER_AGENT_ID)
                 if reviewer_plan is None:
-                    raise WorkflowError(
-                        "The Review-Fix cycle cannot continue without a Reviewer.",
-                        code="review_fix_unavailable",
-                    )
+                    # Without a Reviewer the mandatory retest is the signal;
+                    # re-evaluate the gates on the next pass.
+                    reviewer = None
+                    continue
                 reviewer = await self._run_stage(
                     context,
                     state.plan_record,
@@ -886,6 +891,21 @@ class AgentWorkflowService:
         plan_record: PlanRecord,
         current: dict[str, WorkflowStage],
     ) -> None:
+        failed = self._failed_gates(plan_record, current)
+        if not failed:
+            return
+        gate_ids = [str(gate.get("id") or "quality_gate") for _, gate in failed]
+        raise WorkflowError(
+            "Blocking quality gates did not pass: " + ", ".join(gate_ids) + ".",
+            code="quality_gate_failed",
+            details={"failed_gates": gate_ids},
+        )
+
+    def _failed_gates(
+        self,
+        plan_record: PlanRecord,
+        current: dict[str, WorkflowStage],
+    ) -> list[tuple[dict[str, Any], dict[str, Any]]]:
         planned = plan_record.plan.get("agents") or []
         blocking = [
             (plan_agent, gate)
@@ -909,19 +929,18 @@ class AgentWorkflowService:
             for agent in planned
         )
 
-        failed: list[str] = []
-        for _plan_agent, gate in blocking:
-            gate_id = str(gate.get("id") or "quality_gate")
-            text = f"{gate_id} {gate.get('description', '')}".casefold()
-            if "e2e" in text or "end-to-end" in text or "end to end" in text:
+        failed: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        for plan_agent, gate in blocking:
+            category = self._gate_category(gate)
+            if category == "e2e":
                 satisfied = e2e is not None and e2e.tests_passed is True
-            elif "test" in text:
+            elif category == "test":
                 satisfied = (tester is not None and tester.tests_passed is True) or (
                     e2e is not None and e2e.tests_passed is True
                 )
-            elif "review" in text or "quality" in text:
-                satisfied = reviewer is not None and (reviewer.review_verdict == "approved")
-            elif "spec" in text or "requirement" in text or "analysis" in text:
+            elif category == "review":
+                satisfied = reviewer is not None and reviewer.review_verdict == "approved"
+            elif category == "spec":
                 satisfied = (
                     (analyst is not None and analyst.status == "completed")
                     or (codebase_analyst is not None and codebase_analyst.status == "completed")
@@ -934,14 +953,89 @@ class AgentWorkflowService:
                     and (tester is None or tester.tests_passed is True)
                 )
             if not satisfied:
-                failed.append(gate_id)
+                failed.append((plan_agent, gate))
+        return failed
 
-        if failed:
-            raise WorkflowError(
-                "Blocking quality gates did not pass: " + ", ".join(failed) + ".",
-                code="quality_gate_failed",
-                details={"failed_gates": failed},
-            )
+    def _repair_findings(
+        self,
+        plan_record: PlanRecord,
+        current: dict[str, WorkflowStage],
+        reviewer: WorkflowStage | None,
+    ) -> list[dict[str, Any]] | None:
+        """Return findings requiring a Developer fix, or None to finish.
+
+        A Reviewer ``changes_required`` verdict takes precedence. When the
+        Reviewer approved (or no Reviewer is planned), a failed mandatory test
+        gate is routed to the Developer so the implementation is repaired
+        instead of failing immediately.
+        """
+        if reviewer is not None:
+            outcome = parse_review_outcome(reviewer.structured_result)
+            if outcome.verdict != "approved":
+                return list(outcome.blocking_findings)
+        return self._test_failure_findings(plan_record, current)
+
+    def _test_failure_findings(
+        self,
+        plan_record: PlanRecord,
+        current: dict[str, WorkflowStage],
+    ) -> list[dict[str, Any]] | None:
+        """Return blocking test findings when mandatory tests are the only failure."""
+        failed = self._failed_gates(plan_record, current)
+        if not failed or any(
+            self._gate_category(gate) not in {"test", "e2e"} for _, gate in failed
+        ):
+            return None
+
+        tester = current.get(TESTER_AGENT_ID.casefold())
+        if tester is not None and tester.status == "completed" and tester.tests_passed is False:
+            try:
+                defects = list(parse_tester_outcome(tester.structured_result).defects)
+            except AgentContractError:
+                defects = []
+            return defects or [self._test_finding(tester)]
+        e2e = current.get(E2E_TESTER_AGENT_ID.casefold())
+        if e2e is not None and e2e.status == "completed" and e2e.tests_passed is False:
+            return [self._test_finding(e2e)]
+        return None
+
+    @staticmethod
+    def _gate_category(gate: dict[str, Any]) -> str:
+        text = f"{gate.get('id') or 'quality_gate'} {gate.get('description', '')}".casefold()
+        if "e2e" in text or "end-to-end" in text or "end to end" in text:
+            return "e2e"
+        if "test" in text:
+            return "test"
+        if "review" in text or "quality" in text:
+            return "review"
+        if "spec" in text or "requirement" in text or "analysis" in text:
+            return "spec"
+        return "other"
+
+    @staticmethod
+    def _test_finding(stage: WorkflowStage) -> dict[str, Any]:
+        return safe_finding(
+            {
+                "severity": "high",
+                "location": stage.agent_id,
+                "issue": stage.summary or "The mandatory tests did not pass.",
+                "correction": "Fix the implementation and rerun the mandatory tests.",
+            }
+        )
+
+    @staticmethod
+    def _exhaustion_message(state: _RunState, reviewer: WorkflowStage | None) -> str:
+        if reviewer is not None:
+            try:
+                rejected = parse_review_outcome(reviewer.structured_result).verdict != "approved"
+            except AgentContractError:
+                rejected = False
+            if rejected:
+                return (
+                    "The Reviewer rejected the implementation after "
+                    f"{state.review_rounds} attempts."
+                )
+        return f"The mandatory tests did not pass after {state.review_rounds} attempts."
 
     # ---- helpers --------------------------------------------------------
 

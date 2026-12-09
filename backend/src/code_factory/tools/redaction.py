@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import threading
 from collections.abc import Iterable, Mapping
 from typing import Any
 
@@ -36,6 +37,32 @@ class SecretRedactor:
         self._secrets = tuple(
             sorted({secret for secret in secrets if secret}, key=len, reverse=True)
         )
+        self._lock = threading.Lock()
+
+    def add_secrets(self, secrets: Iterable[str]) -> None:
+        """Register runtime-discovered secrets, such as user-supplied config.
+
+        Values are held in memory only. They are never persisted, logged, or
+        returned to a model.
+        """
+        new_values = {str(secret) for secret in secrets if secret}
+        if not new_values:
+            return
+        with self._lock:
+            combined = set(self._secrets) | new_values
+            self._secrets = tuple(sorted(combined, key=len, reverse=True))
+
+    def contains_any(self, text: str) -> bool:
+        """Report whether a known secret value occurs in ``text``.
+
+        The values themselves are never returned. Publication uses this to
+        refuse a commit whose staged diff would leak a known secret.
+        """
+        if not isinstance(text, str) or not text:
+            return False
+        with self._lock:
+            secrets = self._secrets
+        return any(secret in text for secret in secrets)
 
     def redact(self, value: Any) -> Any:
         if isinstance(value, Mapping):
