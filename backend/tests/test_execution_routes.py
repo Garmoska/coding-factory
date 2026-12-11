@@ -18,6 +18,8 @@ from tests.fakes import (
     FakeAgentWorkflow,
     FakeCredentialProvider,
     FakeGitRunner,
+    FakeJiraIssueDetails,
+    FakeJiraIssueStatus,
     FakePlannerService,
     FakeReadiness,
     make_execution_record,
@@ -42,6 +44,8 @@ def execution_app(tmp_path: Path):
         git_runner=FakeGitRunner(),
         git_credentials=FakeCredentialProvider(),
         planner_service=FakePlannerService(),  # type: ignore[arg-type]
+        jira_issue_status=FakeJiraIssueStatus(),
+        jira_issue_details=FakeJiraIssueDetails(),
     )
     app.state.llm_readiness = FakeReadiness()
     with TestClient(app) as client:
@@ -215,6 +219,8 @@ def test_workflow_result_route_is_owner_authorized(tmp_path: Path) -> None:
         git_credentials=FakeCredentialProvider(),
         planner_service=FakePlannerService(),  # type: ignore[arg-type]
         agent_workflow=FakeAgentWorkflow(store_record=True),  # type: ignore[arg-type]
+        jira_issue_status=FakeJiraIssueStatus(),
+        jira_issue_details=FakeJiraIssueDetails(),
     )
     app.state.llm_readiness = FakeReadiness()
     with TestClient(app) as client:
@@ -294,6 +300,63 @@ def test_unconnected_github_prevents_launch(tmp_path: Path) -> None:
 
     assert response.status_code == 409
     assert response.json()["error"]["code"] == "github_not_connected"
+
+
+def test_launch_is_rejected_when_the_jira_issue_is_in_review(tmp_path: Path) -> None:
+    app = create_app(
+        _settings(tmp_path),
+        git_runner=FakeGitRunner(),
+        git_credentials=FakeCredentialProvider(),
+        planner_service=FakePlannerService(),  # type: ignore[arg-type]
+        jira_issue_status=FakeJiraIssueStatus("In Review"),
+    )
+    app.state.llm_readiness = FakeReadiness()
+    with TestClient(app) as client:
+        csrf = _login(client)
+        response = client.post(
+            "/api/executions",
+            json=_launch_payload(),
+            headers={"X-CSRF-Token": csrf},
+        )
+
+        assert response.status_code == 409
+        error = response.json()["error"]
+        assert error["code"] == "jira_status_not_launchable"
+        assert error["details"]["status"] == "In Review"
+        assert error["details"]["blocked_statuses"] == ["Done", "In Review"]
+        assert client.get("/api/executions").json()["executions"] == []
+        assert client.get("/api/worker").json() == {"status": "idle"}
+
+
+def test_launch_uses_the_jira_ticket_text_not_the_request_summary(tmp_path: Path) -> None:
+    app = create_app(
+        _settings(tmp_path),
+        git_runner=FakeGitRunner(),
+        git_credentials=FakeCredentialProvider(),
+        planner_service=FakePlannerService(),  # type: ignore[arg-type]
+        jira_issue_status=FakeJiraIssueStatus("In Progress"),
+        jira_issue_details=FakeJiraIssueDetails(),
+    )
+    app.state.llm_readiness = FakeReadiness()
+    with TestClient(app) as client:
+        csrf = _login(client)
+        response = client.post(
+            "/api/executions",
+            json={
+                "jira_issue_key": "CALC-6",
+                "repository": {"owner": "org", "name": "repo"},
+                "jira_issue_summary": "WRONG TICKET TEXT",
+            },
+            headers={"X-CSRF-Token": csrf},
+        )
+
+    assert response.status_code == 201, response.text
+    body = response.json()
+    summary = body["jira_issue_summary"]
+    assert summary.startswith("Implement addition")
+    assert "Add + and = with operand state." in summary
+    assert "WRONG TICKET TEXT" not in summary
+    assert body["jira_issue_title"] == "Implement addition"
 
 
 def test_unavailable_llm_prevents_launch(execution_app) -> None:

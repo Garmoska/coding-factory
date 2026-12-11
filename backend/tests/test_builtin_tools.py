@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import sys
 import uuid
 from pathlib import Path
@@ -128,6 +129,41 @@ async def test_command_requires_allowlist_and_uses_no_shell(repo: Path) -> None:
 
     with pytest.raises(ToolNotAllowedError):
         await tool.execute({"command": "pip", "args": ["--version"]}, context(repo))
+
+
+async def test_command_resolves_through_the_backend_virtualenv(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A server started through a launcher may not have its virtualenv on PATH.
+    monkeypatch.setenv("PATH", str(Path(os.environ.get("SystemRoot", "C:\\Windows")) / "System32"))
+    tool = RunCommandTool(allowed_prefixes=(("python",),))
+
+    result = await tool.execute(
+        {"command": "python", "args": ["-c", "print('venv-resolution-ok')"]},
+        context(repo),
+    )
+
+    assert "venv-resolution-ok" in result.content
+
+
+def test_command_runs_on_an_event_loop_without_subprocess_support(repo: Path) -> None:
+    # uvicorn on Windows serves on a SelectorEventLoop unless --reload or
+    # multiple workers are used, and that loop cannot create asyncio
+    # subprocess transports. Command execution must not depend on it.
+    tool = RunCommandTool(allowed_prefixes=(("python",),))
+    loop = asyncio.SelectorEventLoop()
+    try:
+        result = loop.run_until_complete(
+            tool.execute(
+                {"command": "python", "args": ["-c", "print('selector-loop-ok')"]},
+                context(repo),
+            )
+        )
+    finally:
+        loop.close()
+
+    assert '"exit_code": 0' in result.content
+    assert "selector-loop-ok" in result.content
 
 
 async def test_command_environment_excludes_application_secrets(

@@ -57,8 +57,9 @@ token therefore travel through the same browser origin as the app.
 
 - Jira issue key (validated client-side against the same uppercase key shape,
   and validated again by the backend).
-- Optional issue load: `GET /api/integrations/atlassian/issues/{key}` fills the
-  summary field from Jira.
+- Optional issue load: `GET /api/integrations/atlassian/issues/{key}` previews
+  the ticket fields. The launch task text is read from Jira by the backend;
+  the UI does not supply requirements.
 - GitHub repository owner/name, with optional repository search through
   `GET /api/integrations/github/repositories?query=...`.
 - Optional source-branch override; normally the backend derives or reuses the

@@ -129,7 +129,10 @@ class RequestConfigurationTool:
                 "Ask Code Factory to obtain required configuration values from the user. "
                 "The Runtime writes the values into an existing configuration file or a "
                 "template-derived working file. Values are never returned to you. Use "
-                "inspect_configuration first to discover parameter names and templates."
+                "inspect_configuration first to discover parameter names and templates. "
+                "Only configuration files are supported (dotenv, properties, JSON, YAML, "
+                "TOML). Never use this tool for source, test, or executable files: use "
+                "inspect_configuration to inspect them and run_command to run tests."
             ),
             input_schema={
                 "type": "object",
@@ -171,6 +174,42 @@ class RequestConfigurationTool:
             timeout_seconds=timeout,
         )
 
+    @staticmethod
+    def _require_configuration_target(arguments: dict[str, Any], context: ToolContext) -> None:
+        """Reject a non-configuration file before the request becomes fatal.
+
+        Agents occasionally pass a source, test, or executable path by mistake.
+        A recoverable tool error lets the agent correct itself instead of
+        aborting the Execution with a fatal configuration failure.
+        """
+        try:
+            guard = ConfigurationPathGuard(context.workspace_path)
+            target = guard.resolve(arguments["target_file"], label="configuration target")
+            target_relative = guard.relative(target)
+            template_raw = arguments.get("template_file")
+            template = (
+                guard.resolve(template_raw, label="configuration template")
+                if isinstance(template_raw, str) and template_raw.strip()
+                else None
+            )
+        except ConfigurationPathError as exc:
+            raise ToolExecutionError(exc.message) from exc
+
+        unsupported: list[str] = []
+        if target.is_file() and detect_format(target_relative) is None:
+            unsupported.append(target_relative)
+        if template is not None and template.is_file():
+            template_relative = guard.relative(template)
+            if detect_format(template_relative) is None:
+                unsupported.append(template_relative)
+        if unsupported:
+            raise ToolExecutionError(
+                f"{unsupported[0]!r} is not a configuration file. "
+                "request_configuration supports dotenv, properties, JSON, YAML, and "
+                "TOML only; use inspect_configuration to inspect a file or "
+                "run_command to run tests."
+            )
+
     async def execute(self, arguments: dict[str, Any], context: ToolContext) -> ToolResult:
         service = self._service
         if service is None:
@@ -179,6 +218,8 @@ class RequestConfigurationTool:
             fields = [ConfigField.from_payload(raw) for raw in arguments.get("fields", [])]
         except ConfigurationValidationError as exc:
             raise ToolExecutionError(exc.message) from exc
+
+        self._require_configuration_target(arguments, context)
 
         try:
             request = await service.request_and_wait(

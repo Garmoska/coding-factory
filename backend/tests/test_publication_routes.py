@@ -25,6 +25,8 @@ from tests.fakes import (
     FakeCredentialProvider,
     FakeGitRunner,
     FakeJiraAdapter,
+    FakeJiraIssueDetails,
+    FakeJiraIssueStatus,
     FakePlannerService,
     FakeReadiness,
 )
@@ -90,6 +92,8 @@ def publication_app(tmp_path: Path):
         planner_service=FakePlannerService(),  # type: ignore[arg-type]
         agent_workflow=FakeAgentWorkflow(status="completed", stages=_stages(), store_record=True),  # type: ignore[arg-type]
         publication=publication,
+        jira_issue_status=FakeJiraIssueStatus(),
+        jira_issue_details=FakeJiraIssueDetails(),
     )
     app.state.llm_readiness = FakeReadiness()
     with TestClient(app) as client:

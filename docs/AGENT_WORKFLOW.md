@@ -123,7 +123,10 @@ Every agent returns the generic schema-v1 envelope: `status`, `summary`,
 
 - **Reviewer:** `verdict` (`approved` or `changes_required`) and
   `blocking_findings` (required when changes are requested).
-- **Tester:** boolean `tests_passed`, plus `retest_scope` and `defects`.
+- **Tester:** boolean `tests_passed`, plus `retest_scope`, `commands`, and
+  `defects`. A `tests_passed: true` claim is rejected unless at least one
+  `commands` entry reports `passed: true`, so a passing claim always carries
+  the command that produced it.
 - **E2E Tester:** boolean `passed`, plus `scenarios`.
 - **Developer:** `changes` and `checks`; optional `escalation`.
 
@@ -145,6 +148,14 @@ decides whether to add an Analyst or another role. A revised plan is accepted
 only if it preserves the task block; otherwise it fails with
 `plan_task_changed`. An unchanged plan fails with `plan_revision_unresolved`; the
 Runtime allows at most two revisions.
+
+A completed stage that merely sets `requested_plan_revision: true` without an
+escalation payload is ignored rather than failing the Execution, and the agent
+summary is used as the reason when one is genuinely needed. Completed Analyst and
+Codebase Analyst reports are reused across plan revisions, so a re-dispatch of a
+later role does not re-run the analysis from scratch. A role result that violates
+its machine contract gets one bounded corrective re-dispatch with a
+`contract_correction` artifact before the stage fails.
 
 ## Context minimization and persistence
 

@@ -684,6 +684,7 @@ class IssueView:
     fields: list[tuple[str, str]] = field(default_factory=list)
     raw_text: str = ""
     structured: bool = False
+    status: str | None = None
 
 
 @dataclass(frozen=True)
@@ -753,10 +754,14 @@ def map_issue_result(result: McpToolResult) -> IssueView:
             value = _lookup(issue["fields"], aliases)
         if value is not None:
             fields.append((label, value))
+    status = _lookup(issue, ("status",))
+    if status is None and isinstance(issue.get("fields"), dict):
+        status = _lookup(issue["fields"], ("status",))
     return IssueView(
         fields=fields,
         raw_text=result.text or json.dumps(payload, ensure_ascii=False),
         structured=True,
+        status=status,
     )
 
 

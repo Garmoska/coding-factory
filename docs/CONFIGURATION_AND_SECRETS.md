@@ -93,10 +93,16 @@ variants, plus `.env.example`, `.env.sample`, and `.env.template`.
 | `inspect_configuration` | all MVP roles | Read names, types, presence, and templates. Secret values are never returned. |
 | `request_configuration` | Developer, Tester, E2E Tester | Blocks until the user submits values; Runtime writes them. Returns names/status only. |
 
-`ToolFatalError` outcomes (`configuration_unavailable`, `configuration_timeout`,
-`configuration_secret_target_tracked`, `git_exclusion_unavailable`, unsupported
-format, and related codes) fail the Execution rather than inviting the model to
-retry with invented configuration.
+`request_configuration` accepts configuration files only (dotenv, properties,
+JSON, YAML, TOML). An existing source, test, or executable path is rejected with
+a recoverable tool error so the agent can correct itself instead of aborting the
+Execution.
+
+`ToolFatalError` outcomes (`configuration_unavailable`,
+`configuration_timeout`, `configuration_secret_target_tracked`,
+`git_exclusion_unavailable`, and related codes) fail the Execution rather than
+inviting the model to retry with invented configuration. A request for a target
+with no working file or discoverable template is still fatal by design.
 
 ## API
 

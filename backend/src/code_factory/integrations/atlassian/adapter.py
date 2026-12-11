@@ -138,6 +138,11 @@ class AtlassianJiraAdapter:
                 f"Atlassian MCP issue request failed ({type(exc).__name__})."
             ) from exc
 
+    async def issue_status(self, user_key: str, raw_key: str) -> str | None:
+        """Return the issue's current status name, or None when unavailable."""
+        view = await self.find_issue(user_key, raw_key)
+        return view.status
+
     async def add_comment(self, user_key: str, raw_key: str, raw_comment: str) -> CommentResult:
         issue_key = validate_issue_key(raw_key)
         comment = validate_comment(raw_comment)

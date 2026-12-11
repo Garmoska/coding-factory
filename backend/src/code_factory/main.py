@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from datetime import timedelta
 from pathlib import Path
@@ -27,7 +28,7 @@ from .core.config import Settings, load_settings
 from .core.logging import configure_logging
 from .execution.history import JsonExecutionHistory
 from .execution.models import utc_now
-from .execution.service import ExecutionManager
+from .execution.service import ExecutionManager, JiraIssueDetails
 from .execution.store import JsonExecutionStore
 from .execution.worker_lock import WorkerClaimStore, WorkerGuard, WorkerLock
 from .identity.local import LocalIdentityProvider
@@ -79,6 +80,8 @@ def create_app(
     planner_service: PlannerService | None = None,
     agent_workflow: AgentWorkflowService | None | object = _UNSET,
     publication: PublicationService | None | object = _UNSET,
+    jira_issue_status: Callable[[str, str], Awaitable[str | None]] | None = None,
+    jira_issue_details: (Callable[[str, str], Awaitable[JiraIssueDetails]] | None) = None,
 ) -> FastAPI:
     """Build the application; kept as a factory to avoid import-time side effects.
 
@@ -264,6 +267,18 @@ def create_app(
     else:
         publication_for_manager = publication  # type: ignore[assignment]
 
+    async def _jira_issue_details(user_key: str, issue_key: str) -> JiraIssueDetails:
+        """Ticket summary/description used when a launch supplies no task text."""
+        view = await atlassian_adapter.find_issue(user_key, issue_key)
+        fields = dict(view.fields)
+        return JiraIssueDetails(
+            summary=fields.get("Summary"),
+            description=fields.get("Description"),
+            issue_type=fields.get("Issue Type"),
+            priority=fields.get("Priority"),
+            status=fields.get("Status"),
+        )
+
     executions = ExecutionManager(
         store=execution_store,
         history=execution_history,
@@ -276,6 +291,9 @@ def create_app(
         agent_workflow=workflow,
         configuration=configuration_service,
         publication=publication_for_manager,  # type: ignore[arg-type]
+        jira_issue_status=jira_issue_status or atlassian_adapter.issue_status,
+        jira_issue_details=jira_issue_details or _jira_issue_details,
+        blocked_jira_statuses=settings.jira_non_launchable_status_names,
     )
     configuration_service.attach_observer(executions)
     readiness = LlmReadinessService(

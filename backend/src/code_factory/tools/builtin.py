@@ -8,7 +8,9 @@ import os
 import posixpath
 import re
 import shutil
+import subprocess
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -439,7 +441,11 @@ class RunCommandTool:
             for prefix in self._allowed_prefixes
         ):
             raise ToolNotAllowedError("The command is not in the approved allowlist.")
-        executable = shutil.which(command)
+        environment = _command_environment()
+        # Resolve with the same PATH the child receives. The server may have
+        # been launched through a Windows Store alias without its virtualenv on
+        # PATH; the prepended venv keeps `pytest`/`python` resolvable.
+        executable = shutil.which(command, path=environment.get("PATH") or None)
         if executable is None:
             raise ToolExecutionError("The command executable was not found.")
         if Path(executable).suffix.lower() in {".cmd", ".bat", ".ps1"}:
@@ -452,25 +458,59 @@ class RunCommandTool:
         if context.is_cancelled:
             raise ToolCancelled("The Execution was cancelled.")
 
-        process = await asyncio.create_subprocess_exec(
+        # Windows' uvicorn selects a SelectorEventLoop unless the server runs
+        # with --reload or multiple workers, and that loop cannot create
+        # subprocess transports (asyncio.create_subprocess_exec raises
+        # NotImplementedError). Run the child in a worker thread instead so
+        # command execution is independent of the serving event loop.
+        return await asyncio.to_thread(
+            self._execute,
+            command,
             executable,
-            *args,
-            cwd=str(context.workspace_path),
-            env=_command_environment(),
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
+            args,
+            environment,
+            context,
+            effective_timeout,
         )
-        communicate = asyncio.create_task(process.communicate())
+
+    def _execute(
+        self,
+        command: str,
+        executable: str,
+        args: list[str],
+        environment: dict[str, str],
+        context: ToolContext,
+        timeout_seconds: float,
+    ) -> ToolResult:
         try:
-            stdout, stderr = await asyncio.wait_for(
-                self._communicate(communicate, process, context),
-                timeout=effective_timeout,
+            process = subprocess.Popen(
+                [executable, *args],
+                cwd=str(context.workspace_path),
+                env=environment,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
             )
-        except TimeoutError as exc:
-            await _kill(process, communicate)
-            raise ToolTimeoutError("The command timed out.") from exc
-        except ToolCancelled:
-            await _kill(process, communicate)
+        except OSError as exc:
+            raise ToolExecutionError(
+                f"The command executable could not be started ({type(exc).__name__})."
+            ) from exc
+
+        deadline = time.monotonic() + timeout_seconds
+        try:
+            while True:
+                if context.is_cancelled:
+                    raise ToolCancelled("The Execution was cancelled.")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise ToolTimeoutError("The command timed out.")
+                try:
+                    stdout, stderr = process.communicate(timeout=min(0.25, remaining))
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+        except BaseException:
+            _terminate(process)
             raise
 
         stdout_text, stdout_truncated = _bound_command_output(stdout)
@@ -487,20 +527,6 @@ class RunCommandTool:
             ),
             is_error=process.returncode != 0,
         )
-
-    async def _communicate(
-        self,
-        communicate: asyncio.Task[tuple[bytes, bytes]],
-        process: asyncio.subprocess.Process,
-        context: ToolContext,
-    ) -> tuple[bytes, bytes]:
-        while not communicate.done():
-            if context.is_cancelled:
-                process.kill()
-                communicate.cancel()
-                raise ToolCancelled("The Execution was cancelled.")
-            await asyncio.sleep(0.1)
-        return communicate.result()
 
 
 def _command_environment() -> dict[str, str]:
@@ -521,6 +547,18 @@ def _command_environment() -> dict[str, str]:
     }
     env = {key: value for key, value in os.environ.items() if key in allowlist}
     env["PYTHONIOENCODING"] = "utf-8"
+    # The server may be started through a launcher without its virtualenv on
+    # PATH. Agents still need the project's test runner (pytest) and tools.
+    backend_root = Path(__file__).resolve().parents[3]
+    candidates = [
+        path
+        for path in (backend_root / ".venv" / "Scripts", backend_root / ".venv" / "bin")
+        if path.is_dir()
+    ]
+    if candidates:
+        prepend = os.pathsep.join(str(path) for path in candidates)
+        current = env.get("PATH", "")
+        env["PATH"] = f"{prepend}{os.pathsep}{current}" if current else prepend
     return env
 
 
@@ -531,19 +569,16 @@ def _bound_command_output(data: bytes) -> tuple[str, bool]:
     return text[:_MAX_COMMAND_OUTPUT_CHARS] + "... [truncated]", True
 
 
-async def _kill(
-    process: asyncio.subprocess.Process,
-    communicate: asyncio.Task[tuple[bytes, bytes]],
-) -> None:
-    if process.returncode is None:
+def _terminate(process: subprocess.Popen[bytes]) -> None:
+    """Kill a child process and reap it so no zombie or open pipe is left."""
+    if process.poll() is None:
         try:
             process.kill()
-        except ProcessLookupError:
+        except OSError:
             pass
-    communicate.cancel()
     try:
-        await asyncio.wait_for(process.wait(), timeout=5.0)
-    except (TimeoutError, ProcessLookupError):
+        process.communicate(timeout=5.0)
+    except (subprocess.TimeoutExpired, OSError):
         pass
 
 

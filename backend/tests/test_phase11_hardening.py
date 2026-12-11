@@ -130,8 +130,8 @@ def _route_functions():
 
 def test_every_route_enforces_session_csrf_and_origin() -> None:
     endpoints = list(_route_functions())
-    # 32 route functions exist today. A new endpoint must be reviewed here.
-    assert len(endpoints) == 32
+    # 33 route functions exist today. A new endpoint must be reviewed here.
+    assert len(endpoints) == 33
 
     for module, name, method, calls in endpoints:
         endpoint = (module, name)

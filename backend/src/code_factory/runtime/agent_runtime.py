@@ -172,6 +172,9 @@ class AgentRuntime:
                     }
                 )
             tool_rounds = 0
+            repeated_calls: dict[tuple[str, str], int] = {}
+            wrote_files = False
+            nudged = False
             try:
                 while True:
                     if context.is_cancelled:
@@ -204,6 +207,31 @@ class AgentRuntime:
                                     retryable=False,
                                     attempts=attempt,
                                 )
+                            signature = (
+                                call.name,
+                                json.dumps(call.arguments, sort_keys=True, ensure_ascii=False),
+                            )
+                            repeated_calls[signature] = repeated_calls.get(signature, 0) + 1
+                            if repeated_calls[signature] > 2:
+                                messages.append(
+                                    {
+                                        "role": "tool",
+                                        "tool_call_id": call_id,
+                                        "content": json.dumps(
+                                            {
+                                                "error": "repeated_tool_call",
+                                                "message": (
+                                                    "You already made this exact call; "
+                                                    "its result is above. Do not repeat "
+                                                    "it. Proceed with the task or report "
+                                                    "a blocker."
+                                                ),
+                                            },
+                                            sort_keys=True,
+                                        ),
+                                    }
+                                )
+                                continue
                             try:
                                 result = await self._tools.execute(
                                     agent_id=agent.agent_id,
@@ -213,6 +241,10 @@ class AgentRuntime:
                                     allowed_names=agent.tools,
                                 )
                                 content = result.content
+                                if call.name in {"write_file", "write_test_file"} and not (
+                                    result.is_error
+                                ):
+                                    wrote_files = True
                             except ToolCancelled as exc:
                                 raise AgentRuntimeError(
                                     exc.message,
@@ -237,6 +269,24 @@ class AgentRuntime:
                                     "role": "tool",
                                     "tool_call_id": call_id,
                                     "content": content,
+                                }
+                            )
+                        if (
+                            not nudged
+                            and not wrote_files
+                            and tool_rounds >= max(4, self._max_tool_rounds // 2)
+                        ):
+                            nudged = True
+                            messages.append(
+                                {
+                                    "role": "user",
+                                    "content": (
+                                        f"You have used {tool_rounds} of "
+                                        f"{self._max_tool_rounds} tool rounds without "
+                                        "writing any file. Stop investigating and make "
+                                        "the required edits now, then run the tests once "
+                                        "and return the JSON result."
+                                    ),
                                 }
                             )
                         continue

@@ -22,7 +22,7 @@ from code_factory.execution.models import (
     RepositoryRef,
     utc_now,
 )
-from code_factory.execution.service import ExecutionManager
+from code_factory.execution.service import ExecutionManager, JiraIssueDetails
 from code_factory.execution.store import JsonExecutionStore
 from code_factory.execution.worker_lock import WorkerClaimStore, WorkerGuard, WorkerLock
 from code_factory.identity.base import UserIdentity
@@ -662,6 +662,58 @@ class ExecutionHarness:
     publication: Any = None
 
 
+class FakeJiraIssueStatus:
+    """Callable Jira status provider for launch-gate tests."""
+
+    def __init__(
+        self,
+        status: str | None = "In Progress",
+        error: Exception | None = None,
+    ) -> None:
+        self.status = status
+        self.error = error
+        self.calls: list[tuple[str, str]] = []
+
+    async def __call__(self, user_key: str, issue_key: str) -> str | None:
+        self.calls.append((user_key, issue_key))
+        if self.error is not None:
+            raise self.error
+        return self.status
+
+
+class FakeJiraIssueDetails:
+    """Callable Jira ticket provider for launch-gate tests."""
+
+    def __init__(
+        self,
+        summary: str | None = "Implement addition",
+        description: str | None = "## Description\nAdd + and = with operand state.",
+        issue_type: str | None = "Task",
+        priority: str | None = "Medium",
+        status: str | None = "In Progress",
+        error: Exception | None = None,
+    ) -> None:
+        self.summary = summary
+        self.description = description
+        self.issue_type = issue_type
+        self.priority = priority
+        self.status = status
+        self.error = error
+        self.calls: list[tuple[str, str]] = []
+
+    async def __call__(self, user_key: str, issue_key: str) -> JiraIssueDetails:
+        self.calls.append((user_key, issue_key))
+        if self.error is not None:
+            raise self.error
+        return JiraIssueDetails(
+            summary=self.summary,
+            description=self.description,
+            issue_type=self.issue_type,
+            priority=self.priority,
+            status=self.status,
+        )
+
+
 def build_execution_harness(
     tmp_path: Path,
     *,
@@ -676,6 +728,9 @@ def build_execution_harness(
     configuration_failure_notifier: Callable | None = None,
     publication: Any = None,
     clone_base_url: str = "https://github.com",
+    jira_issue_status: FakeJiraIssueStatus | None = None,
+    jira_issue_details: FakeJiraIssueDetails | None = None,
+    blocked_jira_statuses: frozenset[str] = frozenset({"In Review", "Done"}),
 ) -> ExecutionHarness:
     storage = JsonFileStorage(tmp_path / "storage")
     runner = git or FakeGitRunner()
@@ -709,6 +764,9 @@ def build_execution_harness(
         configuration=configuration,
         configuration_failure_notifier=configuration_failure_notifier,
         publication=publication,
+        jira_issue_status=jira_issue_status,
+        jira_issue_details=jira_issue_details,
+        blocked_jira_statuses=blocked_jira_statuses,
         now=test_clock,
     )
     return ExecutionHarness(
@@ -861,7 +919,12 @@ class FakeReadiness:
             model=model,
             checked_at=checked_at,
         )
+        self.refresh_calls = 0
 
     @property
     def available(self) -> bool:
         return self.state.available
+
+    async def refresh(self) -> LlmReadinessState:
+        self.refresh_calls += 1
+        return self.state

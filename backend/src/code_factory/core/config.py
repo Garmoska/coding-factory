@@ -84,6 +84,10 @@ class Settings(BaseSettings):
     git_commit_author_email: str = "code-factory@localhost"
     jira_publication_max_attempts: int = 3
     jira_publication_retry_delays_seconds: str = "2,4"
+    # Semicolon-separated Jira status names that block a new Execution. The
+    # launch reads the ticket status first and only proceeds when it is readable
+    # and not in this list.
+    jira_non_launchable_statuses: str = "In Review;Done"
 
     # OpenAI-compatible LLM provider (DeepSeek development default).
     llm_base_url: str = "https://api.deepseek.com"
@@ -111,11 +115,15 @@ class Settings(BaseSettings):
     agents_root: Path = Path(__file__).resolve().parents[4] / ".claude" / "agents"
     agent_tool_timeout_seconds: float = 30.0
     agent_tool_max_result_chars: int = 20000
-    agent_context_max_chars: int = 40000
+    # The Developer/Tester rounds receive the task text, repository profile,
+    # and prior reports; a full specification plus codebase map alone can be
+    # ~26k characters. 200k gives generous headroom for review/fix rounds
+    # while staying inside the configured model's context window.
+    agent_context_max_chars: int = 200000
     agent_runtime_max_tool_rounds: int = 8
     agent_workflow_max_review_attempts: int = 5
     agent_workflow_max_plan_revisions: int = 2
-    planner_context_max_chars: int = 120000
+    planner_context_max_chars: int = 200000
     # User-supplied configuration values are written by the Backend only. The
     # request blocks an agent tool call until the user submits or it times out.
     configuration_request_timeout_seconds: float = 1800.0
@@ -318,6 +326,18 @@ class Settings(BaseSettings):
             if value > 0:
                 delays.append(value)
         return tuple(delays) or (2.0, 4.0)
+
+    @property
+    def jira_non_launchable_status_names(self) -> tuple[str, ...]:
+        """Configured Jira status names that reject a new Execution."""
+        return tuple(
+            part.strip() for part in self.jira_non_launchable_statuses.split(";") if part.strip()
+        )
+
+    @property
+    def jira_non_launchable_statuses_set(self) -> frozenset[str]:
+        """Case-folded Jira status names that reject a new Execution."""
+        return frozenset(name.casefold() for name in self.jira_non_launchable_status_names)
 
     @property
     def tool_command_prefixes(self) -> tuple[tuple[str, ...], ...]:

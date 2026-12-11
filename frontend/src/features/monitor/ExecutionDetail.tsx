@@ -7,6 +7,7 @@ import {
   formatDateTime,
   formatDuration,
   initTone,
+  issueDisplayTitle,
   jsonText,
   phaseLabel,
   shortSha,
@@ -178,6 +179,7 @@ export function ExecutionDetail({
 
   const { execution, publication, configuration, plan, workflow, init, events } = bundle
   const running = execution.status === 'Running'
+  const issueTitle = issueDisplayTitle(execution)
   const git = publication?.git ?? execution.git_publication
 
   return (
@@ -188,7 +190,7 @@ export function ExecutionDetail({
             <p className="eyebrow">Selected Execution</p>
             <h2 id="execution-heading">
               {execution.jira_issue_key}
-              {execution.jira_issue_summary ? ` — ${execution.jira_issue_summary}` : ''}
+              {issueTitle ? ` — ${issueTitle}` : ''}
             </h2>
           </div>
           <div className="badge-row">

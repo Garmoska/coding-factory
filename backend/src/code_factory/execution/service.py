@@ -6,7 +6,8 @@ import asyncio
 import logging
 import threading
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Collection, Mapping
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any, NoReturn
@@ -14,6 +15,7 @@ from typing import Any, NoReturn
 from ..configuration.models import ConfigurationRequest, RequestStatus
 from ..configuration.service import ConfigurationService
 from ..identity.base import UserIdentity
+from ..integrations.errors import IntegrationError, IntegrationNotConnected
 from ..planner.service import PlannerContext, PlannerService, PlanningError
 from ..planner.store import PlanRecord
 from ..project_profile.service import InitFailure, InitService
@@ -47,6 +49,21 @@ from .store import ExecutionStore, ExecutionStoreError
 from .worker_lock import WorkerClaim, WorkerGuard
 
 logger = logging.getLogger(__name__)
+
+# The composed task text is bounded so one long ticket cannot dominate the
+# Planner and agent contexts (their own limits are much larger).
+MAX_JIRA_TASK_TEXT_CHARS = 4000
+
+
+@dataclass(frozen=True)
+class JiraIssueDetails:
+    """Non-sensitive Jira ticket fields used to build the task text."""
+
+    summary: str | None = None
+    description: str | None = None
+    issue_type: str | None = None
+    priority: str | None = None
+    status: str | None = None
 
 
 class ExecutionServiceError(Exception):
@@ -87,6 +104,9 @@ class ExecutionManager:
             Callable[[ExecutionRecord, dict[str, Any]], None] | None
         ) = None,
         publication: PublicationService | None = None,
+        jira_issue_status: Callable[[str, str], Awaitable[str | None]] | None = None,
+        jira_issue_details: Callable[[str, str], Awaitable[JiraIssueDetails]] | None = None,
+        blocked_jira_statuses: Collection[str] = (),
         now: Callable[[], datetime] = utc_now,
     ) -> None:
         self._store = store
@@ -101,6 +121,12 @@ class ExecutionManager:
         self._configuration = configuration
         self._configuration_failure_notifier = configuration_failure_notifier
         self._publication = publication
+        self._jira_issue_status = jira_issue_status
+        self._jira_issue_details = jira_issue_details
+        self._blocked_jira_statuses = tuple(sorted(blocked_jira_statuses))
+        self._blocked_jira_statuses_folded = frozenset(
+            status.casefold() for status in self._blocked_jira_statuses
+        )
         self._now = now
         self._controllers: dict[str, CancellationController] = {}
         self._locks: dict[str, threading.RLock] = {}
@@ -118,6 +144,8 @@ class ExecutionManager:
         repository_name: str,
         source_branch: str | None = None,
         jira_issue_summary: str | None = None,
+        jira_issue_title: str | None = None,
+        branch_summary: str | None = None,
         github_token: str,
     ) -> ExecutionRecord:
         """Claim the Worker, select the task branch, provision, and run INIT.
@@ -179,6 +207,7 @@ class ExecutionManager:
             status=ExecutionStatus.RUNNING,
             phase=ExecutionPhase.PROVISIONING.value,
             jira_issue_summary=jira_issue_summary,
+            jira_issue_title=jira_issue_title or branch_summary or jira_issue_summary,
             created_at=now,
             started_at=now,
             finished_at=None,
@@ -202,7 +231,7 @@ class ExecutionManager:
                     clone_url=clone_url,
                     token=github_token,
                     issue_key=jira_issue_key,
-                    summary=jira_issue_summary,
+                    summary=branch_summary or jira_issue_summary,
                     explicit_branch=source_branch,
                     cancellation=controller,
                 )
@@ -306,7 +335,39 @@ class ExecutionManager:
         The Git/INIT phase is blocking, so it runs in a thread. Planning stays on
         the application event loop because the LLM provider's async HTTP client
         belongs to that loop.
+
+        Before claiming the Worker or creating a record, the Jira issue status is
+        read for the signed-in user. A ticket that is already In Review or Done
+        (configurable) must not receive a new Execution.
+
+        The Jira ticket is the authoritative task source: its summary,
+        type/priority/status, and description are always read from Jira and
+        composed into the task text. The request's optional summary is accepted
+        for compatibility but is not used.
         """
+        validate_launch_input(
+            jira_issue_key=jira_issue_key,
+            repository_owner=repository_owner,
+            repository_name=repository_name,
+            source_branch=source_branch,
+        )
+        await self._require_launchable_issue(owner.user_key, jira_issue_key)
+        if self._jira_issue_details is None:
+            # Directly constructed managers in tests without the Jira reader.
+            task_text = (jira_issue_summary or "").strip() or None
+            branch_summary: str | None = task_text
+            issue_title = task_text
+        else:
+            details = await self._read_jira_issue_details(owner.user_key, jira_issue_key)
+            task_text = self._compose_jira_task_text(details)
+            if task_text is None:
+                raise ExecutionServiceError(
+                    "The Jira issue has no summary or description to work from.",
+                    code="jira_issue_text_unavailable",
+                    status_code=422,
+                )
+            issue_title = (details.summary or "").strip() or None
+            branch_summary = issue_title or task_text
         record = await asyncio.to_thread(
             self.launch,
             owner=owner,
@@ -314,7 +375,9 @@ class ExecutionManager:
             repository_owner=repository_owner,
             repository_name=repository_name,
             source_branch=source_branch,
-            jira_issue_summary=jira_issue_summary,
+            jira_issue_summary=task_text,
+            jira_issue_title=issue_title,
+            branch_summary=branch_summary,
             github_token=github_token,
         )
         execution_id = record.execution_id
@@ -349,6 +412,104 @@ class ExecutionManager:
         if self._agent_workflow is None:
             return plan_ready
         return await self._run_agent_workflow(plan_ready, plan, github_token)
+
+    async def _require_launchable_issue(self, user_key: str, jira_issue_key: str) -> None:
+        """Reject a launch when the Jira status is unreadable or terminal."""
+        if self._jira_issue_status is None:
+            return
+        try:
+            status = await self._jira_issue_status(user_key, jira_issue_key)
+        except IntegrationNotConnected as exc:
+            raise ExecutionServiceError(
+                "Atlassian is not connected for this user; the Jira issue status "
+                "cannot be checked.",
+                code="jira_not_connected",
+                status_code=409,
+            ) from exc
+        except IntegrationError as exc:
+            raise ExecutionServiceError(
+                "The Jira issue status could not be read; launches are blocked "
+                "until the status can be verified.",
+                code="jira_status_unavailable",
+                status_code=503,
+                details={"reason": exc.code},
+            ) from exc
+        except Exception as exc:  # noqa: BLE001 - launch gate must fail closed
+            logger.exception(
+                "jira_issue_status_failed",
+                extra={"context": {"jira_issue_key": jira_issue_key}},
+            )
+            raise ExecutionServiceError(
+                "The Jira issue status could not be read; launches are blocked "
+                "until the status can be verified.",
+                code="jira_status_unavailable",
+                status_code=503,
+            ) from exc
+
+        normalized = (status or "").strip()
+        if not normalized:
+            raise ExecutionServiceError(
+                "The Jira issue status could not be read; launches are blocked "
+                "until the status can be verified.",
+                code="jira_status_unavailable",
+                status_code=503,
+            )
+        if normalized.casefold() in self._blocked_jira_statuses_folded:
+            raise ExecutionServiceError(
+                f"Jira issue {jira_issue_key} is in status '{normalized}', which is "
+                "not launchable.",
+                code="jira_status_not_launchable",
+                status_code=409,
+                details={
+                    "status": normalized,
+                    "blocked_statuses": list(self._blocked_jira_statuses),
+                },
+            )
+
+    async def _read_jira_issue_details(
+        self, user_key: str, jira_issue_key: str
+    ) -> JiraIssueDetails:
+        assert self._jira_issue_details is not None
+        try:
+            return await self._jira_issue_details(user_key, jira_issue_key)
+        except IntegrationError as exc:
+            raise ExecutionServiceError(
+                "The Jira issue text could not be read; launches are blocked "
+                "until it can be verified.",
+                code="jira_issue_text_unavailable",
+                status_code=503,
+                details={"reason": exc.code},
+            ) from exc
+        except Exception as exc:  # noqa: BLE001 - launch gate must fail closed
+            logger.exception(
+                "jira_issue_details_failed",
+                extra={"context": {"jira_issue_key": jira_issue_key}},
+            )
+            raise ExecutionServiceError(
+                "The Jira issue text could not be read; launches are blocked "
+                "until it can be verified.",
+                code="jira_issue_text_unavailable",
+                status_code=503,
+            ) from exc
+
+    @staticmethod
+    def _compose_jira_task_text(details: JiraIssueDetails) -> str | None:
+        summary = (details.summary or "").strip()
+        description = (details.description or "").strip()
+        attributes = " · ".join(
+            part
+            for part in (
+                f"Issue type: {details.issue_type}" if details.issue_type else "",
+                f"Priority: {details.priority}" if details.priority else "",
+                f"Status: {details.status}" if details.status else "",
+            )
+            if part
+        )
+        sections = [summary, attributes, description]
+        text = "\n\n".join(section for section in sections if section).strip()
+        if not text:
+            return None
+        return text[:MAX_JIRA_TASK_TEXT_CHARS].strip() or None
 
     async def _run_agent_workflow(
         self,
@@ -786,18 +947,32 @@ class ExecutionManager:
                 "jira_blocked_publication_error",
                 extra={"context": {"execution_id": record.execution_id}},
             )
+            try:
+                fallback = self._publication.record_blocked_failure(
+                    context=context,
+                    error_code=code or "agent_workflow_failed",
+                    error_message=str(error.get("message", "")),
+                )
+            except Exception:
+                logger.exception(
+                    "jira_blocked_publication_record_error",
+                    extra={"context": {"execution_id": record.execution_id}},
+                )
+                return
+            self._record_jira_publication_summary(record.execution_id, fallback)
             return
         self._record_jira_publication_summary(record.execution_id, jira_record)
 
-    @staticmethod
-    def _blocked_publication_applies(code: str) -> bool:
+    @classmethod
+    def _blocked_publication_applies(cls, code: str) -> bool:
         if code.startswith("configuration_"):
             return True
-        return code in {
+        return code in cls._CONFIGURATION_FAILURE_CODES or code in {
             "insufficient_requirements",
             "requirements_contradictory",
             "requirements_unclear",
             "missing_information",
+            "plan_revision_limit",
         }
 
     def _record_jira_publication_summary(self, execution_id: str, jira_record: Any) -> None:
@@ -866,7 +1041,7 @@ class ExecutionManager:
             execution_id=record.execution_id,
             owner_key=record.owner.user_key,
             jira_issue_key=record.jira_issue_key,
-            jira_issue_summary=record.jira_issue_summary,
+            jira_issue_summary=record.jira_issue_title or record.jira_issue_summary,
             branch=record.task_branch or record.source_branch,
             clone_url=record.repository.clone_url,
             workspace_path=record.workspace_path or "",

@@ -87,10 +87,21 @@ def parse_tester_outcome(structured_result: dict[str, Any]) -> TesterOutcome:
     passed = structured_result.get("tests_passed")
     if not isinstance(passed, bool):
         raise AgentContractError("The Tester result must declare a boolean 'tests_passed' value.")
+    if passed and not _has_passed_command(structured_result.get("commands")):
+        raise AgentContractError(
+            "The Tester result claims tests passed but reports no passed command. "
+            "Run the suite with run_command and report each command and its result."
+        )
     return TesterOutcome(
         tests_passed=passed,
         retest_scope=tuple(_string_list(structured_result.get("retest_scope"), "retest_scope")),
         defects=tuple(_findings(structured_result.get("defects"), "defects")),
+    )
+
+
+def _has_passed_command(raw: Any) -> bool:
+    return isinstance(raw, list) and any(
+        isinstance(item, dict) and item.get("passed") is True for item in raw
     )
 
 
@@ -107,12 +118,14 @@ def parse_escalation(
     requested_plan_revision: bool,
     structured_result: dict[str, Any],
     errors: Sequence[str],
+    fallback_reason: str | None = None,
 ) -> Escalation | None:
     """Return an escalation when the agent asked Runtime for a plan change."""
     if not requested_plan_revision and status != "needs_input":
         return None
 
     raw = structured_result.get("escalation")
+    has_payload = isinstance(raw, dict) or (isinstance(raw, str) and bool(raw.strip()))
     escalation_type = "plan_revision"
     reason: str | None = None
     recommended_agent: str | None = None
@@ -137,7 +150,16 @@ def parse_escalation(
             reason = candidate.strip()
     if reason is None and errors:
         reason = "; ".join(str(item) for item in errors if str(item).strip())
+    if reason is None and (status == "needs_input" or has_payload):
+        candidate = (fallback_reason or "").strip()
+        if candidate:
+            reason = candidate
     if not reason:
+        if status != "needs_input" and not has_payload:
+            # A completed agent that only set the flag (no escalation payload,
+            # no reason, no errors) has nothing actionable. Ignoring it keeps a
+            # transient model inconsistency from failing the whole Execution.
+            return None
         raise AgentContractError("An agent escalation requires a reason.")
     return Escalation(
         type=escalation_type,

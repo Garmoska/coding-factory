@@ -192,6 +192,7 @@ export interface ExecutionRecord {
   init_id: string | null
   init_status: string | null
   jira_issue_summary: string | null
+  jira_issue_title?: string | null
   plan_id: string | null
   plan_revision: number | null
   plan_status: string | null
@@ -413,13 +414,28 @@ export interface LaunchPayload {
   jira_issue_key: string
   repository: { owner: string; name: string }
   source_branch?: string | null
-  jira_issue_summary?: string | null
 }
 
 // ---- Client ----------------------------------------------------------------
 
+const DEFAULT_GET_TIMEOUT_MS = 15_000
+
+export interface ApiClientOptions {
+  /**
+   * Abort GET requests that do not answer within this many milliseconds.
+   * POST requests are never timed out: launching an Execution runs the whole
+   * workflow inside the request and legitimately takes many minutes.
+   */
+  getTimeoutMs?: number
+}
+
 export class ApiClient {
   private csrfToken: string | null = null
+  private readonly getTimeoutMs: number
+
+  constructor(options: ApiClientOptions = {}) {
+    this.getTimeoutMs = options.getTimeoutMs ?? DEFAULT_GET_TIMEOUT_MS
+  }
 
   setCsrf(token: string | null): void {
     this.csrfToken = token
@@ -441,16 +457,48 @@ export class ApiClient {
       headers.set('X-CSRF-Token', this.csrfToken)
     }
 
+    const externalSignal = signal ?? init.signal
+    const timeoutMs = method === 'GET' ? this.getTimeoutMs : 0
+    let timedOut = false
+    let timeoutId: ReturnType<typeof setTimeout> | undefined
+    let relayAbort: (() => void) | undefined
+    let requestSignal = externalSignal
+    if (timeoutMs > 0) {
+      const controller = new AbortController()
+      relayAbort = () => controller.abort()
+      if (externalSignal) {
+        if (externalSignal.aborted) {
+          controller.abort()
+        } else {
+          externalSignal.addEventListener('abort', relayAbort, { once: true })
+        }
+      }
+      timeoutId = setTimeout(() => {
+        timedOut = true
+        controller.abort()
+      }, timeoutMs)
+      requestSignal = controller.signal
+    }
+
     let response: Response
+    let text: string
     try {
       response = await fetch(path, {
         ...init,
         method,
         headers,
         credentials: 'same-origin',
-        signal: signal ?? init.signal,
+        signal: requestSignal,
       })
+      text = await response.text()
     } catch (error) {
+      if (timedOut) {
+        throw new ApiError(
+          0,
+          'network_timeout',
+          'The Code Factory backend did not respond in time. Check the server and try again.',
+        )
+      }
       if (isAbortError(error)) {
         throw error
       }
@@ -459,9 +507,14 @@ export class ApiClient {
         'network_error',
         'Cannot reach the Code Factory backend. Check the server and try again.',
       )
+    } finally {
+      if (timeoutId !== undefined) {
+        clearTimeout(timeoutId)
+      }
+      if (externalSignal && relayAbort) {
+        externalSignal.removeEventListener('abort', relayAbort)
+      }
     }
-
-    const text = await response.text()
     let body: unknown = null
     if (text) {
       try {
@@ -518,6 +571,12 @@ export class ApiClient {
 
   async llmReadiness(signal?: AbortSignal): Promise<LlmReadinessResponse> {
     return this.request<LlmReadinessResponse>('/api/integrations/llm/readiness', {}, [], signal)
+  }
+
+  async refreshLlmReadiness(): Promise<LlmReadinessResponse> {
+    return this.request<LlmReadinessResponse>('/api/integrations/llm/readiness/refresh', {
+      method: 'POST',
+    })
   }
 
   // ---- worker / executions -------------------------------------------

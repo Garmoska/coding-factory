@@ -168,7 +168,11 @@ class ExecutionRecord:
     branch_created: bool = False
     init_id: str | None = None
     init_status: str | None = None
+    # The Runtime-owned task text (Jira summary + attributes + description).
     jira_issue_summary: str | None = None
+    # The clean Jira issue title, used for display, branch slugs, commits, and
+    # Jira comments.
+    jira_issue_title: str | None = None
     plan_id: str | None = None
     plan_revision: int | None = None
     plan_status: str | None = None
@@ -239,6 +243,7 @@ class ExecutionRecord:
             "init_id": self.init_id,
             "init_status": self.init_status,
             "jira_issue_summary": self.jira_issue_summary,
+            "jira_issue_title": self.jira_issue_title,
             "plan_id": self.plan_id,
             "plan_revision": self.plan_revision,
             "plan_status": self.plan_status,
@@ -280,6 +285,7 @@ class ExecutionRecord:
                 init_id=raw.get("init_id"),
                 init_status=raw.get("init_status"),
                 jira_issue_summary=raw.get("jira_issue_summary"),
+                jira_issue_title=raw.get("jira_issue_title"),
                 plan_id=raw.get("plan_id"),
                 plan_revision=raw.get("plan_revision"),
                 plan_status=raw.get("plan_status"),
@@ -317,6 +323,7 @@ class ExecutionRecord:
             "init_id": self.init_id,
             "init_status": self.init_status,
             "jira_issue_summary": self.jira_issue_summary,
+            "jira_issue_title": self.jira_issue_title,
             "plan_id": self.plan_id,
             "plan_revision": self.plan_revision,
             "plan_status": self.plan_status,

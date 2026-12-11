@@ -293,14 +293,25 @@ class AgentWorkflowService:
         request_revision: RevisionHandler | None,
     ) -> None:
         revisions = 0
+        carried: dict[str, WorkflowStage] = {}
+        carryable = {ANALYST_AGENT_ID.casefold(), CODEBASE_ANALYST_AGENT_ID.casefold()}
         while True:
             planned = self._planned_agents(state.plan_record)
             self._preflight(planned)
-            current: dict[str, WorkflowStage] = {}
+            planned_ids = {str(item.get("agent_id", "")).casefold() for item in planned}
+            # Completed analysis reports stay valid across a plan revision; a
+            # re-dispatch should not re-investigate the repository from scratch.
+            current: dict[str, WorkflowStage] = {
+                key: stage
+                for key, stage in carried.items()
+                if key in planned_ids and key in carryable and stage.status == "completed"
+            }
             restarted = False
 
             for plan_agent in planned:
                 self._check_cancel(context)
+                if str(plan_agent.get("agent_id", "")).casefold() in current:
+                    continue
                 stage = await self._run_stage(
                     context,
                     state.plan_record,
@@ -313,6 +324,7 @@ class AgentWorkflowService:
                 self._raise_for_failed_stage(stage)
                 escalation = self._escalation_for(stage)
                 if escalation is not None:
+                    carried.update(current)
                     state.plan_record, revisions = await self._apply_revision(
                         state, stage.agent_id, escalation, request_revision, revisions
                     )
@@ -502,6 +514,50 @@ class AgentWorkflowService:
         review_round: int | None,
         extra_artifacts: Sequence[ContextArtifact] = (),
     ) -> WorkflowStage:
+        stage = await self._run_stage_once(
+            context,
+            plan_record,
+            plan_agent,
+            prior_stages,
+            review_round=review_round,
+            extra_artifacts=extra_artifacts,
+        )
+        if not (stage.status == "failed" and "agent_contract_invalid" in stage.errors):
+            return stage
+        # One bounded corrective re-dispatch: a model that produced a valid
+        # envelope but the wrong structured_result gets a chance to fix it
+        # before the whole Execution fails.
+        correction = ContextArtifact(
+            "contract_correction",
+            (
+                "Your previous result was rejected by the Runtime contract: "
+                f"{stage.summary}\n"
+                "Return exactly one JSON envelope. structured_result must be a JSON "
+                "object with the role-specific fields required by your instructions; "
+                "for the Tester that includes a boolean tests_passed and a commands "
+                "list of every command you ran with its actual result."
+            ),
+            "runtime",
+        )
+        return await self._run_stage_once(
+            context,
+            plan_record,
+            plan_agent,
+            prior_stages,
+            review_round=review_round,
+            extra_artifacts=tuple(extra_artifacts) + (correction,),
+        )
+
+    async def _run_stage_once(
+        self,
+        context: WorkflowContext,
+        plan_record: PlanRecord,
+        plan_agent: dict[str, Any],
+        prior_stages: dict[str, WorkflowStage],
+        *,
+        review_round: int | None,
+        extra_artifacts: Sequence[ContextArtifact] = (),
+    ) -> WorkflowStage:
         definition = self._definition(plan_agent)
         effective_tools = tuple(plan_agent.get("tools") or definition.tools)
         try:
@@ -582,6 +638,7 @@ class AgentWorkflowService:
                 requested_plan_revision=envelope.requested_plan_revision,
                 structured_result=structured,
                 errors=errors,
+                fallback_reason=summary,
             )
             review_verdict: str | None = None
             tests_passed: bool | None = None
@@ -860,10 +917,11 @@ class AgentWorkflowService:
                 code="plan_revision_unavailable",
             )
         if revisions >= self._max_plan_revisions:
-            raise WorkflowError(
-                "The agent requested more plan revisions than the Runtime allows.",
-                code="plan_revision_limit",
-            )
+            message = "The agent requested more plan revisions than the Runtime allows."
+            reason = escalation.reason.strip()
+            if reason:
+                message = f"{message} Last request: {reason[:500]}"
+            raise WorkflowError(message, code="plan_revision_limit")
         previous = state.plan_record
         try:
             revised = await request_revision(requester_agent_id, escalation.reason)
@@ -1045,6 +1103,7 @@ class AgentWorkflowService:
             requested_plan_revision=stage.requested_plan_revision,
             structured_result=stage.structured_result,
             errors=stage.errors,
+            fallback_reason=stage.summary,
         )
 
     @staticmethod

@@ -283,3 +283,13 @@ def llm_readiness(request: Request) -> dict[str, object]:
     """Return the persisted system readiness state; never the API key."""
     require_session(request)
     return request.app.state.llm_readiness.state.to_dict()
+
+
+@router.post("/integrations/llm/readiness/refresh")
+async def refresh_llm_readiness(request: Request) -> dict[str, object]:
+    """Run the configured LLM capability check now and return the new state."""
+    _, session = require_session(request)
+    require_csrf(request, session)
+    check_origin(request, request.app.state.settings)
+    state = await request.app.state.llm_readiness.refresh()
+    return state.to_dict()

@@ -76,7 +76,8 @@ class ContextAssembler:
             total += len(section)
             if total > self._max_chars:
                 raise ContextAssemblyError(
-                    "The requested agent context exceeds the configured size limit."
+                    f"The requested agent context is {total} characters, exceeding "
+                    f"the configured limit of {self._max_chars}."
                 )
             sections.append(section)
         if not sections:

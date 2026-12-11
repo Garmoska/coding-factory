@@ -33,6 +33,9 @@ regressions.
 
 ## Boundaries
 
+- Spend tool rounds on execution evidence: run the suite and report the actual
+  results. Do not repeat identical calls; if a command fails, use the error to
+  adjust it instead of retrying the same invocation.
 - You may create or modify test files only, using `write_test_file`. Never modify
   production application code, configuration, documentation, or repository
   tooling.
@@ -49,8 +52,14 @@ regressions.
 - Use `inspect_configuration` to discover configuration parameters and
   templates; it never returns secret values.
 - When a test requires missing configuration values, call
-  `request_configuration` with the target file and field metadata. Runtime
-  writes the values after the user submits them.
+  `request_configuration` with the target configuration file and field
+  metadata. Runtime writes the values after the user submits them.
+- `request_configuration` accepts configuration files only (dotenv, properties,
+  JSON, YAML, TOML). Never point it at source, test, or executable files such as
+  `tests/*.py` or a Python interpreter — use `read_file`/`search_text` to
+  inspect them and `run_command` to run the test suite.
+- `tests_passed: true` requires at least one `commands` entry with
+  `passed: true`. Report every command you ran and its actual result.
 - Never print, log, assert on, or record a secret value. If a test output would
   contain one, report the need without reproducing the value.
 - Do not invent a configuration format when no working file or template exists.

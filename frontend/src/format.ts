@@ -9,6 +9,25 @@ import type {
 
 export type Tone = 'ok' | 'warn' | 'error' | 'info' | 'neutral'
 
+/**
+ * The short Jira title for display. Records created before the title field
+ * existed stored the composed task text in `jira_issue_summary`; its first
+ * paragraph is the Jira summary.
+ */
+export function issueDisplayTitle(record: {
+  jira_issue_title?: string | null
+  jira_issue_summary: string | null
+}): string | null {
+  if (record.jira_issue_title?.trim()) {
+    return record.jira_issue_title.trim()
+  }
+  const summary = record.jira_issue_summary?.trim()
+  if (!summary) {
+    return null
+  }
+  return summary.split(/\r?\n\r?\n/, 1)[0].trim() || summary
+}
+
 const DATE_TIME = new Intl.DateTimeFormat(undefined, {
   dateStyle: 'medium',
   timeStyle: 'medium',
@@ -255,7 +274,7 @@ export function groupExecutions(executions: ExecutionRecord[]): ExecutionGroup[]
     const latest = ascending[ascending.length - 1]
     result.push({
       issueKey,
-      summary: latest.jira_issue_summary,
+      summary: issueDisplayTitle(latest),
       latestAt: latest.created_at,
       attempts: ascending
         .map((record, index) => ({ record, attempt: index + 1 }))

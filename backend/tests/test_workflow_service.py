@@ -11,6 +11,7 @@ from typing import Any
 from code_factory.agents.registry import AgentRegistry
 from code_factory.agents.roles import (
     ANALYST_AGENT_ID,
+    CODEBASE_ANALYST_AGENT_ID,
     DEVELOPER_AGENT_ID,
     E2E_TESTER_AGENT_ID,
     REVIEWER_AGENT_ID,
@@ -261,6 +262,7 @@ def default_structured(agent_id: str) -> dict[str, Any]:
             "role": "tester",
             "tests_passed": True,
             "retest_scope": ["unit"],
+            "commands": [{"command": "pytest", "passed": True}],
             "defects": [],
         }
     if agent_id == E2E_TESTER_AGENT_ID:
@@ -1055,10 +1057,220 @@ async def test_developer_requirement_change_escalation_requests_revision(
         (DEVELOPER_AGENT_ID, "The ticket does not define the expected value.")
     ]
     assert result.plan["task"] == _task(context)
+    # The completed Analyst report is reused by the revised plan instead of
+    # re-running the same analysis.
     analyst_stages = [stage for stage in result.stages if stage.agent_id == ANALYST_AGENT_ID]
-    assert len(analyst_stages) == 2
-    assert analyst_stages[-1].plan_revision == 2
+    assert len(analyst_stages) == 1
+    assert analyst_stages[0].plan_revision == 1
     assert handler.counts[DEVELOPER_AGENT_ID] == 1
+
+
+async def test_contract_violation_is_repaired_once(tmp_path: Path) -> None:
+    def tester(agent_id: str, call: int, messages, tools) -> LlmResponse:
+        if call == 1:
+            return envelope(agent_id, structured={})
+        return envelope(agent_id)
+
+    handler = RoleHandler({TESTER_AGENT_ID: tester})
+    (
+        service,
+        context,
+        _provider,
+        _storage,
+        _workflow_store,
+        _run_store,
+        registry,
+        _repo,
+        _,
+    ) = build_workflow(tmp_path, handler=handler)
+    plan = _plan_record(registry, context, _full_plan(context))
+
+    result = await service.run(context, plan=plan)
+
+    assert result.status == "completed"
+    assert handler.counts[TESTER_AGENT_ID] == 2
+    second = next(
+        call for call in handler.calls if call["agent_id"] == TESTER_AGENT_ID and call["call"] == 2
+    )
+    assert "## ARTIFACT: contract_correction" in second["messages"][1]["content"]
+
+
+async def test_plan_revision_reuses_completed_analysis_reports(tmp_path: Path) -> None:
+    def developer(agent_id: str, call: int, messages, tools) -> LlmResponse:
+        if call == 1:
+            return envelope(
+                agent_id,
+                status="needs_input",
+                structured={
+                    "role": "developer",
+                    "changes": [],
+                    "checks": [],
+                    "escalation": {
+                        "type": "missing_information",
+                        "reason": "Tool budget exhausted; re-dispatch with a fresh budget.",
+                    },
+                },
+                requested_plan_revision=True,
+            )
+        return envelope(agent_id)
+
+    handler = RoleHandler({DEVELOPER_AGENT_ID: developer})
+    (
+        service,
+        context,
+        _provider,
+        _storage,
+        _workflow_store,
+        _run_store,
+        registry,
+        _repo,
+        _,
+    ) = build_workflow(tmp_path, handler=handler)
+    analysis_plan = {
+        "schema_version": 1,
+        "task": _task(context),
+        "agents": [
+            _agent(
+                CODEBASE_ANALYST_AGENT_ID,
+                1,
+                tools=["read_file", "search_text"],
+                outputs=[{"name": "codebase", "kind": "markdown"}],
+                handoffs=[ANALYST_AGENT_ID],
+            ),
+            _agent(
+                ANALYST_AGENT_ID,
+                2,
+                tools=["read_file", "search_text"],
+                depends_on=[CODEBASE_ANALYST_AGENT_ID],
+                inputs=[
+                    {
+                        "name": "codebase",
+                        "source": f"agent:{CODEBASE_ANALYST_AGENT_ID}:codebase",
+                    }
+                ],
+                outputs=[{"name": "specification", "kind": "markdown"}],
+                handoffs=[DEVELOPER_AGENT_ID],
+            ),
+            _agent(
+                DEVELOPER_AGENT_ID,
+                3,
+                tools=["read_file", "write_file"],
+                depends_on=[ANALYST_AGENT_ID],
+                inputs=[
+                    {
+                        "name": "spec",
+                        "source": f"agent:{ANALYST_AGENT_ID}:specification",
+                    }
+                ],
+                outputs=[{"name": "implementation", "kind": "markdown"}],
+            ),
+        ],
+        "stop_conditions": ["Done."],
+    }
+    record = _plan_record(registry, context, analysis_plan)
+
+    async def request_revision(_requester: str, _reason: str) -> PlanRecord:
+        return _plan_record(
+            registry,
+            context,
+            {**analysis_plan, "stop_conditions": ["Done.", "Revision two."]},
+            revision=2,
+        )
+
+    result = await service.run(context, plan=record, request_revision=request_revision)
+
+    assert result.status == "completed"
+    assert handler.counts[CODEBASE_ANALYST_AGENT_ID] == 1
+    assert handler.counts[ANALYST_AGENT_ID] == 1
+    assert handler.counts[DEVELOPER_AGENT_ID] == 2
+    developer_call = next(
+        call
+        for call in handler.calls
+        if call["agent_id"] == DEVELOPER_AGENT_ID and call["call"] == 2
+    )
+    assert "## ARTIFACT: spec" in developer_call["messages"][1]["content"]
+
+
+async def test_plan_revision_limit_reports_the_blocking_reason(tmp_path: Path) -> None:
+    reason = "CALC-6 has no requirement text in any supplied artifact."
+
+    def developer(agent_id: str, call: int, messages, tools) -> LlmResponse:
+        return envelope(
+            agent_id,
+            status="needs_input",
+            structured={
+                "role": "developer",
+                "changes": [],
+                "checks": [],
+                "escalation": {
+                    "type": "missing_information",
+                    "reason": reason,
+                },
+            },
+            requested_plan_revision=True,
+        )
+
+    handler = RoleHandler({DEVELOPER_AGENT_ID: developer})
+    (
+        service,
+        context,
+        _provider,
+        _storage,
+        _workflow_store,
+        _run_store,
+        registry,
+        _repo,
+        _,
+    ) = build_workflow(tmp_path, handler=handler, max_plan_revisions=1)
+    plan_with_developer = {
+        "schema_version": 1,
+        "task": _task(context),
+        "agents": [
+            _agent(
+                ANALYST_AGENT_ID,
+                1,
+                tools=["read_file", "search_text"],
+                outputs=[{"name": "specification", "kind": "markdown"}],
+                handoffs=[DEVELOPER_AGENT_ID],
+            ),
+            _agent(
+                DEVELOPER_AGENT_ID,
+                2,
+                tools=["read_file", "write_file"],
+                depends_on=[ANALYST_AGENT_ID],
+                inputs=[
+                    {
+                        "name": "spec",
+                        "source": f"agent:{ANALYST_AGENT_ID}:specification",
+                    }
+                ],
+                outputs=[{"name": "implementation", "kind": "markdown"}],
+                gates=[
+                    {
+                        "id": "tests_pass",
+                        "description": "Tests.",
+                        "blocking": True,
+                    }
+                ],
+            ),
+        ],
+        "stop_conditions": ["missing_information"],
+    }
+    record = _plan_record(registry, context, plan_with_developer)
+    revised_plan = {
+        **plan_with_developer,
+        "stop_conditions": ["missing_information", "Revision two."],
+    }
+
+    async def request_revision(_requester: str, _reason: str) -> PlanRecord:
+        return _plan_record(registry, context, revised_plan, revision=2)
+
+    result = await service.run(context, plan=record, request_revision=request_revision)
+
+    assert result.status == "failed"
+    assert result.error is not None
+    assert result.error["code"] == "plan_revision_limit"
+    assert reason in result.error["message"]
 
 
 async def test_plan_revision_must_change_the_plan(tmp_path: Path) -> None:

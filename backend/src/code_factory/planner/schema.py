@@ -67,9 +67,12 @@ EXECUTION_PLAN_SCHEMA: dict[str, Any] = {
             ],
             "properties": {
                 "jira_issue_key": {"type": "string", "minLength": 1, "maxLength": 80},
+                # The Runtime may compose this from the Jira summary and
+                # description; the plan is normalized to the authoritative
+                # value, so the Planner may shorten its echo.
                 "jira_issue_summary": {
                     "type": ["string", "null"],
-                    "maxLength": 500,
+                    "maxLength": 4000,
                 },
                 "repository": {"type": "string", "minLength": 1, "maxLength": 201},
                 "task_branch": {"type": "string", "minLength": 1, "maxLength": 255},
@@ -295,13 +298,17 @@ def _validate_task(
     issues: list[PlanValidationIssue],
 ) -> None:
     task = plan["task"]
-    for key in ("jira_issue_key", "jira_issue_summary", "repository", "task_branch"):
+    # Identifiers are strict: the Planner may not redirect the work. The
+    # summary is runtime-owned (it can be a long Jira description) and the
+    # normalized plan always takes the authoritative value, so a shortened or
+    # reformatted echo is not an error.
+    for key in ("jira_issue_key", "repository", "task_branch"):
         if task.get(key) != expected_task.get(key):
             issues.append(
                 PlanValidationIssue(
                     "task_mismatch",
                     f"$.task.{key}",
-                    "The plan must copy the authoritative task value exactly.",
+                    "The plan must copy the authoritative task identifier exactly.",
                 )
             )
 

@@ -71,4 +71,4 @@ def test_agent_limits_must_be_positive() -> None:
 
 
 def test_planner_context_default() -> None:
-    assert Settings(_env_file=None).planner_context_max_chars == 120_000
+    assert Settings(_env_file=None).planner_context_max_chars == 200_000

@@ -308,6 +308,19 @@ def test_llm_readiness_requires_session_and_reports_cached_status(client: TestCl
     assert body["model"] == "deepseek-chat"
 
 
+def test_llm_readiness_refresh_requires_csrf_and_runs_the_check(client: TestClient, app) -> None:
+    assert client.post("/api/integrations/llm/readiness/refresh").status_code == 401
+    body = login(client)
+    app.state.llm_readiness = FakeReadiness()
+    # Session present but no CSRF token on the request.
+    assert client.post("/api/integrations/llm/readiness/refresh").status_code == 403
+    client.headers["X-CSRF-Token"] = str(body["csrf_token"])
+    response = client.post("/api/integrations/llm/readiness/refresh")
+    assert response.status_code == 200
+    assert response.json()["status"] == "ok"
+    assert app.state.llm_readiness.refresh_calls == 1
+
+
 def test_production_local_auth_opt_in_sets_secure_cookie(integration_settings: Settings) -> None:
     settings = Settings(
         _env_file=None,

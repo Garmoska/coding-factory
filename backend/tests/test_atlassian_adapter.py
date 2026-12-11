@@ -111,7 +111,29 @@ async def test_find_issue_selects_tool_and_maps_fields(tmp_path: Path) -> None:
     assert fields["Issue Key"] == "PROJ-123"
     assert fields["Summary"] == "Fix it"
     assert fields["Status"] == "Open"
+    assert view.status == "Open"
     assert factory.requests[0][1] == {"Authorization": "Bearer atlassian-token"}
+
+
+async def test_issue_status_returns_the_mapped_status(tmp_path: Path) -> None:
+    adapter, _, _ = make_adapter(
+        tmp_path,
+        tools=[tool("get_issue", "Get a Jira issue", ISSUE_SCHEMA)],
+        responses={
+            "get_issue": result(
+                "get_issue",
+                structured={
+                    "key": "PROJ-123",
+                    "fields": {
+                        "summary": "Fix it",
+                        "status": {"name": "In Review"},
+                    },
+                },
+            )
+        },
+    )
+
+    assert await adapter.issue_status("alice", "PROJ-123") == "In Review"
 
 
 async def test_ambiguous_issue_tool_is_rejected(tmp_path: Path) -> None:

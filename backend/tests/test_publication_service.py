@@ -12,7 +12,10 @@ from code_factory.integrations.errors import IntegrationNotConnected
 from code_factory.integrations.mcp.tools import TransitionOption
 from code_factory.publication.git_publisher import GitPublisher
 from code_factory.publication.jira_publisher import JiraPublisher
-from code_factory.publication.service import PublicationService
+from code_factory.publication.service import (
+    ExecutionPublicationContext,
+    PublicationService,
+)
 from code_factory.publication.store import JsonPublicationStore
 from code_factory.storage.filesystem import JsonFileStorage
 from code_factory.tools.redaction import SecretRedactor
@@ -22,6 +25,7 @@ from tests.fakes import (
     FakeAgentWorkflow,
     FakeGitRunner,
     FakeJiraAdapter,
+    FakeJiraIssueDetails,
     FakePlannerService,
     build_execution_harness,
     launch_execution_with_planning,
@@ -86,6 +90,7 @@ def harness(
     git: FakeGitRunner,
     jira: FakeJiraAdapter,
     workflow: FakeAgentWorkflow,
+    jira_issue_details=None,
 ):
     publication = make_publication(tmp_path, git, jira)
     return build_execution_harness(
@@ -94,6 +99,7 @@ def harness(
         planner_service=FakePlannerService(),
         agent_workflow=workflow,
         publication=publication,
+        jira_issue_details=jira_issue_details,
     )
 
 
@@ -218,6 +224,101 @@ async def test_configuration_failure_posts_on_hold(tmp_path: Path) -> None:
     assert record.jira_publication is not None
     assert record.jira_publication["status"] == "succeeded"
     assert record.git_publication is None
+
+
+async def test_blocked_comment_uses_the_issue_title_not_the_description(tmp_path: Path) -> None:
+    git = FakeGitRunner()
+    jira = FakeJiraAdapter(transitions=[ON_HOLD])
+    manager_harness = harness(
+        tmp_path,
+        git=git,
+        jira=jira,
+        workflow=FakeAgentWorkflow(
+            status="failed",
+            error={
+                "code": "configuration_unavailable",
+                "message": "No configuration template exists.",
+            },
+        ),
+        jira_issue_details=FakeJiraIssueDetails(),
+    )
+
+    with pytest.raises(ExecutionServiceError):
+        await launch_execution_with_planning(manager_harness)
+
+    comment = jira.comments[0][2]
+    assert "Summary: Implement addition" in comment
+    assert "Add + and = with operand state." not in comment
+
+
+async def test_blocked_publication_exception_is_recorded(tmp_path: Path) -> None:
+    git = FakeGitRunner()
+    jira = FakeJiraAdapter(transitions=[ON_HOLD])
+
+    async def boom(*_args, **_kwargs):
+        raise RuntimeError("MCP transport exploded.")
+
+    jira.add_comment = boom  # type: ignore[method-assign]
+    manager_harness = harness(
+        tmp_path,
+        git=git,
+        jira=jira,
+        workflow=FakeAgentWorkflow(
+            status="failed",
+            error={
+                "code": "unsupported_config_format",
+                "message": "The configuration file 'tests/test_app.py' uses an unsupported format.",
+            },
+        ),
+    )
+
+    with pytest.raises(ExecutionServiceError) as error:
+        await launch_execution_with_planning(manager_harness)
+
+    record = manager_harness.manager.get_for_user("alice", error.value.details["execution_id"])
+    assert record.status is ExecutionStatus.FAILED
+    assert record.jira_publication is not None
+    assert record.jira_publication["status"] == "failed"
+    assert record.jira_publication["next_action"] == "retry_jira_publication"
+
+    store = JsonPublicationStore(JsonFileStorage(tmp_path / "publications"))
+    stored = store.get_jira(record.execution_id)
+    assert stored is not None
+    assert stored.status.value == "failed"
+
+
+def test_blocked_publication_fallback_record_is_persisted(tmp_path: Path) -> None:
+    git = FakeGitRunner()
+    jira = FakeJiraAdapter(transitions=[ON_HOLD])
+    publication = make_publication(tmp_path, git, jira)
+    store = JsonPublicationStore(JsonFileStorage(tmp_path / "publications"))
+    context = ExecutionPublicationContext(
+        execution_id="e" * 32,
+        owner_key="alice",
+        jira_issue_key="ABC-1",
+        jira_issue_summary="Fix it",
+        branch="feature/ABC-1",
+        clone_url="https://github.com/org/repo.git",
+        workspace_path=tmp_path,
+        base_commit_sha="a" * 40,
+    )
+
+    record = publication.record_blocked_failure(
+        context=context,
+        error_code="unsupported_config_format",
+        error_message="The Jira call raised unexpectedly.",
+    )
+
+    assert record.status.value == "failed"
+    assert record.next_action == "retry_jira_publication"
+    assert record.error is not None
+    assert record.error["code"] == "jira_publication_error"
+    assert record.error["blocked_error_code"] == "unsupported_config_format"
+    stored = store.get_jira(context.execution_id)
+    assert stored is not None
+    assert stored.status.value == "failed"
+    assert stored.error is not None
+    assert stored.error["blocked_error_code"] == "unsupported_config_format"
 
 
 async def test_retry_requires_git_publication(tmp_path: Path) -> None:

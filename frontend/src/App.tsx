@@ -28,6 +28,7 @@ import type { MonitorBundle } from './features/monitor/types'
 import { ReadinessBanner } from './features/readiness/ReadinessBanner'
 import { LoginPanel } from './features/session/LoginPanel'
 import { SettingsPanel } from './features/settings/SettingsPanel'
+import type { RefreshTarget } from './features/settings/SettingsPanel'
 import { usePolling } from './hooks/usePolling'
 
 type Tab = 'execute' | 'history' | 'settings'
@@ -107,6 +108,12 @@ export default function App({ pollIntervalMs = 2000 }: { pollIntervalMs?: number
   const [retryingJira, setRetryingJira] = useState(false)
   const [submittingConfig, setSubmittingConfig] = useState(false)
   const [settings, setSettings] = useState<SettingsData>(EMPTY_SETTINGS)
+  const [refreshingTarget, setRefreshingTarget] = useState<RefreshTarget | null>(null)
+  const [refreshErrors, setRefreshErrors] = useState<Record<RefreshTarget, string | null>>({
+    atlassian: null,
+    github: null,
+    llm: null,
+  })
   const [connectingProvider, setConnectingProvider] = useState<Provider | null>(null)
   const connectPollRef = useRef<number | null>(null)
 
@@ -312,6 +319,8 @@ export default function App({ pollIntervalMs = 2000 }: { pollIntervalMs?: number
     setWorker(null)
     setExecutions([])
     setSettings(EMPTY_SETTINGS)
+    setRefreshErrors({ atlassian: null, github: null, llm: null })
+    setRefreshingTarget(null)
     setNotice('Signed out.')
     setActionError(null)
     if (connectPollRef.current !== null) {
@@ -491,6 +500,34 @@ export default function App({ pollIntervalMs = 2000 }: { pollIntervalMs?: number
     setRefreshNonce((value) => value + 1)
   }
 
+  async function handleRefreshTarget(target: RefreshTarget) {
+    setRefreshingTarget(target)
+    setRefreshErrors((previous) => ({ ...previous, [target]: null }))
+    try {
+      if (target === 'atlassian') {
+        const status = await client.atlassianStatus()
+        setSettings((previous) => ({ ...previous, atlassian: status.status, error: null }))
+      } else if (target === 'github') {
+        const status = await client.githubStatus()
+        setSettings((previous) => ({ ...previous, github: status.status, error: null }))
+      } else {
+        const llm = await client.refreshLlmReadiness()
+        setSettings((previous) => ({ ...previous, llm, error: null }))
+      }
+    } catch (error) {
+      if (isUnauthorized(error)) {
+        setSession(null)
+        return
+      }
+      setRefreshErrors((previous) => ({
+        ...previous,
+        [target]: describeError(error),
+      }))
+    } finally {
+      setRefreshingTarget(null)
+    }
+  }
+
   function handleTabKeyDown(event: ReactKeyboardEvent<HTMLButtonElement>, current: Tab) {
     if (event.key !== 'ArrowRight' && event.key !== 'ArrowLeft') {
       return
@@ -526,7 +563,9 @@ export default function App({ pollIntervalMs = 2000 }: { pollIntervalMs?: number
           </p>
         </div>
         <div className="session-summary" aria-live="polite">
-          {session ? (
+          {sessionLoading ? (
+            <StatusBadge label="Checking session…" tone="neutral" />
+          ) : session ? (
             <>
               <StatusBadge label="Signed in" tone="ok" />
               <span>
@@ -656,7 +695,10 @@ export default function App({ pollIntervalMs = 2000 }: { pollIntervalMs?: number
                 atlassianStatus={settings.atlassian}
                 githubStatus={settings.github}
                 statusError={settings.error}
+                refreshErrors={refreshErrors}
+                refreshingTarget={refreshingTarget}
                 connectingProvider={connectingProvider}
+                onRefreshTarget={handleRefreshTarget}
                 onConnect={handleConnect}
                 onDisconnect={handleDisconnect}
                 onRefresh={handleRefresh}

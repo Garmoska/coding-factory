@@ -1,4 +1,4 @@
-import { cleanup, render, screen, waitFor } from '@testing-library/react'
+import { cleanup, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
@@ -219,6 +219,89 @@ describe('Code Factory UI', () => {
 
     await user.click(screen.getByRole('tab', { name: 'Settings' }))
     expect(await screen.findByRole('heading', { name: /LLM readiness/i })).toBeInTheDocument()
+  })
+
+  it('leaves the loading state when the bootstrap requests fail', async () => {
+    const routes = baseRoutes({
+      'GET /api/readiness': () => {
+        throw new Error('offline')
+      },
+    })
+    // baseRoutes always installs a session route; replace it after the fact.
+    routes['GET /api/auth/session'] = () => {
+      throw new Error('offline')
+    }
+    installStubFetch(routes)
+
+    render(<App pollIntervalMs={60_000} />)
+
+    expect(
+      await screen.findByRole('heading', { name: 'Sign in to Code Factory' }),
+    ).toBeInTheDocument()
+    expect(screen.queryByText('Checking your session…')).not.toBeInTheDocument()
+    expect(
+      (await screen.findAllByText(/Cannot reach the Code Factory backend/)).length,
+    ).toBeGreaterThan(0)
+  })
+
+  it('rechecks integrations from Settings and offers reconnect after a failed check', async () => {
+    const user = userEvent.setup()
+    let atlassianStatus = 'reauth_required'
+    const calls = installStubFetch(
+      baseRoutes({
+        'GET /api/integrations/atlassian/status': () => ({
+          body: { provider: 'atlassian', status: atlassianStatus },
+        }),
+        'POST /api/integrations/llm/readiness/refresh': () => ({
+          body: { ...LLM, checked_at: '2026-01-02T00:00:00+00:00' },
+        }),
+      }),
+    )
+
+    render(<App pollIntervalMs={60_000} />)
+    await user.click(await screen.findByRole('tab', { name: 'Settings' }))
+
+    expect(
+      await screen.findByRole('button', { name: 'Reconnect Atlassian' }),
+    ).toBeInTheDocument()
+
+    atlassianStatus = 'connected'
+    const atlassianRow = screen
+      .getByRole('heading', { name: 'Atlassian' })
+      .closest('.integration-row') as HTMLElement
+    await user.click(within(atlassianRow).getByRole('button', { name: 'Refresh' }))
+
+    await waitFor(() => {
+      const row = screen
+        .getByRole('heading', { name: 'Atlassian' })
+        .closest('.integration-row') as HTMLElement
+      expect(within(row).getByRole('button', { name: 'Disconnect' })).toBeInTheDocument()
+    })
+    expect(
+      calls.some(
+        (call) =>
+          call.method === 'GET' && call.path === '/api/integrations/atlassian/status',
+      ),
+    ).toBe(true)
+
+    const llmCard = screen
+      .getByRole('heading', { name: /LLM readiness/i })
+      .closest('section') as HTMLElement
+    await user.click(within(llmCard).getByRole('button', { name: 'Refresh' }))
+
+    await waitFor(() =>
+      expect(
+        calls.some(
+          (call) =>
+            call.method === 'POST' && call.path === '/api/integrations/llm/readiness/refresh',
+        ),
+      ).toBe(true),
+    )
+    const llmCall = calls.find(
+      (call) =>
+        call.method === 'POST' && call.path === '/api/integrations/llm/readiness/refresh',
+    )
+    expect(llmCall?.headers['x-csrf-token']).toBe('csrf-token')
   })
 
   it('shows the busy Worker issue and phase and disables launch with no queue', async () => {

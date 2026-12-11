@@ -230,6 +230,30 @@ def test_task_must_match_the_execution_context(registry: AgentRegistry) -> None:
     _assert_issue(registry, plan, "task_mismatch")
 
 
+def test_plan_may_shorten_the_task_summary(registry: AgentRegistry) -> None:
+    plan = valid_plan()
+    plan["task"]["jira_issue_summary"] = "Fix login (shortened echo)"
+
+    normalized = validate_plan(plan, expected_task=_TASK, registry=registry)
+
+    assert normalized["task"] == _TASK
+
+
+def test_long_task_summary_is_normalized_from_the_authoritative_value(
+    registry: AgentRegistry,
+) -> None:
+    expected = {
+        **_TASK,
+        "jira_issue_summary": "Implement addition. " * 150,
+    }
+    plan = valid_plan()
+    plan["task"]["jira_issue_summary"] = expected["jira_issue_summary"][:300]
+
+    normalized = validate_plan(plan, expected_task=expected, registry=registry)
+
+    assert normalized["task"] == expected
+
+
 def test_at_least_one_agent_is_required(registry: AgentRegistry) -> None:
     plan = valid_plan()
     plan["agents"] = []

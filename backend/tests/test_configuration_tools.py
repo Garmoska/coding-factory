@@ -18,6 +18,7 @@ from code_factory.configuration.tools import (
 from code_factory.storage.filesystem import JsonFileStorage
 from code_factory.tools.base import (
     ToolContext,
+    ToolExecutionError,
     ToolFatalError,
     ToolResult,
     ToolSpec,
@@ -191,3 +192,27 @@ async def test_request_tool_returns_only_metadata(workspace: Path, tmp_path: Pat
     assert payload["status"] == "applied"
     assert payload["applied_parameters"] == ["API_KEY"]
     assert payload["secret_bearing"] is True
+
+
+async def test_request_tool_rejects_a_python_file_without_failing_the_run(
+    workspace: Path, tmp_path: Path
+) -> None:
+    (workspace / "tests").mkdir()
+    target = workspace / "tests" / "test_app.py"
+    target.write_text("def test_app():\n    assert True\n", encoding="utf-8")
+    service = build_service(workspace, tmp_path)
+    tool = RequestConfigurationTool(service)
+    ctx = context(workspace)
+
+    with pytest.raises(ToolExecutionError) as excinfo:
+        await tool.execute(
+            {
+                "target_file": "tests/test_app.py",
+                "fields": [{"name": "VALUE"}],
+                "reason": "Agent mistake.",
+            },
+            ctx,
+        )
+
+    assert "is not a configuration file" in excinfo.value.message
+    assert service.pending_request(owner_key="alice", execution_id=ctx.execution_id) is None

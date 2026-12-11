@@ -23,7 +23,11 @@ from code_factory.runtime.agent_runtime import (
     AgentRuntime,
     AgentRuntimeError,
 )
-from code_factory.runtime.context import ContextArtifact, ContextAssembler
+from code_factory.runtime.context import (
+    ContextArtifact,
+    ContextAssembler,
+    ContextAssemblyError,
+)
 from code_factory.runtime.store import JsonAgentRunStore
 from code_factory.storage.filesystem import JsonFileStorage
 from code_factory.tools.base import ToolContext, ToolResult, ToolSpec
@@ -224,6 +228,29 @@ async def test_tool_call_is_validated_executed_and_followed_up(tmp_path: Path) -
     assert "tool_calls" not in json.dumps(raw)
 
 
+async def test_repeated_calls_are_bounded_and_investigation_is_nudged(tmp_path: Path) -> None:
+    echo = EchoTool()
+    calls: list[list[dict[str, Any]]] = []
+
+    def handler(messages, tools, tool_choice, call_number):
+        calls.append(messages)
+        if call_number <= 6:
+            return LlmResponse(
+                content=None,
+                tool_calls=[LlmToolCall(id="call-1", name="echo", arguments={"text": "same"})],
+            )
+        return envelope("TESTER_AGENT")
+
+    runtime, _provider, _storage, repo, _ = setup_runtime(tmp_path, handler, tool=echo)
+    result = await runtime.run(request(make_agent(tools=("echo",)), repo))
+
+    assert result.envelope.status == "completed"
+    assert echo.calls == [{"text": "same"}, {"text": "same"}]
+    delivered = json.dumps(calls[-1])
+    assert "repeated_tool_call" in delivered
+    assert "Stop investigating" in delivered
+
+
 async def test_disallowed_tool_is_not_executed_and_error_is_fed_back(tmp_path: Path) -> None:
     echo = EchoTool()
     calls: list[list[dict[str, Any]]] = []
@@ -364,6 +391,15 @@ async def test_oversized_context_is_rejected_without_a_model_call(tmp_path: Path
     assert caught.value.code == "context_assembly_failed"
     assert provider.calls == []
     assert storage.read_json(storage.list_keys()[0])["status"] == "failed"
+
+
+def test_context_assembler_reports_the_exceeded_size() -> None:
+    assembler = ContextAssembler(max_chars=100, redactor=SecretRedactor())
+
+    with pytest.raises(ContextAssemblyError) as caught:
+        assembler.assemble(make_agent(), [ContextArtifact("large", "x" * 500)])
+
+    assert "exceeding the configured limit of 100" in str(caught.value)
 
 
 async def test_context_agent_mismatch_is_rejected(tmp_path: Path) -> None:

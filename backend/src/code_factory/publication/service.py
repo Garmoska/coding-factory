@@ -12,11 +12,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
+from ..execution.models import utc_now
 from ..tools.redaction import SecretRedactor
 from .git_publisher import GitPublisher, build_commit_message
 from .jira_publisher import MODE_ON_HOLD, MODE_REVIEW, JiraPublisher
 from .messages import build_blocked_comment, build_success_comment
-from .models import GitPublicationRecord, JiraPublicationRecord
+from .models import GitPublicationRecord, JiraPublicationRecord, JiraPublicationStatus
 from .store import PublicationStore
 
 logger = logging.getLogger(__name__)
@@ -160,6 +161,44 @@ class PublicationService:
             mode=MODE_ON_HOLD,
             comment_body=self._redact(comment),
         )
+
+    def record_blocked_failure(
+        self,
+        *,
+        context: ExecutionPublicationContext,
+        error_code: str,
+        error_message: str,
+    ) -> JiraPublicationRecord:
+        """Persist a failed blocked-publication attempt instead of losing it.
+
+        Used when the Jira publisher raises unexpectedly, so the operator can
+        see that the failure comment was not posted and retry publication.
+        """
+        now = utc_now()
+        existing = self._store.get_jira(context.execution_id)
+        record = existing or JiraPublicationRecord(
+            execution_id=context.execution_id,
+            owner_key=context.owner_key,
+            issue_key=context.jira_issue_key,
+            mode=MODE_ON_HOLD,
+            status=JiraPublicationStatus.FAILED,
+            created_at=now,
+            updated_at=now,
+        )
+        record.mode = MODE_ON_HOLD
+        record.issue_key = context.jira_issue_key
+        record.status = JiraPublicationStatus.FAILED
+        record.error = {
+            "code": "jira_publication_error",
+            "message": self._redact(error_message)[:500]
+            or "The Jira publication raised an unexpected error.",
+            "blocked_error_code": error_code,
+        }
+        record.next_action = "retry_jira_publication"
+        record.updated_at = now
+        record.finished_at = now
+        self._store.save_jira(record)
+        return record
 
     async def retry_jira(self, *, user_key: str, execution_id: str) -> JiraPublicationRecord:
         return await self._jira_publisher.retry(

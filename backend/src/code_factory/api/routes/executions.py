@@ -32,6 +32,8 @@ class LaunchRequest(BaseModel):
     # Optional explicit operator override; normal clients omit it and let
     # Code Factory derive the task branch from the Jira issue and conventions.
     source_branch: str | None = Field(default=None, max_length=255)
+    # Accepted for compatibility only. The Jira ticket is authoritative: the
+    # Runtime reads its summary/description itself and ignores this value.
     jira_issue_summary: str | None = Field(default=None, max_length=500)
 
 

@@ -25,6 +25,26 @@ def test_default_llm_max_tokens_is_8192() -> None:
     assert Settings(_env_file=None).llm_max_tokens == 8192
 
 
+def test_context_limits_keep_generous_headroom() -> None:
+    settings = Settings(_env_file=None)
+    assert settings.agent_context_max_chars == 200_000
+    assert settings.planner_context_max_chars == 200_000
+
+
+def test_default_non_launchable_jira_statuses() -> None:
+    assert Settings(_env_file=None).jira_non_launchable_statuses_set == frozenset(
+        {"in review", "done"}
+    )
+
+
+def test_non_launchable_jira_statuses_are_parsed_and_case_folded() -> None:
+    settings = Settings(
+        _env_file=None,
+        jira_non_launchable_statuses="Blocked ; On Hold;",
+    )
+    assert settings.jira_non_launchable_statuses_set == frozenset({"blocked", "on hold"})
+
+
 def test_llm_max_tokens_must_be_positive() -> None:
     with pytest.raises(ValidationError):
         Settings(_env_file=None, llm_max_tokens=0)

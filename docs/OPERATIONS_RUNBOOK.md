@@ -56,14 +56,20 @@ Important defaults:
 - `CODE_FACTORY_TOOL_COMMAND_ALLOWLIST` is empty by default. Agents cannot run
   tests/builds until an operator configures exact argv prefixes (for example
   `pytest;ruff check;npm test;npm run build`). The live pilot used
-  `python;pytest;uv;pip` with `CODE_FACTORY_AGENT_RUNTIME_MAX_TOOL_ROUNDS=60`
+  `python;pytest;uv;pip` with `CODE_FACTORY_AGENT_RUNTIME_MAX_TOOL_ROUNDS=100`
   and `CODE_FACTORY_AGENT_TOOL_TIMEOUT_SECONDS=120` for a multi-file scaffold.
+  Commands are executed with the backend virtualenv's `Scripts` (`bin` on POSIX)
+  prepended to `PATH`, so `pytest` and friends resolve even when the server was
+  started through a launcher rather than an activated shell.
 - `CODE_FACTORY_LLM_MAX_RETRIES=5` and `CODE_FACTORY_LLM_MAX_TOKENS=8192` are
   recommended: the latter prevents long agent envelopes from being truncated
   mid-JSON. A truncated response is reported as `llm_output_truncated`.
 - `CODE_FACTORY_GITHUB_METADATA_MODE=rest` is the default; `mcp` is optional.
 - One LLM endpoint/model is used for all agents. Do not configure multiple
   providers.
+- `CODE_FACTORY_JIRA_NON_LAUNCHABLE_STATUSES` (default `In Review;Done`) lists
+  the Jira statuses that reject a new launch. Launches are blocked when the
+  ticket status cannot be read at all.
 
 ## 3. Install and start
 
@@ -190,10 +196,20 @@ uncommitted changes, but they are not required for History or correctness.
 
 ## 9. Execution operations
 
-**Launch** requires a signed-in user, a connected GitHub OAuth token, and an
-available LLM. The global Worker admits one Execution at a time; a second launch
-is rejected with `worker_busy`/`duplicate_execution` and no queued record is
-created.
+**Launch** requires a signed-in user, a connected GitHub OAuth token, a
+connected Atlassian account, an available LLM, and a **launchable Jira status**.
+Before claiming the Worker or creating a record, Runtime reads the ticket status
+for the signed-in user and rejects the launch when the status is `In Review` or
+`Done` (configurable through `CODE_FACTORY_JIRA_NON_LAUNCHABLE_STATUSES`,
+semicolon-separated, case-insensitive). The rejections are
+`jira_status_not_launchable` (409, with the actual status), `jira_not_connected`
+(409), and `jira_status_unavailable` (503, when the status cannot be read —
+launches fail closed). The task text always comes from the Jira ticket: Runtime
+composes the issue summary, type/priority/status, and description (bounded); the
+request's optional summary is not used, and an issue with no text fails with
+`jira_issue_text_unavailable`. The global Worker admits one Execution at a time; a
+second launch is rejected with `worker_busy`/`duplicate_execution` and no queued
+record is created.
 
 **Cancellation** stops further agent actions, terminates registered child
 processes, marks the Execution `Cancelled`, and leaves local uncommitted changes

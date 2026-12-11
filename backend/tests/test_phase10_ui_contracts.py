@@ -27,6 +27,8 @@ from code_factory.main import create_app
 from tests.fakes import (
     FakeCredentialProvider,
     FakeGitRunner,
+    FakeJiraIssueDetails,
+    FakeJiraIssueStatus,
     FakePlannerService,
     FakeReadiness,
     make_execution_record,
@@ -50,6 +52,8 @@ def _app(tmp_path: Path, *, planner: bool = True):
     kwargs: dict[str, object] = {
         "git_runner": FakeGitRunner(),
         "git_credentials": FakeCredentialProvider(),
+        "jira_issue_status": FakeJiraIssueStatus(),
+        "jira_issue_details": FakeJiraIssueDetails(),
     }
     if planner:
         kwargs["planner_service"] = FakePlannerService()

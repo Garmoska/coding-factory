@@ -14,14 +14,18 @@ from code_factory.execution.models import (
 from code_factory.execution.service import ExecutionServiceError
 from code_factory.execution.store import ExecutionStoreError
 from code_factory.execution.worker_lock import WorkerLock
+from code_factory.integrations.errors import IntegrationNotConnected, UpstreamError
 from code_factory.workspace.branches import BranchSelectionError
 from code_factory.workspace.git import GitError
 from tests.fakes import (
     FakeBranchSelector,
     FakeClock,
     FakeGitRunner,
+    FakeJiraIssueDetails,
+    FakeJiraIssueStatus,
     build_execution_harness,
     launch_execution,
+    launch_execution_with_planning,
     make_execution_record,
 )
 
@@ -104,6 +108,164 @@ def test_rejected_launch_creates_no_execution(tmp_path: Path) -> None:
 
     assert harness.store.list_all() == []
     assert harness.worker.observe() is None
+
+
+@pytest.mark.parametrize("status", ["In Review", "in review", "Done", "donE"])
+async def test_launch_rejects_issues_in_non_launchable_states(tmp_path: Path, status: str) -> None:
+    provider = FakeJiraIssueStatus(status)
+    harness = build_execution_harness(tmp_path, jira_issue_status=provider)
+
+    with pytest.raises(ExecutionServiceError) as excinfo:
+        await launch_execution_with_planning(harness, issue="ABC-7")
+
+    error = excinfo.value
+    assert error.code == "jira_status_not_launchable"
+    assert error.status_code == 409
+    assert error.details == {
+        "status": status,
+        "blocked_statuses": ["Done", "In Review"],
+    }
+    assert provider.calls == [("alice", "ABC-7")]
+    assert harness.store.list_for_owner("alice") == []
+    assert harness.worker.current() is None
+
+
+async def test_launch_proceeds_when_the_issue_status_is_allowed(tmp_path: Path) -> None:
+    harness = build_execution_harness(
+        tmp_path,
+        jira_issue_status=FakeJiraIssueStatus("In Progress"),
+    )
+
+    record = await launch_execution_with_planning(harness)
+
+    assert record.status is ExecutionStatus.RUNNING
+    assert record.phase == "plan_ready"
+    assert harness.worker.current() is not None
+
+
+async def test_launch_is_blocked_when_atlassian_is_not_connected(tmp_path: Path) -> None:
+    harness = build_execution_harness(
+        tmp_path,
+        jira_issue_status=FakeJiraIssueStatus(error=IntegrationNotConnected("Not connected.")),
+    )
+
+    with pytest.raises(ExecutionServiceError) as excinfo:
+        await launch_execution_with_planning(harness)
+
+    assert excinfo.value.code == "jira_not_connected"
+    assert excinfo.value.status_code == 409
+    assert harness.store.list_for_owner("alice") == []
+    assert harness.worker.current() is None
+
+
+@pytest.mark.parametrize(
+    "provider",
+    [
+        FakeJiraIssueStatus(error=UpstreamError("MCP failed.")),
+        FakeJiraIssueStatus(status=None),
+        FakeJiraIssueStatus(status="   "),
+    ],
+)
+async def test_launch_is_blocked_when_the_status_cannot_be_read(
+    tmp_path: Path, provider: FakeJiraIssueStatus
+) -> None:
+    harness = build_execution_harness(tmp_path, jira_issue_status=provider)
+
+    with pytest.raises(ExecutionServiceError) as excinfo:
+        await launch_execution_with_planning(harness)
+
+    assert excinfo.value.code == "jira_status_unavailable"
+    assert excinfo.value.status_code == 503
+    assert harness.store.list_for_owner("alice") == []
+    assert harness.worker.current() is None
+
+
+async def test_invalid_input_is_rejected_before_the_status_check(tmp_path: Path) -> None:
+    provider = FakeJiraIssueStatus()
+    harness = build_execution_harness(tmp_path, jira_issue_status=provider)
+
+    with pytest.raises(InvalidLaunchRequest):
+        await launch_execution_with_planning(harness, issue="not-a-jira-key")
+
+    assert provider.calls == []
+    assert harness.store.list_for_owner("alice") == []
+
+
+JIRA_TASK_TEXT = (
+    "Implement addition\n\n"
+    "Issue type: Task · Priority: Medium · Status: In Progress\n\n"
+    "## Description\nAdd + and = with operand state."
+)
+
+
+async def test_launch_uses_the_jira_ticket_text(tmp_path: Path) -> None:
+    details = FakeJiraIssueDetails()
+    harness = build_execution_harness(
+        tmp_path,
+        jira_issue_status=FakeJiraIssueStatus("In Progress"),
+        jira_issue_details=details,
+    )
+
+    record = await launch_execution_with_planning(harness)
+
+    assert record.jira_issue_summary == JIRA_TASK_TEXT
+    assert record.jira_issue_title == "Implement addition"
+    assert details.calls == [("alice", "ABC-1")]
+    assert harness.store.list_for_owner("alice") != []
+
+
+async def test_launch_ignores_the_request_summary_and_uses_the_jira_ticket(
+    tmp_path: Path,
+) -> None:
+    details = FakeJiraIssueDetails()
+    harness = build_execution_harness(
+        tmp_path,
+        jira_issue_status=FakeJiraIssueStatus("In Progress"),
+        jira_issue_details=details,
+    )
+
+    record = await launch_execution_with_planning(harness, summary="WRONG TICKET TEXT")
+
+    assert record.jira_issue_summary == JIRA_TASK_TEXT
+    assert details.calls == [("alice", "ABC-1")]
+
+
+async def test_launch_rejects_an_issue_with_no_summary_or_description(tmp_path: Path) -> None:
+    harness = build_execution_harness(
+        tmp_path,
+        jira_issue_status=FakeJiraIssueStatus("In Progress"),
+        jira_issue_details=FakeJiraIssueDetails(
+            summary=None,
+            description=None,
+            issue_type=None,
+            priority=None,
+            status=None,
+        ),
+    )
+
+    with pytest.raises(ExecutionServiceError) as excinfo:
+        await launch_execution_with_planning(harness)
+
+    assert excinfo.value.code == "jira_issue_text_unavailable"
+    assert excinfo.value.status_code == 422
+    assert harness.store.list_for_owner("alice") == []
+    assert harness.worker.current() is None
+
+
+async def test_launch_fails_closed_when_ticket_text_cannot_be_read(tmp_path: Path) -> None:
+    harness = build_execution_harness(
+        tmp_path,
+        jira_issue_status=FakeJiraIssueStatus("In Progress"),
+        jira_issue_details=FakeJiraIssueDetails(error=UpstreamError("MCP failed.")),
+    )
+
+    with pytest.raises(ExecutionServiceError) as excinfo:
+        await launch_execution_with_planning(harness)
+
+    assert excinfo.value.code == "jira_issue_text_unavailable"
+    assert excinfo.value.status_code == 503
+    assert harness.store.list_for_owner("alice") == []
+    assert harness.worker.current() is None
 
 
 def test_new_attempt_gets_new_id_and_fresh_workspace(tmp_path: Path) -> None:

@@ -32,6 +32,10 @@ change requirements or the plan.
 
 ## Quality expectations
 
+- You have a bounded tool loop. The specification and codebase map already
+  summarize the repository: do not re-read the same files. Begin writing the
+  required edits early (well before half the tool budget is used), then run the
+  test suite a small number of times.
 - Preserve established interfaces and compatibility unless change is required.
 - Handle invalid input, errors, resource lifecycle, and edge cases deliberately.
 - Avoid duplicated logic, unnecessary abstractions, hidden side effects, and
@@ -62,8 +66,12 @@ change requirements or the plan.
 - Inspect configuration with `inspect_configuration`. It returns parameter
   names, types, and whether values are present, never secret values.
 - When required values are missing, call `request_configuration` with the target
-  file, an existing template when the working file is absent, and the field
-  metadata. The call blocks until the user submits values; Runtime writes them.
+  configuration file, an existing template when the working file is absent, and
+  the field metadata. The call blocks until the user submits values; Runtime
+  writes them.
+- `request_configuration` accepts configuration files only (dotenv, properties,
+  JSON, YAML, TOML). Never point it at source, test, or executable files; use
+  `read_file`/`search_text` or `run_command` for those.
 - Never ask for, print, log, copy into a report, or write a secret value
   yourself. Do not read a secret-bearing file to obtain values.
 - If no working configuration file or template exists, report the missing

@@ -31,6 +31,8 @@ from code_factory.workspace.git import GitCliRunner
 from tests.fakes import (
     FakeCredentialProvider,
     FakeJiraAdapter,
+    FakeJiraIssueDetails,
+    FakeJiraIssueStatus,
     FakePlannerService,
     FakeReadiness,
     build_execution_harness,
@@ -277,6 +279,8 @@ async def test_api_launch_reaches_publication_and_monitor(tmp_path: Path) -> Non
         planner_service=FakePlannerService(),  # type: ignore[arg-type]
         agent_workflow=WritingWorkflow(),  # type: ignore[arg-type]
         publication=publication,
+        jira_issue_status=FakeJiraIssueStatus(),
+        jira_issue_details=FakeJiraIssueDetails(),
     )
     app.state.llm_readiness = FakeReadiness()
 

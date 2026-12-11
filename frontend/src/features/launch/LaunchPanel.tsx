@@ -12,6 +12,7 @@ import { describeError } from '../../api/client'
 import { Notice } from '../../components/Notice'
 import { StatusBadge } from '../../components/StatusBadge'
 import { formatDateTime, phaseLabel } from '../../format'
+import { parseRepositoryReference } from './repositoryReference'
 
 const ISSUE_KEY = /^[A-Z][A-Z0-9_]{0,63}-\d{1,9}$/
 const REPOSITORY_COMPONENT = /^[A-Za-z0-9._-]{1,100}$/
@@ -50,7 +51,6 @@ export function LaunchPanel({
   onSearchRepositories: (query: string) => Promise<RepositoryItem[]>
 }) {
   const [issueKey, setIssueKey] = useState('')
-  const [summary, setSummary] = useState('')
   const [owner, setOwner] = useState('')
   const [name, setName] = useState('')
   const [sourceBranch, setSourceBranch] = useState('')
@@ -62,6 +62,7 @@ export function LaunchPanel({
   const [repoError, setRepoError] = useState<string | null>(null)
   const [loadingRepos, setLoadingRepos] = useState(false)
   const [selectedRepository, setSelectedRepository] = useState<RepositoryItem | null>(null)
+  const [repositoryHint, setRepositoryHint] = useState<string | null>(null)
   const [localError, setLocalError] = useState<string | null>(null)
 
   const busyHere = worker?.status === 'busy' ? worker.execution : undefined
@@ -95,12 +96,6 @@ export function LaunchPanel({
     try {
       const result = await onLoadIssue(key)
       setIssue(result)
-      const summaryField = result.fields.find(
-        (field) => field.label.toLowerCase() === 'summary',
-      )
-      if (summaryField) {
-        setSummary(summaryField.value)
-      }
     } catch (error) {
       setIssue(null)
       setIssueError(describeError(error))
@@ -132,6 +127,19 @@ export function LaunchPanel({
     setSelectedRepository(repository)
   }
 
+  function applyRepositoryReference(raw: string): boolean {
+    const parsed = parseRepositoryReference(raw)
+    if (!parsed) {
+      return false
+    }
+    setOwner(parsed.owner)
+    setName(parsed.name)
+    setSelectedRepository(null)
+    setRepositoryHint(`Using ${parsed.owner}/${parsed.name} from the pasted link.`)
+    setLocalError(null)
+    return true
+  }
+
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     setLocalError(null)
@@ -140,16 +148,21 @@ export function LaunchPanel({
       setLocalError('Enter a Jira issue key such as ABC-123.')
       return
     }
-    if (!REPOSITORY_COMPONENT.test(owner.trim()) || !REPOSITORY_COMPONENT.test(name.trim())) {
-      setLocalError('Enter a GitHub repository owner and name (letters, digits, ".", "_" or "-").')
+    const reference = parseRepositoryReference(name) ?? parseRepositoryReference(owner)
+    const ownerValue = reference ? reference.owner : owner.trim()
+    const nameValue = reference ? reference.name : name.trim()
+    if (!REPOSITORY_COMPONENT.test(ownerValue) || !REPOSITORY_COMPONENT.test(nameValue)) {
+      setLocalError(
+        'Enter a GitHub repository owner and name, or paste a repository URL such as ' +
+          'https://github.com/owner/repo.',
+      )
       return
     }
     try {
       await onLaunch({
         jira_issue_key: key,
-        repository: { owner: owner.trim(), name: name.trim() },
+        repository: { owner: ownerValue, name: nameValue },
         source_branch: sourceBranch.trim() || null,
-        jira_issue_summary: summary.trim() || null,
       })
     } catch (error) {
       setLocalError(describeError(error))
@@ -204,16 +217,6 @@ export function LaunchPanel({
                 {loadingIssue ? 'Loading…' : 'Load Jira issue'}
               </button>
             </div>
-            <div className="field field-wide">
-              <label htmlFor="jira-summary">Issue summary (optional)</label>
-              <input
-                id="jira-summary"
-                value={summary}
-                onChange={(event) => setSummary(event.target.value)}
-                placeholder="Filled from Jira when the issue is loaded"
-                maxLength={500}
-              />
-            </div>
           </div>
 
           {issueError && <Notice kind="error">{issueError}</Notice>}
@@ -247,8 +250,21 @@ export function LaunchPanel({
               <input
                 id="repo-owner"
                 value={owner}
-                onChange={(event) => setOwner(event.target.value)}
-                placeholder="organisation"
+                onChange={(event) => {
+                  setOwner(event.target.value)
+                  setRepositoryHint(null)
+                }}
+                onPaste={(event) => {
+                  if (applyRepositoryReference(event.clipboardData.getData('text'))) {
+                    event.preventDefault()
+                  }
+                }}
+                onBlur={(event) => {
+                  if (event.target.value.includes('/')) {
+                    applyRepositoryReference(event.target.value)
+                  }
+                }}
+                placeholder="organisation or GitHub URL"
                 autoComplete="off"
                 spellCheck={false}
                 required
@@ -259,8 +275,21 @@ export function LaunchPanel({
               <input
                 id="repo-name"
                 value={name}
-                onChange={(event) => setName(event.target.value)}
-                placeholder="repository"
+                onChange={(event) => {
+                  setName(event.target.value)
+                  setRepositoryHint(null)
+                }}
+                onPaste={(event) => {
+                  if (applyRepositoryReference(event.clipboardData.getData('text'))) {
+                    event.preventDefault()
+                  }
+                }}
+                onBlur={(event) => {
+                  if (event.target.value.includes('/')) {
+                    applyRepositoryReference(event.target.value)
+                  }
+                }}
+                placeholder="repository or GitHub URL"
                 autoComplete="off"
                 spellCheck={false}
                 required
@@ -283,6 +312,11 @@ export function LaunchPanel({
             </div>
           </div>
 
+          {repositoryHint && (
+            <p className="hint" role="status">
+              {repositoryHint}
+            </p>
+          )}
           {repoError && <Notice kind="error">{repoError}</Notice>}
           {repositories.length > 0 && (
             <ul className="repo-list" aria-label="Repositories">
