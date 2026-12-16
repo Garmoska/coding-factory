@@ -374,21 +374,30 @@ class ExecutionManager:
             issue_title = (details.summary or "").strip() or None
             branch_summary = issue_title or task_text
         launch_task = asyncio.current_task()
-        if launch_task is not None:
-            launch_task.add_done_callback(self._finish_launch_task)
-        record = await asyncio.to_thread(
-            self.launch,
-            owner=owner,
-            jira_issue_key=jira_issue_key,
-            repository_owner=repository_owner,
-            repository_name=repository_name,
-            source_branch=source_branch,
-            jira_issue_summary=task_text,
-            jira_issue_title=issue_title,
-            branch_summary=branch_summary,
-            github_token=github_token,
-            _launch_task=launch_task,
-        )
+        try:
+            record = await asyncio.to_thread(
+                self.launch,
+                owner=owner,
+                jira_issue_key=jira_issue_key,
+                repository_owner=repository_owner,
+                repository_name=repository_name,
+                source_branch=source_branch,
+                jira_issue_summary=task_text,
+                jira_issue_title=issue_title,
+                branch_summary=branch_summary,
+                github_token=github_token,
+                _launch_task=launch_task,
+            )
+            return await self._continue_launch_with_planning(record, github_token)
+        finally:
+            if launch_task is not None:
+                self._finish_launch_task(launch_task)
+
+    async def _continue_launch_with_planning(
+        self,
+        record: ExecutionRecord,
+        github_token: str,
+    ) -> ExecutionRecord:
         execution_id = record.execution_id
         self._start_planning(execution_id)
         controller = self._controller_for(execution_id)

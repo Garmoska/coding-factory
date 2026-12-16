@@ -252,7 +252,6 @@ class ConfigurationService:
                 "context": {
                     "execution_id": execution_id,
                     "request_id": request.request_id,
-                    "target_file": target_relative,
                     "fields": len(fields),
                     "secret_bearing": classification.secret_bearing,
                 }
@@ -520,8 +519,7 @@ class ConfigurationService:
                     "context": {
                         "execution_id": execution_id,
                         "request_id": request_id,
-                        "target_file": target_relative,
-                        "parameters": list(request.applied_parameters),
+                        "parameter_count": len(request.applied_parameters),
                         "secret_bearing": classification.secret_bearing,
                         "excluded_from_git": excluded_from_git,
                     }
