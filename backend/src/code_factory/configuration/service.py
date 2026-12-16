@@ -246,17 +246,7 @@ class ConfigurationService:
                 ) from exc
 
         self._notify(request, requested=True)
-        logger.info(
-            "configuration_requested",
-            extra={
-                "context": {
-                    "execution_id": execution_id,
-                    "request_id": request.request_id,
-                    "fields": len(fields),
-                    "secret_bearing": classification.secret_bearing,
-                }
-            },
-        )
+        logger.info("configuration_requested", extra={"context": {}})
 
         deadline = loop.time() + self._timeout
         try:
@@ -513,18 +503,7 @@ class ConfigurationService:
             waiter.result = request
             self._wake(waiter)
             self._notify(request, requested=False)
-            logger.info(
-                "configuration_applied",
-                extra={
-                    "context": {
-                        "execution_id": execution_id,
-                        "request_id": request_id,
-                        "parameter_count": len(request.applied_parameters),
-                        "secret_bearing": classification.secret_bearing,
-                        "excluded_from_git": excluded_from_git,
-                    }
-                },
-            )
+            logger.info("configuration_applied", extra={"context": {}})
             return request
 
     # ---- lifecycle -----------------------------------------------------
