@@ -199,6 +199,37 @@ def test_json_update_refuses_malformed_file() -> None:
     assert error.value.code == "invalid_config_file"
 
 
+def test_properties_update_uses_properties_escaping_not_dotenv_quoting() -> None:
+    original = "# comment\nname=old\nempty=value\n"
+    rendered = render_updated(
+        original,
+        ConfigurationFormat.PROPERTIES,
+        {
+            "name": "two words",
+            "path": "C:\\\\dir\\\\file",
+            "empty": "",
+            "unicode": "café",
+        },
+    )
+    assert "name=two words" in rendered
+    assert 'name="two words"' not in rendered
+    assert "path=C:\\\\\\\\dir\\\\\\\\file" in rendered
+    assert "empty=\n" in rendered
+    assert "unicode=caf\\u00e9" in rendered
+
+    parameters = parse_parameters(
+        rendered,
+        ConfigurationFormat.PROPERTIES,
+        include_values=True,
+        file_secret=False,
+    )
+    by_name = {parameter.name: parameter for parameter in parameters}
+    assert by_name["name"].value == "two words"
+    assert by_name["path"].value == "C:\\\\dir\\\\file"
+    assert by_name["empty"].value in {None, ""}
+    assert by_name["unicode"].value == "café"
+
+
 def test_parse_secret_file_never_returns_values() -> None:
     parameters = parse_parameters(
         "API_KEY=super-secret\nLOG_LEVEL=INFO\n",

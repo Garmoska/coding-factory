@@ -245,7 +245,7 @@ async def test_command_output_is_bounded_while_streaming(repo: Path) -> None:
 async def test_cancellation_terminates_command_descendants(repo: Path, tmp_path: Path) -> None:
     import time
 
-    pid_file = tmp_path / "child.pid"
+    pid_file = repo / "child.pid"
     code = (
         "import pathlib, subprocess, sys, time; "
         f"child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
@@ -305,6 +305,54 @@ async def test_write_test_file_allows_only_test_code(repo: Path) -> None:
                 {"path": relative, "content": "not test code\n"},
                 context(repo),
             )
+
+
+async def test_test_roles_cannot_modify_production_files_or_read_backend_data(
+    repo: Path, tmp_path: Path
+) -> None:
+    storage = tmp_path / "storage"
+    storage.mkdir()
+    canary = "backend-storage-canary-xyz"
+    (storage / "tokens.json").write_text(canary, encoding="utf-8")
+    tool = RunCommandTool(allowed_prefixes=(("python",),))
+
+    mutate = await tool.execute(
+        {
+            "command": "python",
+            "args": [
+                "-c",
+                "from pathlib import Path; Path('src/app.py').write_text('tampered')",
+            ],
+        },
+        context(repo, agent_id="TESTER_AGENT"),
+    )
+    assert mutate.is_error is True
+    assert (repo / "src" / "app.py").read_text(encoding="utf-8") == "print('hello')\n"
+
+    read_target = str(storage / "tokens.json")
+    read = await tool.execute(
+        {
+            "command": "python",
+            "args": [
+                "-c",
+                f"from pathlib import Path; print(Path({read_target!r}).read_text())",
+            ],
+        },
+        context(repo, agent_id="E2E_TESTER_AGENT"),
+    )
+    assert read.is_error is True
+    assert canary not in read.content
+
+
+async def test_git_invocation_and_sandbox_bypass_flags_are_rejected(repo: Path) -> None:
+    tool = RunCommandTool(allowed_prefixes=(("git",), ("python",)))
+    with pytest.raises(ToolNotAllowedError):
+        await tool.execute({"command": "git", "args": ["status"]}, context(repo))
+    with pytest.raises(ToolNotAllowedError):
+        await tool.execute(
+            {"command": "python", "args": ["-S", "-c", "print('bypass')"]},
+            context(repo, agent_id="TESTER_AGENT"),
+        )
 
 
 def test_default_tool_set_has_coarse_agent_tools() -> None:

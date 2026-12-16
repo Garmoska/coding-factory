@@ -37,6 +37,14 @@ def test_corrupt_json_raises(tmp_path: Path) -> None:
         store.read_json("broken")
 
 
+def test_invalid_utf8_is_reported_as_corruption(tmp_path: Path) -> None:
+    store = JsonFileStorage(tmp_path)
+    (tmp_path / "invalid.json").write_bytes(b"\xff\xfe\x00")
+
+    with pytest.raises(StorageCorruptionError):
+        store.read_json("invalid")
+
+
 @pytest.mark.parametrize("key", ["../escape", "nested/../../escape"])
 def test_path_traversal_is_rejected(tmp_path: Path, key: str) -> None:
     store = JsonFileStorage(tmp_path / "root")

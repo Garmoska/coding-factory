@@ -90,3 +90,22 @@ def test_basic_authorization_and_quoted_json_secrets_are_redacted() -> None:
         "password": REDACTED,
         "enabled": True,
     }
+
+
+def test_short_spaced_escaped_and_quoted_authorization_values_are_redacted() -> None:
+    redactor = SecretRedactor()
+    cases = [
+        ('{"password": "q"}', '"q"', "password"),
+        ('{"password": "two words"}', "two words", "password"),
+        (r'{"password": "escaped \\"quote\\" tail"}', "escaped", "password"),
+        ("password = 'x'", "'x'", "password"),
+        ('{"Authorization": "Basic dXNlcjpzeW50aGV0aWMtc2VjcmV0"}', "dXNlcjp", "Authorization"),
+        ("'Authorization': 'Bearer short'", "short", "Authorization"),
+    ]
+    for text, forbidden, _key in cases:
+        redacted = redactor.redact_text(text)
+        assert forbidden not in redacted, redacted
+    parsed = json.loads(
+        redactor.redact_text('{"Authorization": "Basic dXNlcjpzeW50aGV0aWMtc2VjcmV0"}')
+    )
+    assert parsed == {"Authorization": REDACTED}

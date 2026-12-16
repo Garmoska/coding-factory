@@ -11,6 +11,7 @@ from code_factory.core.config import Settings
 from code_factory.integrations.errors import (
     IntegrationNotConfigured,
     IntegrationReauthenticationRequired,
+    IntegrationUnavailable,
 )
 from code_factory.integrations.github.adapter import GitHubMcpAdapter
 from code_factory.integrations.github.oauth import GitHubUser
@@ -301,3 +302,36 @@ async def test_expired_token_with_failed_refresh_requires_reauth(tmp_path: Path)
     with pytest.raises(IntegrationReauthenticationRequired):
         await adapter.list_repositories("alice")
     assert store.get("github", "alice") is None
+
+
+class RetryableOAuth(DummyOAuth):
+    async def refresh(self, tokens: OAuthTokens) -> OAuthTokens:
+        raise IntegrationUnavailable("temporary outage")
+
+
+async def test_expired_token_preserves_bundle_after_retryable_refresh_failure(
+    tmp_path: Path,
+) -> None:
+    storage = JsonFileStorage(tmp_path / "storage")
+    store = EncryptedTokenStore(storage, TokenCipher(TokenCipher.generate_key()))
+    store.set(
+        "github",
+        "alice",
+        OAuthTokens(
+            access_token="expired",
+            refresh_token="refresh",
+            expires_at=datetime.now(UTC) - timedelta(minutes=1),
+        ),
+    )
+    adapter = GitHubMcpAdapter(
+        settings(),
+        RetryableOAuth(),  # type: ignore[arg-type]
+        store,
+        FakeMcpFactory(FakeMcpClient([], {})),
+    )
+
+    with pytest.raises(IntegrationUnavailable):
+        await adapter.list_repositories("alice")
+    stored = store.get("github", "alice")
+    assert stored is not None
+    assert stored.refresh_token == "refresh"

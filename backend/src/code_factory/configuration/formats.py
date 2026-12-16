@@ -24,6 +24,10 @@ _DOTENV_LINE = re.compile(
     r"^(?P<prefix>\s*(?:export\s+)?)(?P<key>[A-Za-z_][A-Za-z0-9_.-]*)"
     r"(?P<sep>\s*=\s*)(?P<value>.*)$"
 )
+_PROPERTIES_LINE = re.compile(
+    r"^(?P<prefix>\s*)(?P<key>[A-Za-z_][A-Za-z0-9_.-]*)"
+    r"(?P<sep>\s*[:=]\s*|\s+)(?P<value>.*)$"
+)
 _TOML_LINE = re.compile(r"^(?P<prefix>\s*)(?P<key>[A-Za-z0-9_-]+)(?P<sep>\s*=\s*)(?P<value>.*)$")
 _TOML_TABLE = re.compile(r"^\s*\[")
 
@@ -161,6 +165,99 @@ def _parse_dotenv(text: str) -> list[tuple[str, Any]]:
     return entries
 
 
+def _properties_logical_lines(text: str) -> list[str]:
+    """Join Java-properties line continuations into logical lines."""
+    logical: list[str] = []
+    buffer = ""
+    continuing = False
+    for physical in text.splitlines():
+        line = physical.lstrip(" \t\f") if continuing else physical
+        trailing = len(line) - len(line.rstrip("\\"))
+        if trailing % 2 == 1:
+            buffer += line[:-1]
+            continuing = True
+            continue
+        logical.append(buffer + line)
+        buffer = ""
+        continuing = False
+    if continuing:
+        logical.append(buffer)
+    return logical
+
+
+def _properties_unescape(text: str) -> str:
+    result: list[str] = []
+    index = 0
+    while index < len(text):
+        character = text[index]
+        if character != "\\":
+            result.append(character)
+            index += 1
+            continue
+        index += 1
+        if index >= len(text):
+            break
+        escaped = text[index]
+        mappings = {"t": "\t", "n": "\n", "r": "\r", "f": "\f"}
+        if escaped in mappings:
+            result.append(mappings[escaped])
+            index += 1
+        elif escaped == "u" and index + 4 < len(text):
+            digits = text[index + 1 : index + 5]
+            try:
+                result.append(chr(int(digits, 16)))
+            except ValueError:
+                result.append("u")
+                index += 1
+            else:
+                index += 5
+        else:
+            result.append(escaped)
+            index += 1
+    return "".join(result)
+
+
+def _parse_properties_line(line: str) -> tuple[str, str] | None:
+    stripped = line.lstrip(" \t\f")
+    if not stripped or stripped[0] in {"#", "!"}:
+        return None
+    key_chars: list[str] = []
+    index = 0
+    length = len(stripped)
+    while index < length:
+        character = stripped[index]
+        if character == "\\":
+            key_chars.append(character)
+            if index + 1 < length:
+                key_chars.append(stripped[index + 1])
+                index += 2
+            else:
+                index += 1
+            continue
+        if character in "=: \t\f":
+            break
+        key_chars.append(character)
+        index += 1
+    while index < length and stripped[index] in " \t\f":
+        index += 1
+    if index < length and stripped[index] in {"=", ":"}:
+        index += 1
+        while index < length and stripped[index] in " \t\f":
+            index += 1
+    key = _properties_unescape("".join(key_chars))
+    value = _properties_unescape(stripped[index:])
+    return key, value
+
+
+def _parse_properties(text: str) -> list[tuple[str, Any]]:
+    entries: list[tuple[str, Any]] = []
+    for line in _properties_logical_lines(text):
+        parsed = _parse_properties_line(line)
+        if parsed is not None:
+            entries.append(parsed)
+    return entries
+
+
 def parse_parameters(
     text: str,
     fmt: ConfigurationFormat,
@@ -170,8 +267,10 @@ def parse_parameters(
 ) -> list[ScalarParameter]:
     """Return top-level parameter metadata; secret values are always omitted."""
     entries: list[tuple[str, Any]]
-    if fmt in {ConfigurationFormat.DOTENV, ConfigurationFormat.PROPERTIES}:
+    if fmt is ConfigurationFormat.DOTENV:
         entries = _parse_dotenv(text)
+    elif fmt is ConfigurationFormat.PROPERTIES:
+        entries = _parse_properties(text)
     else:
         entries = list(_parse_mapping(text, fmt).items())
 
@@ -211,8 +310,10 @@ def parse_parameters(
 
 def existing_keys(text: str, fmt: ConfigurationFormat) -> set[str]:
     """Return all top-level keys, including non-scalar and non-editable ones."""
-    if fmt in {ConfigurationFormat.DOTENV, ConfigurationFormat.PROPERTIES}:
+    if fmt is ConfigurationFormat.DOTENV:
         return {name for name, _ in _parse_dotenv(text)}
+    if fmt is ConfigurationFormat.PROPERTIES:
+        return {name for name, _ in _parse_properties(text)}
     return set(_parse_mapping(text, fmt))
 
 
@@ -235,6 +336,48 @@ def _format_dotenv_value(value: Any) -> str:
     ):
         return json.dumps(text)
     return text
+
+
+def _format_properties_value(value: Any) -> str:
+    if isinstance(value, bool):
+        text = "true" if value else "false"
+    elif isinstance(value, int):
+        text = str(value)
+    else:
+        text = str(value)
+    if "\x00" in text or "\n" in text or "\r" in text:
+        raise ConfigFormatError(
+            "Configuration values may not contain control characters.",
+            code="invalid_config_value",
+        )
+    if text == "":
+        return ""
+    result: list[str] = []
+    leading = True
+    for character in text:
+        if leading and character in " \t\f":
+            escaped = {" ": "\\ ", "\t": "\\t", "\f": "\\f"}[character]
+            result.append(escaped)
+            continue
+        leading = False
+        if character == "\\":
+            result.append("\\\\")
+        elif character == "\t":
+            result.append("\\t")
+        elif character == "\f":
+            result.append("\\f")
+        elif ord(character) < 0x20 or ord(character) > 0x7E:
+            codepoint = ord(character)
+            if codepoint <= 0xFFFF:
+                result.append(f"\\u{codepoint:04x}")
+            else:
+                offset = codepoint - 0x10000
+                high = 0xD800 + (offset >> 10)
+                low = 0xDC00 + (offset & 0x3FF)
+                result.append(f"\\u{high:04x}\\u{low:04x}")
+        else:
+            result.append(character)
+    return "".join(result)
 
 
 def _format_toml_value(value: Any) -> str:
@@ -315,12 +458,19 @@ def render_updated(
     values: dict[str, Any],
 ) -> str:
     """Render a complete file with ``values`` applied to top-level keys."""
-    if fmt in {ConfigurationFormat.DOTENV, ConfigurationFormat.PROPERTIES}:
+    if fmt is ConfigurationFormat.DOTENV:
         return _replace_key_values(
             text or "",
             values,
             line_pattern=_DOTENV_LINE,
             formatter=_format_dotenv_value,
+        )
+    if fmt is ConfigurationFormat.PROPERTIES:
+        return _replace_key_values(
+            text or "",
+            values,
+            line_pattern=_PROPERTIES_LINE,
+            formatter=_format_properties_value,
         )
     if fmt is ConfigurationFormat.TOML:
         # Validate the whole document first so a malformed file is never

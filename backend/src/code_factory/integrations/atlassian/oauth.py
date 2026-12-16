@@ -294,6 +294,14 @@ class AtlassianOAuthService:
         except httpx.HTTPError as exc:
             raise IntegrationUnavailable("Could not reach Atlassian token endpoint.") from exc
         if response.status_code // 100 != 2:
+            error_value = self._error_value(response)
+            if data.get("grant_type") == "refresh_token" and error_value in {
+                "invalid_grant",
+                "invalid_token",
+            }:
+                raise IntegrationReauthenticationRequired(
+                    "The Atlassian refresh token is invalid or revoked; reconnect to Atlassian."
+                )
             raise UpstreamError(
                 f"Atlassian token request failed: HTTP {response.status_code}"
                 + self._error_code(response)
@@ -304,6 +312,16 @@ class AtlassianOAuthService:
             raise UpstreamError("Atlassian token response was not valid JSON.") from exc
         if not isinstance(body, dict):
             raise UpstreamError("Atlassian token response was not a JSON object.")
+        if body.get("error"):
+            error_value = body.get("error")
+            if data.get("grant_type") == "refresh_token" and error_value in {
+                "invalid_grant",
+                "invalid_token",
+            }:
+                raise IntegrationReauthenticationRequired(
+                    "The Atlassian refresh token is invalid or revoked; reconnect to Atlassian."
+                )
+            raise UpstreamError(f"Atlassian rejected the token request ({error_value})")
         access_token = body.get("access_token")
         if not isinstance(access_token, str) or not access_token:
             raise UpstreamError("Atlassian token response contained no access token.")
@@ -323,6 +341,16 @@ class AtlassianOAuthService:
             scope=scope if isinstance(scope, str) else self._settings.atlassian_scopes,
             token_type=str(body.get("token_type") or "Bearer"),
         )
+
+    def _error_value(self, response: httpx.Response) -> str | None:
+        try:
+            body = response.json()
+        except ValueError:
+            return None
+        if not isinstance(body, dict):
+            return None
+        error = body.get("error")
+        return error if isinstance(error, str) and error else None
 
     def _error_code(self, response: httpx.Response) -> str:
         """Return only the OAuth error code, never tokens or raw bodies."""

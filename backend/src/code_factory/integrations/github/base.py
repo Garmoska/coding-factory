@@ -81,16 +81,17 @@ class GitHubAdapterBase:
         if not tokens.is_expired():
             return tokens.access_token
         if not tokens.refresh_token:
-            self._tokens.delete(self.provider, user_key)
             raise IntegrationReauthenticationRequired(
                 "The GitHub token expired; reconnect to GitHub."
             )
         try:
             refreshed = await self._oauth.refresh(tokens)
-        except IntegrationError as exc:
+        except IntegrationReauthenticationRequired:
             self._tokens.delete(self.provider, user_key)
-            raise IntegrationReauthenticationRequired(
-                "GitHub token refresh failed; reconnect to GitHub."
+            raise
+        except IntegrationError as exc:
+            raise IntegrationUnavailable(
+                "GitHub token refresh failed temporarily; try again later."
             ) from exc
         self._tokens.set(self.provider, user_key, refreshed)
         return refreshed.access_token

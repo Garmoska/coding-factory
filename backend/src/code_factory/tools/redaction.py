@@ -15,14 +15,50 @@ SENSITIVE_KEY_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
-_AUTH_VALUE_PATTERN = re.compile(r"(?i)\b(authorization\s*[:=]\s*)(?:(?:bearer|basic)\s+)?[^\s,;]+")
+_AUTH_VALUE_PATTERN = re.compile(
+    r"""(?ix)
+    (?P<prefix>(?:["']authorization["']|\bauthorization\b)\s*[:=]\s*)
+    (?:
+        "(?P<double>(?:\\.|[^"\\])*)"
+        |'(?P<single>(?:\\.|[^'\\])*)'
+        |(?P<bare>(?:(?:bearer|basic)\s+)?[^\s,;]+)
+    )
+    """
+)
 _ASSIGNMENT_PATTERN = re.compile(
-    r"(?i)([\"']?)(\b(?:"
-    r"api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|"
-    r"password|passwd|secret|private[_-]?key)\b)"
-    r"\1(\s*[:=]\s*)(['\"]?)([^\s'\"]{4,})\4"
+    r"""(?ix)
+    (?P<keyquote>["']?)
+    (?P<key>\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|
+        password|passwd|secret|private[_-]?key|credential)\b)
+    (?P=keyquote)
+    (?P<sep>\s*[:=]\s*)
+    (?:
+        "(?P<double>(?:\\.|[^"\\])*)"
+        |'(?P<single>(?:\\.|[^'\\])*)'
+        |(?P<bare>[^\s'";,}]+)
+    )
+    """
 )
 _BEARER_PATTERN = re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{8,}")
+
+
+def _redact_auth(match: re.Match[str]) -> str:
+    prefix = match.group("prefix")
+    if match.group("double") is not None:
+        return f'{prefix}"{REDACTED}"'
+    if match.group("single") is not None:
+        return f"{prefix}'{REDACTED}'"
+    return prefix + REDACTED
+
+
+def _redact_assignment(match: re.Match[str]) -> str:
+    quote = match.group("keyquote")
+    prefix = f"{quote}{match.group('key')}{quote}{match.group('sep')}"
+    if match.group("double") is not None:
+        return f'{prefix}"{REDACTED}"'
+    if match.group("single") is not None:
+        return f"{prefix}'{REDACTED}'"
+    return prefix + REDACTED
 
 
 class SecretRedactor:
@@ -82,7 +118,7 @@ class SecretRedactor:
             secrets = self._secrets
         for secret in secrets:
             result = result.replace(secret, REDACTED)
-        result = _AUTH_VALUE_PATTERN.sub(r"\1" + REDACTED, result)
-        result = _ASSIGNMENT_PATTERN.sub(r"\1\2\1\3\4" + REDACTED + r"\4", result)
+        result = _AUTH_VALUE_PATTERN.sub(_redact_auth, result)
+        result = _ASSIGNMENT_PATTERN.sub(_redact_assignment, result)
         result = _BEARER_PATTERN.sub("Bearer " + REDACTED, result)
         return result

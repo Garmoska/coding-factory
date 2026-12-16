@@ -47,6 +47,7 @@ class Session:
     expires_at: datetime
     csrf_token: str
     pending: dict[str, Any] = field(default_factory=dict)
+    oauth_completed: dict[str, str] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -58,10 +59,12 @@ class Session:
             "expires_at": _as_iso(self.expires_at),
             "csrf_token": self.csrf_token,
             "pending": self.pending,
+            "oauth_completed": self.oauth_completed,
         }
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> Session:
+        completed = raw.get("oauth_completed")
         return cls(
             user_key=str(raw["user_key"]),
             display_name=raw.get("display_name"),
@@ -71,6 +74,10 @@ class Session:
             expires_at=_parse_iso(raw["expires_at"]),
             csrf_token=str(raw["csrf_token"]),
             pending=dict(raw.get("pending") or {}),
+            oauth_completed={
+                str(provider): str(attempt)
+                for provider, attempt in (completed.items() if isinstance(completed, dict) else ())
+            },
         )
 
 
@@ -195,3 +202,26 @@ class SessionStore:
             pending = session.pending.pop(provider, None)
             self._save(session_id, session)
             return pending
+
+    def mark_oauth_completed(self, session_id: str, provider: str, attempt: str) -> bool:
+        """Record that the OAuth attempt identified by its state completed."""
+        if not attempt:
+            return False
+        with self._locked(session_id):
+            session = self._get_locked(session_id)
+            if session is None:
+                return False
+            session.oauth_completed[provider] = attempt
+            self._save(session_id, session)
+            return True
+
+    def oauth_attempt_completed(self, session_id: str, provider: str, attempt: str) -> bool:
+        """Return whether the specific OAuth attempt completed for this session."""
+        if not attempt:
+            return False
+        with self._locked(session_id):
+            session = self._get_locked(session_id)
+            if session is None:
+                return False
+            completed = session.oauth_completed.get(provider)
+            return bool(completed and secrets.compare_digest(completed, attempt))

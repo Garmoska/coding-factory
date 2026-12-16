@@ -46,6 +46,8 @@ class JsonFileStorage(StorageBackend):
             raw = path.read_text(encoding="utf-8")
         except FileNotFoundError as exc:
             raise StorageNotFoundError(f"No value stored for key {key!r}.") from exc
+        except UnicodeDecodeError as exc:
+            raise StorageCorruptionError(f"Value for key {key!r} is not valid UTF-8.") from exc
 
         try:
             return json.loads(raw)

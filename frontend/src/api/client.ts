@@ -392,10 +392,12 @@ export interface RepositoryListResponse {
 export interface IntegrationStatusResponse {
   provider: string
   status: string
+  attempt_completed?: boolean
 }
 
 export interface ConnectResponse {
   authorization_url: string
+  attempt: string
 }
 
 export interface WorkerExecution {
@@ -682,9 +684,13 @@ export class ApiClient {
 
   // ---- integrations ---------------------------------------------------
 
-  async atlassianStatus(signal?: AbortSignal): Promise<IntegrationStatusResponse> {
+  async atlassianStatus(
+    signal?: AbortSignal,
+    attempt?: string,
+  ): Promise<IntegrationStatusResponse> {
+    const suffix = attempt ? `?attempt=${encodeURIComponent(attempt)}` : ''
     return this.request<IntegrationStatusResponse>(
-      '/api/integrations/atlassian/status',
+      `/api/integrations/atlassian/status${suffix}`,
       {},
       [],
       signal,
@@ -712,9 +718,13 @@ export class ApiClient {
     )
   }
 
-  async githubStatus(signal?: AbortSignal): Promise<IntegrationStatusResponse> {
+  async githubStatus(
+    signal?: AbortSignal,
+    attempt?: string,
+  ): Promise<IntegrationStatusResponse> {
+    const suffix = attempt ? `?attempt=${encodeURIComponent(attempt)}` : ''
     return this.request<IntegrationStatusResponse>(
-      '/api/integrations/github/status',
+      `/api/integrations/github/status${suffix}`,
       {},
       [],
       signal,

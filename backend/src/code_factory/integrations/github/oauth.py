@@ -197,6 +197,14 @@ class GitHubOAuthService:
         except httpx.HTTPError as exc:
             raise IntegrationUnavailable("Could not reach the GitHub token endpoint.") from exc
         if response.status_code // 100 != 2:
+            error_value = self._error_value(response)
+            if data.get("grant_type") == "refresh_token" and error_value in {
+                "invalid_grant",
+                "bad_refresh_token",
+            }:
+                raise IntegrationReauthenticationRequired(
+                    "The GitHub refresh token is invalid or revoked; reconnect to GitHub."
+                )
             raise UpstreamError(
                 f"GitHub token request failed: HTTP {response.status_code}"
                 + self._error_code(response)
@@ -208,6 +216,14 @@ class GitHubOAuthService:
         if not isinstance(body, dict):
             raise UpstreamError("GitHub token response was not a JSON object.")
         if body.get("error"):
+            error_value = body.get("error")
+            if data.get("grant_type") == "refresh_token" and error_value in {
+                "invalid_grant",
+                "bad_refresh_token",
+            }:
+                raise IntegrationReauthenticationRequired(
+                    "The GitHub refresh token is invalid or revoked; reconnect to GitHub."
+                )
             description = body.get("error_description")
             message = f"GitHub rejected the token request ({body['error']})"
             if isinstance(description, str) and description:
@@ -236,15 +252,19 @@ class GitHubOAuthService:
             token_type=str(body.get("token_type") or "bearer"),
         )
 
-    def _error_code(self, response: httpx.Response) -> str:
+    def _error_value(self, response: httpx.Response) -> str | None:
         try:
             body = response.json()
         except ValueError:
-            return ""
+            return None
         if not isinstance(body, dict):
-            return ""
+            return None
         error = body.get("error")
-        return f" ({error})" if isinstance(error, str) and error else ""
+        return error if isinstance(error, str) and error else None
+
+    def _error_code(self, response: httpx.Response) -> str:
+        error = self._error_value(response)
+        return f" ({error})" if error else ""
 
     @staticmethod
     def _form(params: dict[str, str]) -> str:

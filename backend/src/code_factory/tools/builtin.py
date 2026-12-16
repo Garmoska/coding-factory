@@ -34,6 +34,7 @@ from .base import (
     ToolSpec,
     ToolTimeoutError,
 )
+from .sandbox import CommandSandbox, prepare_command_sandbox
 
 IGNORED_DIRECTORIES = frozenset(
     {
@@ -446,6 +447,7 @@ class RunCommandTool:
             for prefix in self._allowed_prefixes
         ):
             raise ToolNotAllowedError("The command is not in the approved allowlist.")
+        self._validate_sandbox_arguments(command, args)
         environment = _command_environment()
         # Resolve with the same PATH the child receives. The server may have
         # been launched through a Windows Store alias without its virtualenv on
@@ -455,6 +457,10 @@ class RunCommandTool:
             raise ToolExecutionError("The command executable was not found.")
         if Path(executable).suffix.lower() in {".cmd", ".bat", ".ps1"}:
             raise ToolNotAllowedError("Script launchers are not supported by the command tool.")
+        if Path(executable).name.casefold() in {"git", "git.exe"}:
+            raise ToolNotAllowedError(
+                "Git CLI is a Runtime System Operation, not an agent command."
+            )
         requested = arguments.get("timeout_seconds")
         effective_timeout = min(
             float(requested) if requested is not None else self._timeout,
@@ -478,6 +484,28 @@ class RunCommandTool:
             effective_timeout,
         )
 
+    @staticmethod
+    def _validate_sandbox_arguments(command: str, args: list[str]) -> None:
+        name = Path(command).name.casefold()
+        if name in {"git", "git.exe", "git.cmd", "git.bat", "git.ps1"}:
+            raise ToolNotAllowedError(
+                "Git CLI is a Runtime System Operation, not an agent command."
+            )
+        for argument in args:
+            if argument in {"-S", "-I", "-E"}:
+                raise ToolNotAllowedError(
+                    "Interpreter flags that disable the command sandbox are not allowed."
+                )
+            if (
+                name.startswith("python")
+                and argument.startswith("-")
+                and not argument.startswith("--")
+            ):
+                if set(argument[1:]) & {"S", "I", "E"}:
+                    raise ToolNotAllowedError(
+                        "Interpreter flags that disable the command sandbox are not allowed."
+                    )
+
     def _execute(
         self,
         command: str,
@@ -487,14 +515,40 @@ class RunCommandTool:
         context: ToolContext,
         timeout_seconds: float,
     ) -> ToolResult:
+        sandbox = prepare_command_sandbox(
+            workspace_path=context.workspace_path,
+            agent_id=context.agent_id,
+            environment=environment,
+        )
+        try:
+            return self._execute_in_sandbox(
+                command,
+                executable,
+                args,
+                sandbox,
+                context,
+                timeout_seconds,
+            )
+        finally:
+            sandbox.cleanup()
+
+    def _execute_in_sandbox(
+        self,
+        command: str,
+        executable: str,
+        args: list[str],
+        sandbox: CommandSandbox,
+        context: ToolContext,
+        timeout_seconds: float,
+    ) -> ToolResult:
         creation_flags = (
             getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) if sys.platform == "win32" else 0
         )
         try:
             process = subprocess.Popen(
                 [executable, *args],
-                cwd=str(context.workspace_path),
-                env=environment,
+                cwd=str(sandbox.workspace),
+                env=sandbox.environment,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,

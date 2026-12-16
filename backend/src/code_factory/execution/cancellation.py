@@ -87,20 +87,21 @@ def terminate_process_tree(
         except OSError:
             pass
     elif sys.platform == "win32":
-        system_root = os.environ.get("SystemRoot", r"C:\Windows")
-        taskkill = os.path.join(system_root, "System32", "taskkill.exe")
-        try:
-            subprocess.run(
-                [taskkill, "/PID", str(process.pid), "/T", "/F"],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                check=False,
-                timeout=max(timeout_seconds, 0.1),
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-        except (OSError, subprocess.TimeoutExpired):
-            pass
+        if process_id is not None:
+            system_root = os.environ.get("SystemRoot", r"C:\Windows")
+            taskkill = os.path.join(system_root, "System32", "taskkill.exe")
+            try:
+                subprocess.run(
+                    [taskkill, "/PID", str(process_id), "/T", "/F"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                    timeout=max(timeout_seconds, 0.1),
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                pass
         if process.poll() is None:
             try:
                 process.kill()

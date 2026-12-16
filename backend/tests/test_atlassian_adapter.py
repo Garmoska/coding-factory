@@ -12,6 +12,7 @@ from code_factory.integrations.atlassian.adapter import AtlassianJiraAdapter
 from code_factory.integrations.errors import (
     IntegrationNotConnected,
     IntegrationReauthenticationRequired,
+    IntegrationUnavailable,
     UnsupportedIntegrationOperation,
     UpstreamError,
 )
@@ -375,6 +376,39 @@ async def test_expired_token_with_failed_refresh_requires_reauth(tmp_path: Path)
     with pytest.raises(IntegrationReauthenticationRequired):
         await adapter.find_issue("alice", "PROJ-1")
     assert store.get("atlassian", "alice") is None
+
+
+class RetryableOAuth(DummyOAuth):
+    async def refresh(self, tokens: OAuthTokens) -> OAuthTokens:
+        raise IntegrationUnavailable("temporary outage")
+
+
+async def test_expired_token_preserves_bundle_after_retryable_refresh_failure(
+    tmp_path: Path,
+) -> None:
+    storage = JsonFileStorage(tmp_path / "storage")
+    store = EncryptedTokenStore(storage, TokenCipher(TokenCipher.generate_key()))
+    store.set(
+        "atlassian",
+        "alice",
+        OAuthTokens(
+            access_token="expired",
+            refresh_token="refresh",
+            expires_at=datetime.now(UTC) - timedelta(minutes=1),
+        ),
+    )
+    adapter = AtlassianJiraAdapter(
+        Settings(_env_file=None, app_env="test"),
+        RetryableOAuth(),  # type: ignore[arg-type]
+        store,
+        FakeMcpFactory(FakeMcpClient([], {})),
+    )
+
+    with pytest.raises(IntegrationUnavailable):
+        await adapter.find_issue("alice", "PROJ-1")
+    stored = store.get("atlassian", "alice")
+    assert stored is not None
+    assert stored.refresh_token == "refresh"
 
 
 async def test_expired_token_refreshes_and_uses_new_token(tmp_path: Path) -> None:

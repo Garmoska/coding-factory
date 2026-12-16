@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any, Protocol
 
 from ...core.config import Settings
@@ -20,6 +22,25 @@ logger = logging.getLogger(__name__)
 _READINESS_KEY = "system/llm_readiness"
 
 
+def llm_configuration_identity(settings: Settings) -> str:
+    """Fingerprint the non-secret LLM configuration without persisting credentials."""
+    api_key = settings.llm_api_key.get_secret_value() if settings.llm_api_key else None
+    payload = {
+        "base_url": settings.llm_base_url,
+        "chat_path": settings.llm_chat_path,
+        "model": settings.llm_model,
+        "auth_header": settings.llm_auth_header,
+        "auth_scheme": settings.llm_auth_scheme,
+        "verify_tls": settings.llm_verify_tls,
+        "ca_bundle": settings.llm_ca_bundle,
+        "api_key_sha256": (
+            hashlib.sha256(api_key.encode("utf-8")).hexdigest() if api_key else None
+        ),
+    }
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
 @dataclass(frozen=True)
 class LlmReadinessState:
     status: str
@@ -27,6 +48,7 @@ class LlmReadinessState:
     checks: dict[str, dict[str, str | None]] = field(default_factory=dict)
     model: str | None = None
     checked_at: str | None = None
+    configuration_id: str | None = None
 
     @property
     def available(self) -> bool:
@@ -40,6 +62,7 @@ class LlmReadinessState:
             "checks": self.checks,
             "model": self.model,
             "checked_at": self.checked_at,
+            "configuration_id": self.configuration_id,
         }
 
     @classmethod
@@ -61,10 +84,18 @@ class LlmReadinessState:
             checks=checks,
             model=str(raw["model"]) if raw.get("model") is not None else None,
             checked_at=(str(raw["checked_at"]) if raw.get("checked_at") is not None else None),
+            configuration_id=(
+                str(raw["configuration_id"]) if raw.get("configuration_id") is not None else None
+            ),
         )
 
     @classmethod
-    def from_report(cls, report: CapabilityReport) -> LlmReadinessState:
+    def from_report(
+        cls,
+        report: CapabilityReport,
+        *,
+        configuration_id: str | None = None,
+    ) -> LlmReadinessState:
         return cls(
             status=report.status,
             reason=report.reason,
@@ -74,6 +105,7 @@ class LlmReadinessState:
             },
             model=report.model,
             checked_at=report.checked_at,
+            configuration_id=configuration_id,
         )
 
 
@@ -123,6 +155,7 @@ class LlmReadinessService:
         self._refresh_seconds = refresh_seconds or settings.llm_readiness_refresh_seconds
         self._now = now
         self._sleep = sleep
+        self._configuration_id = llm_configuration_identity(settings)
         self._state = self._default_state()
         self._lock = asyncio.Lock()
         self._task: asyncio.Task[None] | None = None
@@ -156,6 +189,7 @@ class LlmReadinessService:
                 reason="The LLM endpoint/model is not configured.",
                 model=self._settings.llm_model or None,
                 checked_at=as_iso(self._now()),
+                configuration_id=self._configuration_id,
             )
             return self._state
         if not self._enabled:
@@ -165,11 +199,42 @@ class LlmReadinessService:
         raw = self._store.load()
         if raw is not None:
             try:
-                self._state = LlmReadinessState.from_dict(raw)
+                persisted = LlmReadinessState.from_dict(raw)
             except (TypeError, ValueError):
                 logger.warning("llm_readiness_state_corrupt", extra={"context": {}})
                 self._state = self._default_state()
+            else:
+                if self._is_reusable(persisted):
+                    self._state = persisted
+                else:
+                    logger.info(
+                        "llm_readiness_state_discarded",
+                        extra={"context": {"reason": "configuration_or_freshness_mismatch"}},
+                    )
+                    self._state = self._default_state()
         return self._state
+
+    def _is_reusable(self, state: LlmReadinessState) -> bool:
+        """Reuse persisted evidence only when it matches this configuration and is fresh."""
+        if state.configuration_id != self._configuration_id:
+            return False
+        if not state.checked_at:
+            return False
+        try:
+            checked = datetime.fromisoformat(state.checked_at)
+        except ValueError:
+            return False
+        if checked.tzinfo is None:
+            checked = checked.replace(tzinfo=UTC)
+        else:
+            checked = checked.astimezone(UTC)
+        now = self._now()
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=UTC)
+        else:
+            now = now.astimezone(UTC)
+        age = (now - checked).total_seconds()
+        return 0 <= age <= self._refresh_seconds
 
     async def refresh(self) -> LlmReadinessState:
         if not self._settings.llm_configured:
@@ -178,6 +243,7 @@ class LlmReadinessService:
                 reason="The LLM endpoint/model is not configured.",
                 model=self._settings.llm_model or None,
                 checked_at=as_iso(self._now()),
+                configuration_id=self._configuration_id,
             )
             return self._state
         if not self._enabled:
@@ -193,9 +259,12 @@ class LlmReadinessService:
                     reason="The LLM capability check failed unexpectedly.",
                     model=self._settings.llm_model or None,
                     checked_at=as_iso(self._now()),
+                    configuration_id=self._configuration_id,
                 )
             else:
-                self._state = LlmReadinessState.from_report(report)
+                self._state = LlmReadinessState.from_report(
+                    report, configuration_id=self._configuration_id
+                )
             try:
                 self._store.save(self._state)
             except Exception:
@@ -213,15 +282,18 @@ class LlmReadinessService:
                 status="not_configured",
                 reason="The LLM endpoint/model is not configured.",
                 model=self._settings.llm_model or None,
+                configuration_id=self._configuration_id,
             )
         if not self._enabled:
             return LlmReadinessState(
                 status="unknown",
                 reason="The LLM capability check is disabled for this environment.",
                 model=self._settings.llm_model or None,
+                configuration_id=self._configuration_id,
             )
         return LlmReadinessState(
             status="unknown",
             reason="The LLM capability check has not completed yet.",
             model=self._settings.llm_model or None,
+            configuration_id=self._configuration_id,
         )

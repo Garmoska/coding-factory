@@ -333,6 +333,7 @@ export default function App({ pollIntervalMs = 2000 }: { pollIntervalMs?: number
 
   function handleSelectExecution(record: ExecutionRecord) {
     setSelectedId(record.execution_id)
+    setBundle(null)
     setMonitorError(null)
     setTab('execute')
   }
@@ -341,6 +342,9 @@ export default function App({ pollIntervalMs = 2000 }: { pollIntervalMs?: number
     setLaunching(true)
     setActionError(null)
     setNotice(null)
+    setSelectedId(null)
+    setBundle(null)
+    setMonitorError(null)
     try {
       const record = await client.launch(payload)
       setSelectedId(record.execution_id)
@@ -442,37 +446,53 @@ export default function App({ pollIntervalMs = 2000 }: { pollIntervalMs?: number
       if (connectPollRef.current !== null) {
         window.clearInterval(connectPollRef.current)
       }
+      const attempt = response.attempt
       const startedAt = Date.now()
+      let finished = false
+      const stopPolling = () => {
+        if (connectPollRef.current !== null) {
+          window.clearInterval(connectPollRef.current)
+          connectPollRef.current = null
+        }
+      }
+      const closePopup = () => {
+        try {
+          popup?.close()
+        } catch {
+          // The popup may already be closed by the provider.
+        }
+      }
       connectPollRef.current = window.setInterval(() => {
         void (async () => {
           try {
             const status =
               provider === 'atlassian'
-                ? await client.atlassianStatus()
-                : await client.githubStatus()
-            if (status.status === 'connected') {
-              if (connectPollRef.current !== null) {
-                window.clearInterval(connectPollRef.current)
-                connectPollRef.current = null
-              }
-              try {
-                popup?.close()
-              } catch {
-                // The popup may already be closed by the provider.
-              }
+                ? await client.atlassianStatus(undefined, attempt)
+                : await client.githubStatus(undefined, attempt)
+            if (finished) {
+              return
+            }
+            if (status.status === 'connected' && status.attempt_completed === true) {
+              finished = true
+              stopPolling()
+              closePopup()
               setConnectingProvider(null)
               setNotice(`${provider} connected.`)
               setRefreshNonce((value) => value + 1)
-            } else if (Date.now() - startedAt > 5 * 60 * 1000) {
-              if (connectPollRef.current !== null) {
-                window.clearInterval(connectPollRef.current)
-                connectPollRef.current = null
-              }
-              setConnectingProvider(null)
-              setActionError('Authorization did not complete within five minutes. Try again.')
+              return
             }
           } catch {
-            // Keep polling until the callback completes or the timeout expires.
+            // The deadline still applies when status requests fail.
+          }
+          if (finished) {
+            return
+          }
+          if (Date.now() - startedAt > 5 * 60 * 1000) {
+            finished = true
+            stopPolling()
+            closePopup()
+            setConnectingProvider(null)
+            setActionError('Authorization did not complete within five minutes. Try again.')
           }
         })()
       }, 2000)
@@ -549,8 +569,13 @@ export default function App({ pollIntervalMs = 2000 }: { pollIntervalMs?: number
     { id: 'history', label: 'History' },
     { id: 'settings', label: 'Settings' },
   ]
-  const bundleLoading =
-    selectedId !== null && (bundle === null || bundle.execution.execution_id !== selectedId)
+  const selectedBundle =
+    selectedId !== null &&
+    bundle !== null &&
+    bundle.execution.execution_id === selectedId
+      ? bundle
+      : null
+  const bundleLoading = selectedId !== null && selectedBundle === null
 
   const knownProjects = Array.from(
     new Set(
@@ -674,7 +699,7 @@ export default function App({ pollIntervalMs = 2000 }: { pollIntervalMs?: number
                 onRecheckLlm={() => handleRefreshTarget('llm')}
               />
               <ExecutionDetail
-                bundle={bundle}
+                bundle={selectedBundle}
                 loading={bundleLoading}
                 cancelling={cancelling}
                 retryingJira={retryingJira}

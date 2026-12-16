@@ -509,16 +509,17 @@ class AtlassianJiraAdapter:
         if not tokens.is_expired():
             return tokens.access_token
         if not tokens.refresh_token:
-            self._tokens.delete(self.provider, user_key)
             raise IntegrationReauthenticationRequired(
                 "The Atlassian token expired; reconnect to Atlassian."
             )
         try:
             refreshed = await self._oauth.refresh(tokens)
-        except IntegrationError as exc:
+        except IntegrationReauthenticationRequired:
             self._tokens.delete(self.provider, user_key)
-            raise IntegrationReauthenticationRequired(
-                "Atlassian token refresh failed; reconnect to Atlassian."
+            raise
+        except IntegrationError as exc:
+            raise IntegrationUnavailable(
+                "Atlassian token refresh failed temporarily; try again later."
             ) from exc
         self._tokens.set(self.provider, user_key, refreshed)
         return refreshed.access_token

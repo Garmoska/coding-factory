@@ -14,6 +14,7 @@ from code_factory.integrations.llm.readiness import (
     JsonLlmReadinessStore,
     LlmReadinessService,
     LlmReadinessState,
+    llm_configuration_identity,
 )
 from code_factory.storage.filesystem import JsonFileStorage
 from tests.fakes import FakeLlmProvider
@@ -108,6 +109,7 @@ async def test_refresh_persists_system_state_without_credentials(tmp_path: Path)
 
 async def test_load_uses_the_persisted_state(tmp_path: Path) -> None:
     storage = JsonFileStorage(tmp_path / "storage")
+    config = settings()
     JsonLlmReadinessStore(storage).save(
         LlmReadinessState(
             status="ok",
@@ -115,10 +117,11 @@ async def test_load_uses_the_persisted_state(tmp_path: Path) -> None:
             checks={"tool_calling": {"status": "ok", "detail": None}},
             model="deepseek-chat",
             checked_at="2026-01-01T00:00:00+00:00",
+            configuration_id=llm_configuration_identity(config),
         )
     )
     readiness = LlmReadinessService(
-        settings=settings(),
+        settings=config,
         provider=FakeLlmProvider(),
         checker=FakeChecker(),  # type: ignore[arg-type]
         store=JsonLlmReadinessStore(storage),
@@ -130,6 +133,62 @@ async def test_load_uses_the_persisted_state(tmp_path: Path) -> None:
 
     assert state.status == "ok"
     assert readiness.available is True
+
+
+async def test_load_discards_persisted_state_after_configuration_change(tmp_path: Path) -> None:
+    storage = JsonFileStorage(tmp_path / "storage")
+    original = settings()
+    JsonLlmReadinessStore(storage).save(
+        LlmReadinessState(
+            status="ok",
+            checks={"tool_calling": {"status": "ok"}},
+            model="deepseek-chat",
+            checked_at="2026-01-01T00:00:00+00:00",
+            configuration_id=llm_configuration_identity(original),
+        )
+    )
+    changed = settings(llm_base_url="https://llm.internal.example")
+    readiness = LlmReadinessService(
+        settings=changed,
+        provider=FakeLlmProvider(),
+        checker=FakeChecker(),  # type: ignore[arg-type]
+        store=JsonLlmReadinessStore(storage),
+        enabled=True,
+        now=lambda: FIXED_NOW,
+    )
+
+    state = await readiness.load()
+
+    assert state.status == "unknown"
+    assert readiness.available is False
+
+
+async def test_load_discards_stale_persisted_state(tmp_path: Path) -> None:
+    storage = JsonFileStorage(tmp_path / "storage")
+    config = settings()
+    JsonLlmReadinessStore(storage).save(
+        LlmReadinessState(
+            status="ok",
+            checks={"tool_calling": {"status": "ok"}},
+            model="deepseek-chat",
+            checked_at="2025-12-31T20:00:00+00:00",
+            configuration_id=llm_configuration_identity(config),
+        )
+    )
+    readiness = LlmReadinessService(
+        settings=config,
+        provider=FakeLlmProvider(),
+        checker=FakeChecker(),  # type: ignore[arg-type]
+        store=JsonLlmReadinessStore(storage),
+        enabled=True,
+        refresh_seconds=300,
+        now=lambda: FIXED_NOW,
+    )
+
+    state = await readiness.load()
+
+    assert state.status == "unknown"
+    assert readiness.available is False
 
 
 async def test_disabled_check_leaves_state_unknown_and_skips_the_endpoint(

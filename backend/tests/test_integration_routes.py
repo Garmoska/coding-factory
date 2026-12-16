@@ -187,6 +187,10 @@ def test_atlassian_connect_callback_status_and_disconnect(client: TestClient, ap
     connect = client.post("/api/integrations/atlassian/connect")
     assert connect.status_code == 200
     assert "authorize" in connect.json()["authorization_url"]
+    attempt = connect.json()["attempt"]
+    assert attempt == FakeAtlassianOAuth.state
+    pending_status = client.get("/api/integrations/atlassian/status", params={"attempt": attempt})
+    assert pending_status.json()["attempt_completed"] is False
 
     callback = client.get(
         "/api/integrations/atlassian/callback",
@@ -195,9 +199,10 @@ def test_atlassian_connect_callback_status_and_disconnect(client: TestClient, ap
     assert callback.status_code == 200, callback.text
     assert callback.json()["status"] == "connected"
 
-    status = client.get("/api/integrations/atlassian/status")
+    status = client.get("/api/integrations/atlassian/status", params={"attempt": attempt})
     assert status.status_code == 200
     assert status.json()["status"] == "connected"
+    assert status.json()["attempt_completed"] is True
 
     disconnect = client.post("/api/integrations/atlassian/disconnect")
     assert disconnect.status_code == 200
@@ -264,13 +269,16 @@ def test_github_connect_callback_and_repository_routes(client: TestClient, app) 
 
     connect = client.post("/api/integrations/github/connect")
     assert connect.status_code == 200
+    attempt = connect.json()["attempt"]
     callback = client.get(
         "/api/integrations/github/callback",
         params={"code": "auth-code", "state": FakeGitHubOAuth.state},
     )
     assert callback.status_code == 200, callback.text
     assert callback.json()["login"] == "octocat"
-    assert client.get("/api/integrations/github/status").json()["status"] == "connected"
+    status = client.get("/api/integrations/github/status", params={"attempt": attempt})
+    assert status.json()["status"] == "connected"
+    assert status.json()["attempt_completed"] is True
 
     app.state.github = FakeGitHubAdapter()
     listed = client.get("/api/integrations/github/repositories")

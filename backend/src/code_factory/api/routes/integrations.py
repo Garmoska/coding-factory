@@ -37,10 +37,15 @@ class CommentRequest(BaseModel):
 
 
 @router.get("/integrations/atlassian/status")
-async def atlassian_status(request: Request) -> dict[str, str]:
-    _, session = require_session(request)
+async def atlassian_status(request: Request, attempt: str | None = None) -> dict[str, object]:
+    session_id, session = require_session(request)
     status = await request.app.state.atlassian.status(session.user_key)
-    return {"provider": "atlassian", "status": status}
+    payload: dict[str, object] = {"provider": "atlassian", "status": status}
+    if attempt:
+        payload["attempt_completed"] = request.app.state.sessions.oauth_attempt_completed(
+            session_id, "atlassian", attempt
+        )
+    return payload
 
 
 @router.post("/integrations/atlassian/connect")
@@ -62,7 +67,7 @@ async def atlassian_connect(request: Request) -> dict[str, str]:
         url = await oauth.build_authorization_url(pending)
     except IntegrationError as exc:
         _fail(exc)
-    return {"authorization_url": url}
+    return {"authorization_url": url, "attempt": pending.state}
 
 
 @router.get("/integrations/atlassian/callback")
@@ -104,6 +109,7 @@ async def atlassian_callback(
         request.app.state.tokens.set("atlassian", session.user_key, tokens)
     except IntegrationError as exc:
         _fail(exc)
+    request.app.state.sessions.mark_oauth_completed(session_id, "atlassian", pending.state)
     return {"provider": "atlassian", "status": "connected"}
 
 
@@ -154,10 +160,15 @@ async def atlassian_add_comment(
 
 
 @router.get("/integrations/github/status")
-async def github_status(request: Request) -> dict[str, str]:
-    _, session = require_session(request)
+async def github_status(request: Request, attempt: str | None = None) -> dict[str, object]:
+    session_id, session = require_session(request)
     status = await request.app.state.github.status(session.user_key)
-    return {"provider": "github", "status": status}
+    payload: dict[str, object] = {"provider": "github", "status": status}
+    if attempt:
+        payload["attempt_completed"] = request.app.state.sessions.oauth_attempt_completed(
+            session_id, "github", attempt
+        )
+    return payload
 
 
 @router.post("/integrations/github/connect")
@@ -179,7 +190,7 @@ def github_connect(request: Request) -> dict[str, str]:
         url = oauth.build_authorization_url(pending)
     except IntegrationError as exc:
         _fail(exc)
-    return {"authorization_url": url}
+    return {"authorization_url": url, "attempt": pending.state}
 
 
 @router.get("/integrations/github/callback")
@@ -223,6 +234,7 @@ async def github_callback(
         request.app.state.tokens.set("github", session.user_key, tokens)
     except IntegrationError as exc:
         _fail(exc)
+    request.app.state.sessions.mark_oauth_completed(session_id, "github", pending.state)
     return {"provider": "github", "status": "connected", "login": user.login}
 
 
