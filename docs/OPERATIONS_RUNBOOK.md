@@ -78,8 +78,14 @@ Backend (development):
 ```powershell
 cd backend
 uv sync
-uv run uvicorn --factory code_factory.main:create_app --reload --port 8000
+uv run uvicorn --factory code_factory.main:create_app --reload --reload-dir src --port 8000
 ```
+
+> Keep `--reload-dir src` on the development command. Without it, uvicorn watches
+> the whole `backend/` directory, including `var/workspaces`; the agent's
+> `git clone` and test-file writes trigger a reload that closes the HTTP listener
+> while the launch request and workflow are still running, so the UI appears
+> frozen until the Execution finishes.
 
 Backend (production-style, single process):
 

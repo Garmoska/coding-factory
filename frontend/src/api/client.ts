@@ -309,7 +309,7 @@ export interface WorkflowRecord {
   plan_revision: number
   status: string
   started_at: string
-  finished_at: string
+  finished_at: string | null
   review_rounds: number
   stages: WorkflowStage[]
   blocking_findings: Record<string, unknown>[]

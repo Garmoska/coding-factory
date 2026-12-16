@@ -53,7 +53,7 @@ class Settings(BaseSettings):
     atlassian_client_name: str = "Code Factory"
     atlassian_client_id: str | None = None
     atlassian_client_secret: SecretStr | None = None
-    atlassian_redirect_uri: str = "http://127.0.0.1:8000/api/integrations/atlassian/callback"
+    atlassian_redirect_uri: str = "http://localhost:8000/api/integrations/atlassian/callback"
     atlassian_scopes: str | None = None
     atlassian_cloud_id: str | None = None
     atlassian_request_timeout_seconds: float = 30.0
@@ -63,7 +63,7 @@ class Settings(BaseSettings):
     # GitHub OAuth App + self-hosted Remote MCP.
     github_client_id: str | None = None
     github_client_secret: SecretStr | None = None
-    github_redirect_uri: str = "http://127.0.0.1:8000/api/integrations/github/callback"
+    github_redirect_uri: str = "http://localhost:8000/api/integrations/github/callback"
     github_scopes: str = "read:user public_repo"
     github_authorize_url: str = "https://github.com/login/oauth/authorize"
     github_token_url: str = "https://github.com/login/oauth/access_token"

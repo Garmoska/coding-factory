@@ -40,7 +40,7 @@
   gap: 10px;
   background: var(--surface);
   border: 1px solid var(--border);
-  border-radius: 12px;
+  border-radius: var(--radius-control);
   padding: 10px 14px;
   font-size: 0.92rem;
 }
@@ -52,7 +52,7 @@
   gap: 10px;
   background: var(--surface);
   border: 1px solid var(--border);
-  border-radius: 10px;
+  border-radius: var(--radius-control);
   padding: 10px 14px;
   color: var(--muted);
 }
@@ -65,7 +65,7 @@
   align-items: flex-start;
   justify-content: space-between;
   border: 1px solid var(--border);
-  border-radius: 10px;
+  border-radius: 12px;
   padding: 11px 14px;
 }
 
@@ -118,9 +118,9 @@
   min-width: 0;
   background: var(--surface);
   border: 1px solid var(--border);
-  border-radius: 14px;
+  border-radius: var(--radius-card);
   padding: clamp(14px, 2.4vw, 20px);
-  box-shadow: 0 16px 34px -32px rgba(0, 0, 0, 0.45);
+  box-shadow: var(--shadow-card);
 }
 
 .login-card {
@@ -157,6 +157,11 @@
   padding: 10px 14px;
   font-weight: 650;
   white-space: nowrap;
+}
+
+.tab-list button:hover {
+  color: var(--text);
+  background: color-mix(in srgb, var(--surface-2) 55%, transparent);
 }
 
 .tab-list button[aria-selected='true'] {
@@ -213,10 +218,10 @@
   flex-direction: column;
   gap: 10px;
   min-width: 0;
-  border: 1px solid var(--border);
-  border-radius: 12px;
+  border: 1px solid var(--border-soft);
+  border-radius: 14px;
   padding: 14px;
-  background: color-mix(in srgb, var(--surface-2) 45%, var(--surface));
+  background: color-mix(in srgb, var(--surface-2) 55%, var(--surface));
 }
 
 /* ---- forms --------------------------------------------------------- */
@@ -257,8 +262,8 @@
   display: flex;
   flex-direction: column;
   gap: 12px;
-  border: 1px solid var(--border);
-  border-radius: 12px;
+  border: 1px solid var(--border-soft);
+  border-radius: 14px;
   padding: 14px;
   margin: 0;
 }
@@ -279,14 +284,16 @@
 }
 
 input,
-select {
+select,
+textarea {
   width: 100%;
   min-width: 0;
   border: 1px solid var(--border);
-  border-radius: 8px;
+  border-radius: var(--radius-control);
   background: var(--surface);
   color: var(--text);
   padding: 8px 10px;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
 }
 
 input:focus-visible,
@@ -300,16 +307,22 @@ a:focus-visible {
 
 button {
   border: 1px solid var(--border);
-  border-radius: 9px;
+  border-radius: var(--radius-control);
   background: var(--surface-2);
   color: var(--text);
   padding: 8px 13px;
   font-weight: 550;
   cursor: pointer;
+  transition:
+    background 0.15s ease,
+    border-color 0.15s ease,
+    box-shadow 0.15s ease,
+    transform 0.15s ease;
 }
 
 button:hover:not(:disabled) {
   border-color: var(--accent);
+  background: color-mix(in srgb, var(--surface-2) 72%, var(--surface));
 }
 
 button:disabled {
@@ -319,14 +332,25 @@ button:disabled {
 
 button.primary {
   background: var(--accent);
-  border-color: var(--accent);
+  border-color: var(--accent-strong);
   color: var(--accent-contrast);
+  box-shadow: 0 8px 18px -10px color-mix(in srgb, var(--accent-strong) 75%, transparent);
+}
+
+button.primary:hover:not(:disabled) {
+  background: var(--accent-strong);
+  border-color: var(--accent-strong);
 }
 
 button.danger {
   background: color-mix(in srgb, var(--error) 9%, transparent);
   border-color: color-mix(in srgb, var(--error) 45%, var(--border));
   color: var(--error);
+}
+
+button.danger:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--error) 14%, transparent);
+  border-color: var(--error);
 }
 
 .actions {
@@ -341,9 +365,127 @@ button.danger {
   color: var(--muted);
 }
 
+.muted {
+  color: var(--muted);
+}
+
 .blocked-reason {
   font-size: 0.85rem;
   color: var(--warn);
+}
+
+/* ---- launch flow --------------------------------------------------- */
+
+.launch-form {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+}
+
+.step-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.flow-step {
+  display: grid;
+  grid-template-columns: 32px minmax(0, 1fr);
+  gap: 12px;
+  border: 1px solid var(--border-soft);
+  border-radius: 14px;
+  padding: 14px;
+  background: color-mix(in srgb, var(--surface) 82%, var(--surface-2));
+  transition:
+    border-color 0.15s ease,
+    box-shadow 0.15s ease,
+    background 0.15s ease;
+}
+
+.flow-step.is-active {
+  border-color: var(--accent);
+  background: var(--surface);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+
+.flow-step.is-done {
+  border-color: color-mix(in srgb, var(--ok) 32%, var(--border-soft));
+}
+
+.step-number {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border: 1px solid var(--border);
+  border-radius: 50%;
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: 0.86rem;
+  font-weight: 700;
+}
+
+.flow-step.is-done .step-number {
+  border-color: var(--accent-strong);
+  background: var(--accent);
+  color: var(--accent-contrast);
+}
+
+.step-content {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.step-heading {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.integration-rail {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 8px;
+}
+
+.integration-tile {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  border: 1px solid var(--border-soft);
+  border-radius: 12px;
+  padding: 10px 12px;
+  background: var(--surface);
+}
+
+.integration-tile-head {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.integration-tile-name {
+  font-weight: 700;
+}
+
+.integration-tile button {
+  width: 100%;
+}
+
+.launch-summary {
+  border: 1px dashed var(--border);
+  border-radius: 12px;
+  padding: 10px 12px;
 }
 
 /* ---- status badges ------------------------------------------------- */
@@ -354,7 +496,7 @@ button.danger {
   gap: 4px;
   padding: 2px 9px;
   border: 1px solid transparent;
-  border-radius: 999px;
+  border-radius: var(--radius-pill);
   font-size: 0.78rem;
   font-weight: 650;
   white-space: nowrap;
@@ -426,10 +568,10 @@ button.danger {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  border: 1px solid var(--border);
-  border-radius: 10px;
+  border: 1px solid var(--border-soft);
+  border-radius: 12px;
   padding: 10px 12px;
-  background: color-mix(in srgb, var(--surface-2) 50%, var(--surface));
+  background: color-mix(in srgb, var(--surface-2) 55%, var(--surface));
 }
 
 .repo-list,
@@ -476,9 +618,10 @@ button.danger {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  border: 1px solid var(--border);
-  border-radius: 12px;
+  border: 1px solid var(--border-soft);
+  border-radius: 14px;
   padding: 12px;
+  background: color-mix(in srgb, var(--surface) 70%, var(--surface-2));
 }
 
 .attempt-selected {
@@ -504,19 +647,27 @@ button.danger {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  border-left: 3px solid var(--border);
+  border-left: 3px solid var(--border-soft);
   padding: 4px 0 4px 12px;
 }
 
 .stage-order {
-  font-size: 0.8rem;
-  font-weight: 700;
+  display: inline-grid;
+  flex: 0 0 26px;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  border: 1px solid var(--border);
+  border-radius: 50%;
+  background: var(--surface-2);
   color: var(--muted);
+  font-size: 0.74rem;
+  font-weight: 700;
 }
 
 .findings {
   border: 1px solid color-mix(in srgb, var(--error) 40%, var(--border));
-  border-radius: 10px;
+  border-radius: 12px;
   padding: 10px 12px;
   background: color-mix(in srgb, var(--error) 7%, transparent);
 }
@@ -529,8 +680,8 @@ button.danger {
 
 .progress-track {
   height: 10px;
-  border: 1px solid var(--border);
-  border-radius: 999px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-pill);
   background: var(--surface-2);
   overflow: hidden;
 }
@@ -571,6 +722,11 @@ button.danger {
 details summary {
   cursor: pointer;
   font-weight: 650;
+  transition: color 0.15s ease;
+}
+
+details summary:hover {
+  color: var(--accent);
 }
 
 pre.report,
@@ -578,20 +734,13 @@ pre.json {
   max-height: 360px;
   overflow: auto;
   margin: 8px 0 0;
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  background: var(--surface-2);
+  border: 1px solid var(--border-soft);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--surface-2) 70%, var(--surface));
   padding: 12px;
   font-size: 0.82rem;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
-}
-
-footer {
-  border-top: 1px solid var(--border);
-  padding-top: 14px;
-  color: var(--muted);
-  font-size: 0.85rem;
 }
 
 @media (max-width: 560px) {
@@ -611,5 +760,14 @@ footer {
 
   .notice {
     flex-direction: column;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition: none !important;
+    animation: none !important;
   }
 }

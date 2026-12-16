@@ -47,11 +47,14 @@ export function WorkflowPanel({
   const plannedAgents = plan
     ? [...plan.plan.agents].sort((left, right) => left.order - right.order)
     : []
-  const total = workflow ? workflow.stages.length : plannedAgents.length
-  const completed = workflow
-    ? workflow.stages.filter((stage) => stage.status === 'completed').length
-    : 0
-  const percent = percentage(completed, total)
+  const total = Math.max(plannedAgents.length, workflow?.stages.length ?? 0)
+  const workflowCompleted = workflow?.status === 'completed'
+  const completed = workflowCompleted
+    ? total
+    : workflow
+      ? workflow.stages.filter((stage) => stage.status === 'completed').length
+      : 0
+  const percent = workflowCompleted ? 100 : percentage(completed, total)
 
   return (
     <section className="card" aria-labelledby="workflow-heading">
@@ -82,8 +85,10 @@ export function WorkflowPanel({
           </div>
           <p className="hint">
             {workflow
-              ? `${completed} of ${total} stages completed.`
-              : `${total} planned stages; stage results appear after the workflow completes.`}
+              ? workflow.status === 'running'
+                ? `${completed} of ${total} stages completed; the workflow is still running.`
+                : `${completed} of ${total} stages completed.`
+              : `${total} planned stages; stage results appear as the workflow runs.`}
           </p>
         </div>
       )}
@@ -95,8 +100,8 @@ export function WorkflowPanel({
           </p>
           <FindingList findings={workflow.blocking_findings} />
           <ol className="stage-list">
-            {workflow.stages.map((stage) => (
-              <li key={`${stage.agent_id}-${stage.order}`} className="stage">
+            {workflow.stages.map((stage, index) => (
+              <li key={`${stage.agent_id}-${stage.order}-${index}`} className="stage">
                 <div className="stage-head">
                   <span className="stage-order">#{stage.order}</span>
                   <strong>{stage.agent_id}</strong>
@@ -117,7 +122,12 @@ export function WorkflowPanel({
                     <span className="hint">review round {stage.review_round}</span>
                   )}
                 </div>
-                <p>{stage.summary || 'No concise summary was recorded.'}</p>
+                <p>
+                  {stage.summary ||
+                    (stage.status === 'running'
+                      ? 'Agent is running…'
+                      : 'No concise summary was recorded.')}
+                </p>
                 {stage.errors.length > 0 && (
                   <Notice kind="error">{stage.errors.join('; ')}</Notice>
                 )}

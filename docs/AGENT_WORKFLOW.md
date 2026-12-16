@@ -170,7 +170,10 @@ its machine contract gets one bounded corrective re-dispatch with a
 - The workflow-level record is persisted at
   `storage/workflows/<owner_hash>/<execution_id>.json`: role stages, run IDs,
   summaries, reports, verdicts, review rounds, blocking findings, and the final
-  error. There is one current record per Execution.
+  error. There is one current record per Execution. While the workflow runs, the
+  record is updated with `status: "running"`, `finished_at: null`, completed
+  stages, and the active stage (`status: "running"`) after each stage transition
+  so the monitor can show live progress.
 - Execution History receives `agent_workflow_started`,
   `agent_stage_completed`, `agent_workflow_completed`, and the final
   `status_changed` event (no prompts or private reasoning).

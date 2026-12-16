@@ -1,0 +1,152 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="940" viewBox="0 0 1600 940" role="img" aria-labelledby="title desc">
+  <title id="title">Code Factory workflow at a glance</title>
+  <desc id="desc">Choose a Jira ticket and GitHub repository, prepare a workspace, plan and build with AI agents, test and review the change, then publish it to GitHub and Jira. Review findings loop back to development for a fix and retest.</desc>
+  <defs>
+    <linearGradient id="canvas" x1="0" y1="0" x2="1" y2="1">
+      <stop stop-color="#FFF9F1"/>
+      <stop offset="1" stop-color="#F3F0F7"/>
+    </linearGradient>
+    <linearGradient id="panel" x1="0" y1="0" x2="0" y2="1">
+      <stop stop-color="#FFFFFF"/>
+      <stop offset="1" stop-color="#FFFDF9"/>
+    </linearGradient>
+    <filter id="cardShadow" x="-20%" y="-20%" width="140%" height="155%">
+      <feDropShadow dx="0" dy="10" stdDeviation="12" flood-color="#55495E" flood-opacity=".12"/>
+    </filter>
+    <filter id="softShadow" x="-30%" y="-30%" width="160%" height="170%">
+      <feDropShadow dx="0" dy="5" stdDeviation="6" flood-color="#55495E" flood-opacity=".13"/>
+    </filter>
+    <marker id="arrow" viewBox="0 0 12 12" refX="10" refY="6" markerWidth="10" markerHeight="10" orient="auto-start-reverse">
+      <path d="M1 1 11 6 1 11" fill="none" stroke="#708D78" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <style>
+      .ink{fill:#3D3443}
+      .muted{fill:#716779}
+      .green{fill:#5D7E66}
+      .kicker{font:700 17px 'Trebuchet MS',Arial,sans-serif;letter-spacing:2.1px}
+      .title{font:700 54px 'Trebuchet MS',Arial,sans-serif;letter-spacing:-.7px}
+      .subtitle{font:400 23px 'Trebuchet MS',Arial,sans-serif}
+      .step{font:700 24px 'Trebuchet MS',Arial,sans-serif}
+      .copy{font:400 18px 'Trebuchet MS',Arial,sans-serif}
+      .number{font:700 17px 'Trebuchet MS',Arial,sans-serif}
+      .note{font:700 17px 'Trebuchet MS',Arial,sans-serif;letter-spacing:.15px}
+      .icon{fill:none;stroke:#494052;stroke-width:4;stroke-linecap:round;stroke-linejoin:round}
+    </style>
+  </defs>
+
+  <rect width="1600" height="940" rx="42" fill="url(#canvas)"/>
+  <circle cx="1500" cy="105" r="92" fill="#E5E8F2" opacity=".55"/>
+  <circle cx="1450" cy="125" r="24" fill="#DCE8DC" opacity=".85"/>
+  <circle cx="86" cy="800" r="78" fill="#F7E5D9" opacity=".65"/>
+  <circle cx="132" cy="835" r="17" fill="#E8E2F0"/>
+
+  <rect x="82" y="56" width="448" height="38" rx="19" fill="#FFFFFF" stroke="#E7DFE9"/>
+  <circle cx="105" cy="75" r="6" fill="#E6A985"/>
+  <text x="123" y="81" class="kicker green">CODE FACTORY · THE SHORT VERSION</text>
+  <text x="82" y="160" class="title ink">One ticket. One reviewed change.</text>
+  <text x="84" y="202" class="subtitle muted">A small team of agents takes the work from Jira to a task branch, with a clear review loop.</text>
+
+  <rect x="58" y="246" width="1484" height="620" rx="46" fill="url(#panel)" stroke="#FFFFFF" stroke-width="3" filter="url(#softShadow)"/>
+  <path d="M90 500 H1510" fill="none" stroke="#EDE8EF" stroke-width="12" stroke-linecap="round"/>
+
+  <!-- Connectors sit behind the cards. -->
+  <g fill="none" stroke="#708D78" stroke-width="4" stroke-linecap="round" marker-end="url(#arrow)">
+    <path d="M326 492 H357"/>
+    <path d="M626 492 H657"/>
+    <path d="M926 492 H957"/>
+    <path d="M1226 492 H1257"/>
+  </g>
+  <g fill="#FFFDF9" stroke="#D9E3D9" stroke-width="2" filter="url(#softShadow)">
+    <circle cx="342" cy="492" r="15"/>
+    <circle cx="642" cy="492" r="15"/>
+    <circle cx="942" cy="492" r="15"/>
+    <circle cx="1242" cy="492" r="15"/>
+  </g>
+  <g fill="none" stroke="#708D78" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
+    <path d="m338 486 7 6-7 6"/>
+    <path d="m638 486 7 6-7 6"/>
+    <path d="m938 486 7 6-7 6"/>
+    <path d="m1238 486 7 6-7 6"/>
+  </g>
+
+  <!-- Stage 1 -->
+  <g filter="url(#cardShadow)"><rect x="72" y="326" width="254" height="326" rx="32" fill="#FFFCF8" stroke="#F0E7DF" stroke-width="2"/></g>
+  <circle cx="284" cy="354" r="18" fill="#F6E2D2"/><text x="284" y="360" text-anchor="middle" class="number ink">1</text>
+  <rect x="158" y="370" width="82" height="82" rx="27" fill="#F8E3D2"/>
+  <path class="icon" d="M184 391h30a7 7 0 0 1 7 7v25a7 7 0 0 1-7 7h-30a7 7 0 0 1-7-7v-25a7 7 0 0 1 7-7Z"/>
+  <path class="icon" d="M177 400h7m30 0h7M187 403h22m-22 11h17"/>
+  <text x="199" y="496" text-anchor="middle" class="step ink">Choose</text>
+  <text x="199" y="530" text-anchor="middle" class="copy muted">
+    <tspan x="199">Pick a Jira issue</tspan><tspan x="199" dy="25">and GitHub repo.</tspan>
+  </text>
+  <rect x="117" y="596" width="164" height="31" rx="15.5" fill="#FFF2E8"/>
+  <text x="199" y="617" text-anchor="middle" class="number" fill="#956C56">JIRA + GITHUB</text>
+
+  <!-- Stage 2 -->
+  <g filter="url(#cardShadow)"><rect x="372" y="326" width="254" height="326" rx="32" fill="#FFFCF8" stroke="#F0E7DF" stroke-width="2"/></g>
+  <circle cx="584" cy="354" r="18" fill="#E5E6F3"/><text x="584" y="360" text-anchor="middle" class="number ink">2</text>
+  <rect x="458" y="370" width="82" height="82" rx="27" fill="#E9E8F5"/>
+  <path class="icon" d="M477 398h17l7 8h20a6 6 0 0 1 6 6v19h-50Z"/>
+  <path class="icon" d="M477 398v-4a5 5 0 0 1 5-5h12l7 8"/>
+  <text x="499" y="496" text-anchor="middle" class="step ink">Prepare</text>
+  <text x="499" y="530" text-anchor="middle" class="copy muted">
+    <tspan x="499">Create a fresh</tspan><tspan x="499" dy="25">workspace + branch.</tspan>
+  </text>
+  <rect x="404" y="596" width="190" height="31" rx="15.5" fill="#F0EFF9"/>
+  <text x="499" y="617" text-anchor="middle" class="number" fill="#686785">ISOLATED WORKSPACE</text>
+
+  <!-- Stage 3 -->
+  <g filter="url(#cardShadow)"><rect x="672" y="326" width="254" height="326" rx="32" fill="#FFFCF8" stroke="#F0E7DF" stroke-width="2"/></g>
+  <circle cx="884" cy="354" r="18" fill="#DDEBDD"/><text x="884" y="360" text-anchor="middle" class="number ink">3</text>
+  <rect x="758" y="370" width="82" height="82" rx="27" fill="#E0EFDF"/>
+  <!-- Friendly, tidy agent bot -->
+  <path class="icon" d="M799 386v8m-11-8h22"/>
+  <rect x="776" y="394" width="46" height="38" rx="13" class="icon"/>
+  <circle cx="790" cy="409" r="3.5" fill="#494052"/><circle cx="808" cy="409" r="3.5" fill="#494052"/>
+  <path d="M790 419q9 8 18 0" fill="none" stroke="#494052" stroke-width="3" stroke-linecap="round"/>
+  <circle cx="782" cy="418" r="3" fill="#E2A8A2"/><circle cx="816" cy="418" r="3" fill="#E2A8A2"/>
+  <text x="799" y="496" text-anchor="middle" class="step ink">Plan &amp; build</text>
+  <text x="799" y="530" text-anchor="middle" class="copy muted">
+    <tspan x="799">Planner assigns roles;</tspan><tspan x="799" dy="25">agents make changes.</tspan>
+  </text>
+  <rect x="728" y="596" width="142" height="31" rx="15.5" fill="#ECF5EA"/>
+  <text x="799" y="617" text-anchor="middle" class="number" fill="#5D7E66">FOCUSED AGENTS</text>
+
+  <!-- Stage 4 -->
+  <g filter="url(#cardShadow)"><rect x="972" y="326" width="254" height="326" rx="32" fill="#FFFCF8" stroke="#F0E7DF" stroke-width="2"/></g>
+  <circle cx="1184" cy="354" r="18" fill="#E1EDF5"/><text x="1184" y="360" text-anchor="middle" class="number ink">4</text>
+  <rect x="1058" y="370" width="82" height="82" rx="27" fill="#E4EFF7"/>
+  <path class="icon" d="M1099 386 1118 393v15c0 12-8 20-19 25-11-5-19-13-19-25v-15Z"/>
+  <path d="m1089 410 7 7 14-15" fill="none" stroke="#5D7E66" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="1099" y="496" text-anchor="middle" class="step ink">Test &amp; review</text>
+  <text x="1099" y="530" text-anchor="middle" class="copy muted">
+    <tspan x="1099">Testers check;</tspan><tspan x="1099" dy="25">Reviewer checks again.</tspan>
+  </text>
+  <rect x="1020" y="596" width="158" height="31" rx="15.5" fill="#EEF4F8"/>
+  <text x="1099" y="617" text-anchor="middle" class="number" fill="#5D7487">FIX + RETEST LOOP</text>
+
+  <!-- Stage 5 -->
+  <g filter="url(#cardShadow)"><rect x="1272" y="326" width="254" height="326" rx="32" fill="#FFFCF8" stroke="#F0E7DF" stroke-width="2"/></g>
+  <circle cx="1484" cy="354" r="18" fill="#F3DDE5"/><text x="1484" y="360" text-anchor="middle" class="number ink">5</text>
+  <rect x="1358" y="370" width="82" height="82" rx="27" fill="#F5E1E9"/>
+  <path class="icon" d="M1376 420v-7a8 8 0 0 1 8-8h13m0 0-7-7m7 7-7 7"/>
+  <path class="icon" d="M1422 402v7a8 8 0 0 1-8 8h-13m0 0 7 7m-7-7 7-7"/>
+  <text x="1399" y="496" text-anchor="middle" class="step ink">Publish</text>
+  <text x="1399" y="530" text-anchor="middle" class="copy muted">
+    <tspan x="1399">Runtime pushes one</tspan><tspan x="1399" dy="25">commit and updates Jira.</tspan>
+  </text>
+  <rect x="1327" y="596" width="144" height="31" rx="15.5" fill="#F9EDF1"/>
+  <text x="1399" y="617" text-anchor="middle" class="number" fill="#936A7A">RUNTIME-OWNED</text>
+
+  <!-- Bounded fix-and-retest loop from review back to implementation. -->
+  <path d="M1099 654 C1099 716 799 716 799 654" fill="none" stroke="#8AA28C" stroke-width="4" stroke-dasharray="9 10" stroke-linecap="round" marker-end="url(#arrow)"/>
+  <rect x="595" y="710" width="608" height="56" rx="28" fill="#F0F5EE" stroke="#DCE8DB" stroke-width="2"/>
+  <path d="M626 738h30m-7-8 8 8-8 8" fill="none" stroke="#5D7E66" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="914" y="744" text-anchor="middle" class="note green">Findings go back to development for a bounded fix and retest.</text>
+
+  <rect x="362" y="798" width="876" height="48" rx="24" fill="#F7F1E9" stroke="#EEE4D8"/>
+  <circle cx="394" cy="822" r="8" fill="#E6A985"/>
+  <text x="416" y="828" class="copy ink" style="font-weight:700">Agents do the work.</text>
+  <text x="593" y="828" class="copy muted">The Runtime owns Git and Jira publication.</text>
+  <circle cx="1206" cy="822" r="8" fill="#83A187"/>
+</svg>

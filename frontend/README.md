@@ -1,7 +1,10 @@
 # Frontend — Code Factory UI
 
 React 19 + TypeScript + Vite 8. The development server proxies `/api` to the
-backend at `http://127.0.0.1:8000`.
+backend at `http://127.0.0.1:8000` internally. Open the UI at
+`http://localhost:5173` (use `localhost`, not `127.0.0.1`, so the session cookie
+matches the OAuth callback host `http://localhost:8000`; requests to
+`127.0.0.1:5173` are redirected to `localhost:5173`).
 
 ```powershell
 npm install

@@ -21,6 +21,7 @@ def test_test_page_is_served_in_development(client: TestClient) -> None:
     assert "Connect GitHub" in response.text
     assert "Local login" in response.text
     assert "access token" in response.text
+    assert "http://localhost:8000/test" in response.text
 
 
 def test_test_page_is_not_served_in_production(tmp_path: Path) -> None:

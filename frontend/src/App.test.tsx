@@ -1,6 +1,6 @@
 import { cleanup, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type {
   ExecutionRecord,
@@ -180,6 +180,10 @@ function monitorRoutes(
   }
 }
 
+beforeEach(() => {
+  window.localStorage.clear()
+})
+
 afterEach(() => {
   cleanup()
   vi.unstubAllGlobals()
@@ -203,6 +207,7 @@ describe('Code Factory UI', () => {
 
     expect(await screen.findByText('local-user')).toBeInTheDocument()
     expect(screen.getAllByText(/Signed in as/).length).toBeGreaterThan(0)
+    expect(screen.queryByText(/Phase 10/)).not.toBeInTheDocument()
   })
 
   it('disables launches when the LLM is unavailable while history and settings stay usable', async () => {

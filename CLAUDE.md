@@ -99,7 +99,7 @@ Backend:
 ```powershell
 cd backend
 uv sync
-uv run uvicorn --factory code_factory.main:create_app --reload --port 8000
+uv run uvicorn --factory code_factory.main:create_app --reload --reload-dir src --port 8000
 uv run ruff check src tests scripts
 uv run ruff format --check src tests
 uv run pytest -o addopts="" --tb=short -q

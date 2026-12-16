@@ -39,7 +39,7 @@ uv run python -c "from cryptography.fernet import Fernet; print(Fernet.generate_
 # If you are outside the project environment, use:
 # pip install cryptography; python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
 
-uv run uvicorn --factory code_factory.main:create_app --reload --port 8000
+uv run uvicorn --factory code_factory.main:create_app --reload --reload-dir src --port 8000
 ```
 
 - **Identity:** the open-source default is a configured local user, not SSO.
@@ -51,7 +51,7 @@ uv run uvicorn --factory code_factory.main:create_app --reload --port 8000
   through `getAccessibleAtlassianResources` and matched to the site URL; set
   `CODE_FACTORY_ATLASSIAN_CLOUD_ID` only if multiple sites are accessible.
 - **GitHub:** create a GitHub OAuth App with callback
-  `http://127.0.0.1:8000/api/integrations/github/callback`, set the client ID and
+  `http://localhost:8000/api/integrations/github/callback`, set the client ID and
   secret. Repository metadata uses the GitHub REST API by default
   (`CODE_FACTORY_GITHUB_METADATA_MODE=rest`); no extra service is required.
   Set `CODE_FACTORY_GITHUB_METADATA_MODE=mcp` and
@@ -66,7 +66,7 @@ uv run uvicorn --factory code_factory.main:create_app --reload --port 8000
 
 ```powershell
 uv sync
-uv run uvicorn --factory code_factory.main:create_app --reload --port 8000
+uv run uvicorn --factory code_factory.main:create_app --reload --reload-dir src --port 8000
 uv run ruff check src tests scripts
 uv run ruff format --check src tests
 uv run pytest
@@ -299,7 +299,7 @@ session. No route returns an access token or client secret.
 Start the backend and open:
 
 ```
-http://127.0.0.1:8000/test
+http://localhost:8000/test
 ```
 
 The page provides local login/logout, Atlassian connect/disconnect plus issue
@@ -309,7 +309,9 @@ remains for manual retry. Same-origin local login is accepted automatically, so
 the page works on any host/port. It opens the provider consent screen in a popup
 and polls the status endpoint, closing the popup when the connection completes.
 
-Use `127.0.0.1`, **not** `localhost`, so the OAuth callback and session cookie
-share an origin. If you use a different origin, set the Atlassian/GitHub redirect
-URIs to that origin. The page is not served when `CODE_FACTORY_APP_ENV=production`.
+Use `localhost`, **not** `127.0.0.1`, so the OAuth callback and session cookie
+share a host (`localhost:8000`). Cookies ignore ports, so the UI on
+`http://localhost:5173` also shares the session with the callback. If you use a
+different origin, set the Atlassian/GitHub redirect URIs to that origin. The page
+is not served when `CODE_FACTORY_APP_ENV=production`.
 It never displays access tokens, refresh tokens, client secrets, or API keys.

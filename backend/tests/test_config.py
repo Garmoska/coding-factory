@@ -16,6 +16,15 @@ def test_defaults_are_safe_for_development() -> None:
     assert settings.secret_key is None
 
 
+def test_default_oauth_redirect_uris_use_canonical_localhost() -> None:
+    settings = Settings(_env_file=None)
+    assert (
+        settings.atlassian_redirect_uri
+        == "http://localhost:8000/api/integrations/atlassian/callback"
+    )
+    assert settings.github_redirect_uri == "http://localhost:8000/api/integrations/github/callback"
+
+
 def test_invalid_log_level_is_rejected() -> None:
     with pytest.raises(ValidationError):
         Settings(_env_file=None, log_level="verbose")

@@ -161,9 +161,12 @@ RevisionHandler = Callable[[str, str], Awaitable[PlanRecord]]
 @dataclass
 class _RunState:
     plan_record: PlanRecord
+    workflow_id: str = ""
+    started_at: datetime | None = None
     stages: list[WorkflowStage] = field(default_factory=list)
     review_rounds: int = 0
     blocking_findings: list[dict[str, Any]] = field(default_factory=list)
+    active_stage: WorkflowStage | None = None
 
 
 class AgentWorkflowService:
@@ -207,9 +210,10 @@ class AgentWorkflowService:
         """Run the plan to a durable result, never raising for expected failures."""
         workflow_id = self._new_workflow_id()
         started_at = self._now()
-        state = _RunState(plan_record=plan)
+        state = _RunState(plan_record=plan, workflow_id=workflow_id, started_at=started_at)
         status = "completed"
         error: dict[str, Any] | None = None
+        self._persist_progress(context, state)
         try:
             await self._execute(context, state, request_revision)
         except WorkflowCancelled:
@@ -314,12 +318,11 @@ class AgentWorkflowService:
                     continue
                 stage = await self._run_stage(
                     context,
-                    state.plan_record,
+                    state,
                     plan_agent,
                     current,
                     review_round=None,
                 )
-                state.stages.append(stage)
                 current[stage.agent_id.casefold()] = stage
                 self._raise_for_failed_stage(stage)
                 escalation = self._escalation_for(stage)
@@ -379,7 +382,7 @@ class AgentWorkflowService:
                 state.review_rounds += 1
                 fix = await self._run_stage(
                     context,
-                    state.plan_record,
+                    state,
                     developer_plan,
                     current,
                     review_round=state.review_rounds,
@@ -391,7 +394,6 @@ class AgentWorkflowService:
                         include_e2e=True,
                     ),
                 )
-                state.stages.append(fix)
                 current[fix.agent_id.casefold()] = fix
                 self._raise_for_failed_stage(fix)
                 escalation = self._escalation_for(fix)
@@ -406,7 +408,7 @@ class AgentWorkflowService:
                 if tester_plan is not None:
                     retest = await self._run_stage(
                         context,
-                        state.plan_record,
+                        state,
                         tester_plan,
                         current,
                         review_round=state.review_rounds,
@@ -418,7 +420,6 @@ class AgentWorkflowService:
                             include_e2e=True,
                         ),
                     )
-                    state.stages.append(retest)
                     current[retest.agent_id.casefold()] = retest
                     self._raise_for_failed_stage(retest)
                     escalation = self._escalation_for(retest)
@@ -437,7 +438,7 @@ class AgentWorkflowService:
                 if e2e_plan is not None:
                     e2e_retest = await self._run_stage(
                         context,
-                        state.plan_record,
+                        state,
                         e2e_plan,
                         current,
                         review_round=state.review_rounds,
@@ -449,7 +450,6 @@ class AgentWorkflowService:
                             include_e2e=True,
                         ),
                     )
-                    state.stages.append(e2e_retest)
                     current[e2e_retest.agent_id.casefold()] = e2e_retest
                     self._raise_for_failed_stage(e2e_retest)
                     escalation = self._escalation_for(e2e_retest)
@@ -472,7 +472,7 @@ class AgentWorkflowService:
                     continue
                 reviewer = await self._run_stage(
                     context,
-                    state.plan_record,
+                    state,
                     reviewer_plan,
                     current,
                     review_round=state.review_rounds,
@@ -484,7 +484,6 @@ class AgentWorkflowService:
                         include_e2e=True,
                     ),
                 )
-                state.stages.append(reviewer)
                 current[reviewer.agent_id.casefold()] = reviewer
                 self._raise_for_failed_stage(reviewer)
                 escalation = self._escalation_for(reviewer)
@@ -507,13 +506,16 @@ class AgentWorkflowService:
     async def _run_stage(
         self,
         context: WorkflowContext,
-        plan_record: PlanRecord,
+        state: _RunState,
         plan_agent: dict[str, Any],
         prior_stages: dict[str, WorkflowStage],
         *,
         review_round: int | None,
         extra_artifacts: Sequence[ContextArtifact] = (),
     ) -> WorkflowStage:
+        plan_record = state.plan_record
+        state.active_stage = self._active_stage(plan_agent, plan_record, review_round)
+        self._persist_progress(context, state)
         stage = await self._run_stage_once(
             context,
             plan_record,
@@ -522,31 +524,34 @@ class AgentWorkflowService:
             review_round=review_round,
             extra_artifacts=extra_artifacts,
         )
-        if not (stage.status == "failed" and "agent_contract_invalid" in stage.errors):
-            return stage
-        # One bounded corrective re-dispatch: a model that produced a valid
-        # envelope but the wrong structured_result gets a chance to fix it
-        # before the whole Execution fails.
-        correction = ContextArtifact(
-            "contract_correction",
-            (
-                "Your previous result was rejected by the Runtime contract: "
-                f"{stage.summary}\n"
-                "Return exactly one JSON envelope. structured_result must be a JSON "
-                "object with the role-specific fields required by your instructions; "
-                "for the Tester that includes a boolean tests_passed and a commands "
-                "list of every command you ran with its actual result."
-            ),
-            "runtime",
-        )
-        return await self._run_stage_once(
-            context,
-            plan_record,
-            plan_agent,
-            prior_stages,
-            review_round=review_round,
-            extra_artifacts=tuple(extra_artifacts) + (correction,),
-        )
+        if stage.status == "failed" and "agent_contract_invalid" in stage.errors:
+            # One bounded corrective re-dispatch: a model that produced a valid
+            # envelope but the wrong structured_result gets a chance to fix it
+            # before the whole Execution fails.
+            correction = ContextArtifact(
+                "contract_correction",
+                (
+                    "Your previous result was rejected by the Runtime contract: "
+                    f"{stage.summary}\n"
+                    "Return exactly one JSON envelope. structured_result must be a JSON "
+                    "object with the role-specific fields required by your instructions; "
+                    "for the Tester that includes a boolean tests_passed and a commands "
+                    "list of every command you ran with its actual result."
+                ),
+                "runtime",
+            )
+            stage = await self._run_stage_once(
+                context,
+                plan_record,
+                plan_agent,
+                prior_stages,
+                review_round=review_round,
+                extra_artifacts=tuple(extra_artifacts) + (correction,),
+            )
+        state.active_stage = None
+        state.stages.append(stage)
+        self._persist_progress(context, state)
+        return stage
 
     async def _run_stage_once(
         self,
@@ -1158,9 +1163,13 @@ class AgentWorkflowService:
         state: _RunState,
         status: str,
         started_at: datetime,
-        finished_at: datetime,
+        finished_at: datetime | None,
         error: dict[str, Any] | None,
+        active_stage: WorkflowStage | None = None,
     ) -> WorkflowRecord:
+        stages = [stage.to_record() for stage in state.stages]
+        if active_stage is not None:
+            stages.append(active_stage.to_record())
         return WorkflowRecord(
             workflow_id=workflow_id,
             execution_id=context.execution_id,
@@ -1171,10 +1180,49 @@ class AgentWorkflowService:
             started_at=started_at,
             finished_at=finished_at,
             review_rounds=state.review_rounds,
-            stages=[stage.to_record() for stage in state.stages],
+            stages=stages,
             blocking_findings=[dict(item) for item in state.blocking_findings],
             error=error,
         )
+
+    @staticmethod
+    def _active_stage(
+        plan_agent: dict[str, Any],
+        plan_record: PlanRecord,
+        review_round: int | None,
+    ) -> WorkflowStage:
+        return WorkflowStage(
+            agent_id=str(plan_agent["agent_id"]),
+            order=int(plan_agent["order"]),
+            run_id=None,
+            status="running",
+            summary="",
+            report_markdown="",
+            structured_result={},
+            review_round=review_round,
+            plan_revision=plan_record.revision,
+        )
+
+    def _persist_progress(self, context: WorkflowContext, state: _RunState) -> None:
+        if not state.workflow_id or state.started_at is None:
+            return
+        record = self._record(
+            workflow_id=state.workflow_id,
+            context=context,
+            state=state,
+            status="running",
+            started_at=state.started_at,
+            finished_at=None,
+            error=None,
+            active_stage=state.active_stage,
+        )
+        try:
+            self._store.save(record)
+        except WorkflowStoreError:
+            logger.warning(
+                "workflow_progress_persist_failed",
+                extra={"context": {"execution_id": context.execution_id}},
+            )
 
 
 __all__ = [

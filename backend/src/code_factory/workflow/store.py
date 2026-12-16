@@ -85,7 +85,7 @@ class WorkflowRecord:
     plan_revision: int
     status: str
     started_at: datetime
-    finished_at: datetime
+    finished_at: datetime | None
     review_rounds: int
     stages: list[WorkflowStageRecord]
     blocking_findings: list[dict[str, Any]] = field(default_factory=list)
@@ -102,7 +102,7 @@ class WorkflowRecord:
             "plan_revision": self.plan_revision,
             "status": self.status,
             "started_at": as_iso(self.started_at),
-            "finished_at": as_iso(self.finished_at),
+            "finished_at": as_iso(self.finished_at) if self.finished_at is not None else None,
             "review_rounds": self.review_rounds,
             "stages": [stage.to_dict() for stage in self.stages],
             "blocking_findings": [dict(item) for item in self.blocking_findings],
@@ -121,7 +121,9 @@ class WorkflowRecord:
             plan_revision=int(raw["plan_revision"]),
             status=str(raw["status"]),
             started_at=parse_iso(str(raw["started_at"])),
-            finished_at=parse_iso(str(raw["finished_at"])),
+            finished_at=(
+                parse_iso(str(raw["finished_at"])) if raw.get("finished_at") is not None else None
+            ),
             review_rounds=int(raw.get("review_rounds", 0)),
             stages=[
                 WorkflowStageRecord.from_dict(item)
@@ -142,7 +144,7 @@ class WorkflowRecord:
             "plan_revision": self.plan_revision,
             "status": self.status,
             "started_at": as_iso(self.started_at),
-            "finished_at": as_iso(self.finished_at),
+            "finished_at": as_iso(self.finished_at) if self.finished_at is not None else None,
             "review_rounds": self.review_rounds,
             "stages": [stage.to_dict() for stage in self.stages],
             "blocking_findings": [dict(item) for item in self.blocking_findings],

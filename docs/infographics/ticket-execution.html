@@ -1,0 +1,751 @@
+<title>Ticket Execution</title>
+<meta name="claude:search" content="A landscape infographic of Code Factory's Ticket Execution process, drawn as a pastel clay journey: ten stations from the Jira launch gate through branch selection, fresh Workspace, INIT, Planner, engineering agents, Review-Fix, quality gates, one Runtime commit and push, and Jira publication. Rounded 3D clay tiles in peach, lavender, powder blue and sage on a dreamy cream sky, with guardrail facts below. Also called the end-to-end flow, pipeline, or MVP success workflow.">
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Baloo+2:wght@600;700;800&family=Nunito+Sans:wght@400;600;700;800&display=swap">
+
+<style>
+  /* Design plan — Color: cream ground, blush/peach/apricot, lavender, powder blue, sage, warm-plum ink.
+     Type: Baloo 2 for friendly rounded display, Nunito Sans for body and data labels.
+     Layout: a wide landscape panel; ten clay stations follow a serpentine trail, 5 + 5, guardrails below. */
+
+  :root {
+    --ground: #FCF6EE;
+    --ink: #3E3143;
+    --ink-soft: #6E6072;
+    --cream: #FFFBF4;
+    --peach: #F9D9BC;
+    --apricot: #F5C495;
+    --blush: #F6D3D6;
+    --lavender: #DBD1EF;
+    --sky: #CDE2F2;
+    --sage: #CDE2C9;
+    --hair: rgba(94, 70, 66, 0.13);
+    --shadow-card: 0 18px 32px rgba(94, 66, 58, 0.13), 0 4px 10px rgba(94, 66, 58, 0.06);
+    --font-display: "Baloo 2", "Trebuchet MS", system-ui, sans-serif;
+    --font-body: "Nunito Sans", "Segoe UI", system-ui, sans-serif;
+    color-scheme: light;
+  }
+
+  * { box-sizing: border-box; }
+
+  body {
+    margin: 0;
+    padding-left: max(16px, env(safe-area-inset-left, 0px));
+    padding-right: max(16px, env(safe-area-inset-right, 0px));
+    font-family: var(--font-body);
+    color: var(--ink);
+    background:
+      radial-gradient(1100px 480px at 8% -6%, #FFF4E4 0%, rgba(255, 244, 228, 0) 62%),
+      radial-gradient(900px 520px at 92% 2%, #F2E7F8 0%, rgba(242, 231, 248, 0) 58%),
+      linear-gradient(180deg, #FCF6EE 0%, #FBF2EC 42%, #F7EFF5 100%);
+  }
+
+  .page {
+    max-width: 1380px;
+    margin: 0 auto;
+    padding-block: clamp(30px, 4.5vw, 64px) 44px;
+  }
+
+  /* ---------- Masthead ---------- */
+
+  .masthead {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    padding: 0 4px;
+    margin-bottom: clamp(24px, 3vw, 40px);
+  }
+
+  .eyebrow {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font: 800 12.5px/1 var(--font-body);
+    letter-spacing: 0.16em;
+    text-transform: uppercase;
+    color: #8A6F7E;
+  }
+
+  .eyebrow .dot {
+    width: 11px;
+    height: 11px;
+    border-radius: 50%;
+    background: var(--apricot);
+    box-shadow: inset 0 1px 2px rgba(255, 255, 255, 0.8), 0 2px 4px rgba(120, 80, 60, 0.2);
+  }
+
+  h1 {
+    margin: 0;
+    font-family: var(--font-display);
+    font-weight: 800;
+    font-size: clamp(44px, 6vw, 82px);
+    line-height: 0.95;
+    letter-spacing: -0.015em;
+    color: var(--ink);
+    text-wrap: balance;
+  }
+
+  .lede {
+    margin: 0;
+    max-width: 660px;
+    font-size: clamp(17px, 1.55vw, 20px);
+    line-height: 1.5;
+    font-weight: 600;
+    color: var(--ink-soft);
+  }
+
+  .legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 4px;
+  }
+
+  .legend span {
+    font: 800 12.5px/1.2 var(--font-body);
+    padding: 7px 13px;
+    border-radius: 999px;
+    color: #6E5A6D;
+    background: rgba(255, 255, 255, 0.72);
+    border: 1px solid var(--hair);
+    box-shadow: inset 0 1px 0 #fff;
+  }
+
+  /* ---------- Landscape scene ---------- */
+
+  .scene {
+    position: relative;
+    isolation: isolate;
+    overflow: hidden;
+    border-radius: 38px;
+    padding: clamp(30px, 3.4vw, 52px) clamp(18px, 3vw, 44px) clamp(56px, 6vw, 84px);
+    background: linear-gradient(178deg, #FFF8EC 0%, #FBEFE8 38%, #EFE9F7 72%, #E4EDF5 100%);
+    box-shadow: inset 0 2px 0 rgba(255, 255, 255, 0.9), 0 26px 60px rgba(94, 66, 58, 0.12);
+  }
+
+  .sky {
+    position: absolute;
+    inset: 0;
+    z-index: 0;
+    pointer-events: none;
+  }
+
+  .sky .clouds,
+  .sky .hills,
+  .sky .plants {
+    position: absolute;
+    display: block;
+  }
+
+  .sky .clouds {
+    inset: 0;
+    width: 100%;
+    height: 100%;
+  }
+
+  .sky .hills {
+    left: 0;
+    right: 0;
+    bottom: 0;
+    width: 100%;
+    height: 58%;
+  }
+
+  .sky .plants {
+    bottom: 6px;
+    left: 18px;
+    width: 180px;
+    height: 90px;
+  }
+
+  .sky .plants.right {
+    left: auto;
+    right: 24px;
+    transform: scaleX(-1);
+  }
+
+  .journey-wrap { position: relative; }
+
+  .trail {
+    position: absolute;
+    inset: 0;
+    z-index: 0;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+  }
+
+  /* ---------- Journey grid ---------- */
+
+  .journey {
+    position: relative;
+    z-index: 1;
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: 22px;
+    align-items: start;
+  }
+
+  @media (min-width: 720px) {
+    .journey { grid-template-columns: repeat(2, 1fr); gap: 26px 20px; }
+  }
+
+  @media (min-width: 1180px) {
+    .journey { grid-template-columns: repeat(5, 1fr); gap: 52px 24px; }
+
+    /* Serpentine: stations 1–5 run left to right, 6–10 switch back right to left. */
+    .station:nth-child(6)  { grid-column: 5; grid-row: 2; }
+    .station:nth-child(7)  { grid-column: 4; grid-row: 2; }
+    .station:nth-child(8)  { grid-column: 3; grid-row: 2; }
+    .station:nth-child(9)  { grid-column: 2; grid-row: 2; }
+    .station:nth-child(10) { grid-column: 1; grid-row: 2; }
+
+    .station:nth-child(odd)  { transform: translateY(-4px); }
+    .station:nth-child(even) { transform: translateY(6px); }
+  }
+
+  /* ---------- Station cards ---------- */
+
+  .station {
+    --tint: var(--peach);
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+    padding: 28px 20px 20px;
+    border-radius: 24px;
+    border: 1px solid rgba(255, 255, 255, 0.92);
+    background: linear-gradient(165deg, #FFFDF8 0%, #FFF6EA 100%);
+    box-shadow: var(--shadow-card), inset 0 1px 0 #fff;
+    transition: transform 0.25s ease, box-shadow 0.25s ease;
+  }
+
+  .station:nth-child(1)  { --tint: var(--peach); }
+  .station:nth-child(2)  { --tint: var(--lavender); }
+  .station:nth-child(3)  { --tint: var(--sky); }
+  .station:nth-child(4)  { --tint: var(--sage); }
+  .station:nth-child(5)  { --tint: var(--blush); }
+  .station:nth-child(6)  { --tint: var(--apricot); }
+  .station:nth-child(7)  { --tint: var(--lavender); }
+  .station:nth-child(8)  { --tint: var(--sky); }
+  .station:nth-child(9)  { --tint: var(--sage); }
+  .station:nth-child(10) { --tint: var(--blush); }
+
+  @media (min-width: 1180px) {
+    .station:hover,
+    .station:focus-within {
+      transform: translateY(-7px);
+      box-shadow: 0 26px 44px rgba(94, 66, 58, 0.18), 0 6px 12px rgba(94, 66, 58, 0.08), inset 0 1px 0 #fff;
+    }
+  }
+
+  .tile {
+    width: 66px;
+    height: 66px;
+    border-radius: 22px;
+    display: grid;
+    place-items: center;
+    background:
+      radial-gradient(120% 95% at 28% 18%, rgba(255, 255, 255, 0.88) 0%, rgba(255, 255, 255, 0) 58%),
+      var(--tint);
+    box-shadow:
+      inset 0 3px 5px rgba(255, 255, 255, 0.8),
+      inset 0 -5px 9px rgba(120, 84, 66, 0.1),
+      0 10px 18px rgba(120, 84, 66, 0.16);
+    color: #4A3B4E;
+    margin-bottom: 3px;
+  }
+
+  .station:nth-child(3n + 1) .tile { transform: rotate(-3deg); }
+  .station:nth-child(3n + 2) .tile { transform: rotate(2.5deg); }
+  .station:nth-child(3n + 3) .tile { transform: rotate(-1.5deg); }
+
+  .tile svg {
+    width: 37px;
+    height: 37px;
+    display: block;
+  }
+
+  .num {
+    position: absolute;
+    top: 13px;
+    right: 13px;
+    font: 800 14px/1 var(--font-display);
+    color: #7A5F6C;
+    padding: 6px 9px;
+    border-radius: 999px;
+    background: #FFFDF7;
+    border: 1px solid var(--hair);
+    box-shadow: 0 3px 8px rgba(94, 66, 58, 0.12), inset 0 1px 0 #fff;
+  }
+
+  .station h2 {
+    margin: 2px 0 0;
+    font-family: var(--font-display);
+    font-weight: 700;
+    font-size: 20px;
+    line-height: 1.08;
+    letter-spacing: -0.005em;
+    color: var(--ink);
+  }
+
+  .station p {
+    margin: 0;
+    font-size: 14.3px;
+    line-height: 1.48;
+    font-weight: 600;
+    color: var(--ink-soft);
+  }
+
+  .chip {
+    margin-top: auto;
+    align-self: flex-start;
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 5px 11px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.78);
+    border: 1px solid var(--hair);
+    font: 800 11.5px/1.2 var(--font-body);
+    letter-spacing: 0.03em;
+    color: #7A5F6C;
+  }
+
+  .chip::before {
+    content: "";
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--tint);
+    box-shadow: inset 0 1px 1px rgba(255, 255, 255, 0.9), 0 1px 2px rgba(120, 84, 66, 0.25);
+    flex: none;
+  }
+
+  /* ---------- Finish ribbon ---------- */
+
+  .finish {
+    position: relative;
+    z-index: 1;
+    width: fit-content;
+    max-width: 100%;
+    margin: clamp(30px, 3.4vw, 44px) auto 0;
+    display: flex;
+    align-items: center;
+    gap: 15px;
+    padding: 12px 28px 12px 12px;
+    border-radius: 999px;
+    background: linear-gradient(150deg, #FDFFF7, #EFF7EA);
+    border: 1px solid rgba(255, 255, 255, 0.95);
+    box-shadow: var(--shadow-card), inset 0 1px 0 #fff;
+  }
+
+  .finish .flag {
+    width: 54px;
+    height: 54px;
+    flex: none;
+    border-radius: 50%;
+    display: grid;
+    place-items: center;
+    color: #4E6B49;
+    background:
+      radial-gradient(120% 95% at 30% 20%, rgba(255, 255, 255, 0.9) 0%, rgba(255, 255, 255, 0) 60%),
+      var(--sage);
+    box-shadow:
+      inset 0 3px 5px rgba(255, 255, 255, 0.85),
+      inset 0 -4px 8px rgba(84, 110, 78, 0.16),
+      0 8px 16px rgba(84, 110, 78, 0.2);
+  }
+
+  .finish .flag svg { width: 30px; height: 30px; display: block; }
+
+  .finish strong {
+    display: block;
+    font-family: var(--font-display);
+    font-weight: 800;
+    font-size: 21px;
+    line-height: 1.1;
+    color: var(--ink);
+  }
+
+  .finish small {
+    display: block;
+    margin-top: 3px;
+    font-size: 13.5px;
+    line-height: 1.4;
+    font-weight: 700;
+    color: var(--ink-soft);
+  }
+
+  /* ---------- Guardrails ---------- */
+
+  .guardrails {
+    margin-top: clamp(34px, 4vw, 56px);
+    padding: 0 4px;
+  }
+
+  .guardrails h2 {
+    margin: 0 0 18px;
+    font-family: var(--font-display);
+    font-weight: 800;
+    font-size: clamp(24px, 2.4vw, 32px);
+    letter-spacing: -0.01em;
+    color: var(--ink);
+  }
+
+  .guard-grid {
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: 16px;
+  }
+
+  @media (min-width: 720px)  { .guard-grid { grid-template-columns: repeat(2, 1fr); } }
+  @media (min-width: 1100px) { .guard-grid { grid-template-columns: repeat(4, 1fr); } }
+
+  .guard {
+    padding: 22px 20px 19px;
+    border-radius: 22px;
+    background: rgba(255, 255, 255, 0.58);
+    border: 1px solid rgba(255, 255, 255, 0.9);
+    box-shadow: 0 10px 22px rgba(94, 66, 58, 0.07), inset 0 1px 0 #fff;
+  }
+
+  .guard .big {
+    width: 58px;
+    height: 58px;
+    border-radius: 50%;
+    display: grid;
+    place-items: center;
+    margin-bottom: 13px;
+    font-family: var(--font-display);
+    font-weight: 800;
+    font-size: 30px;
+    line-height: 1;
+    color: #5C4757;
+    background:
+      radial-gradient(120% 95% at 30% 20%, rgba(255, 255, 255, 0.9) 0%, rgba(255, 255, 255, 0) 60%),
+      var(--tint, var(--peach));
+    box-shadow:
+      inset 0 3px 5px rgba(255, 255, 255, 0.85),
+      inset 0 -4px 8px rgba(120, 84, 66, 0.12),
+      0 7px 14px rgba(120, 84, 66, 0.16);
+  }
+
+  .guard:nth-child(1) .big { --tint: var(--peach); }
+  .guard:nth-child(2) .big { --tint: var(--lavender); }
+  .guard:nth-child(3) .big { --tint: var(--sky); }
+  .guard:nth-child(4) .big { --tint: var(--sage); }
+
+  .guard h3 {
+    margin: 0 0 5px;
+    font-family: var(--font-display);
+    font-weight: 700;
+    font-size: 18.5px;
+    line-height: 1.15;
+    color: var(--ink);
+  }
+
+  .guard p {
+    margin: 0;
+    font-size: 13.8px;
+    line-height: 1.45;
+    font-weight: 600;
+    color: var(--ink-soft);
+  }
+
+  /* ---------- Footer ---------- */
+
+  .foot {
+    margin-top: clamp(30px, 4vw, 48px);
+    padding: 18px 4px 0;
+    border-top: 1px solid var(--hair);
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px 24px;
+    justify-content: space-between;
+    font-size: 12.5px;
+    font-weight: 700;
+    color: #8B7787;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .station, .station:hover, .station:focus-within { transition: none; transform: none; }
+  }
+
+  @media (max-width: 719px) {
+    .scene { border-radius: 28px; }
+    .station { padding: 24px 18px 18px; }
+    .finish { border-radius: 26px; }
+  }
+</style>
+
+<main class="page">
+
+  <header class="masthead">
+    <div class="eyebrow"><span class="dot" aria-hidden="true"></span>Code Factory · Core process</div>
+    <h1>Ticket Execution</h1>
+    <p class="lede">One Jira ticket in. One verified commit, one Jira update, out.</p>
+    <div class="legend" role="list">
+      <span role="listitem">one global Worker</span>
+      <span role="listitem">one fresh clone per attempt</span>
+      <span role="listitem">one common commit</span>
+    </div>
+  </header>
+
+  <section class="scene" aria-label="The Ticket Execution journey, ten stations">
+    <div class="sky" aria-hidden="true">
+      <svg class="clouds" viewBox="0 0 1400 760" preserveAspectRatio="xMidYMid slice">
+        <g fill="#FFFFFF" opacity="0.62">
+          <g transform="translate(190 96)">
+            <ellipse cx="0" cy="0" rx="62" ry="24"/>
+            <ellipse cx="52" cy="8" rx="46" ry="19"/>
+            <ellipse cx="-48" cy="10" rx="42" ry="17"/>
+          </g>
+          <g transform="translate(1130 74) scale(0.9)">
+            <ellipse cx="0" cy="0" rx="58" ry="22"/>
+            <ellipse cx="48" cy="7" rx="42" ry="17"/>
+            <ellipse cx="-44" cy="9" rx="38" ry="15"/>
+          </g>
+          <g transform="translate(760 44) scale(0.62)" opacity="0.8">
+            <ellipse cx="0" cy="0" rx="58" ry="22"/>
+            <ellipse cx="48" cy="7" rx="42" ry="17"/>
+            <ellipse cx="-44" cy="9" rx="38" ry="15"/>
+          </g>
+        </g>
+      </svg>
+
+      <svg class="hills" viewBox="0 0 1400 380" preserveAspectRatio="none">
+        <path d="M0 196 Q 190 96 390 152 T 770 140 T 1120 118 T 1400 172 V380 H0 Z" fill="#C7DCC4" opacity="0.52"/>
+        <path d="M0 254 Q 270 152 530 222 T 1020 212 T 1400 244 V380 H0 Z" fill="#F1CFCF" opacity="0.46"/>
+        <path d="M0 306 Q 310 244 630 292 T 1400 282 V380 H0 Z" fill="#BFD6EE" opacity="0.5"/>
+      </svg>
+
+      <svg class="plants" viewBox="0 0 180 90">
+        <g fill="none" stroke="#A9C7A4" stroke-width="6.5" stroke-linecap="round" opacity="0.9">
+          <path d="M34 88 V 40"/>
+          <path d="M34 66 Q 12 58 6 34"/>
+          <path d="M34 56 Q 54 50 62 28"/>
+          <path d="M104 88 V 56"/>
+          <path d="M104 74 Q 90 68 86 52"/>
+        </g>
+      </svg>
+      <svg class="plants right" viewBox="0 0 180 90">
+        <g fill="none" stroke="#A9C7A4" stroke-width="6.5" stroke-linecap="round" opacity="0.9">
+          <path d="M34 88 V 42"/>
+          <path d="M34 68 Q 14 60 8 36"/>
+          <path d="M34 58 Q 52 52 60 30"/>
+          <path d="M108 88 V 62"/>
+          <path d="M108 78 Q 122 72 126 56"/>
+        </g>
+      </svg>
+    </div>
+
+    <div class="journey-wrap">
+      <svg class="trail" viewBox="0 0 1000 620" preserveAspectRatio="none" aria-hidden="true">
+        <defs>
+          <linearGradient id="trailGrad" x1="0" y1="0" x2="1" y2="0">
+            <stop offset="0" stop-color="#F7CFA8"/>
+            <stop offset="0.5" stop-color="#E4C9E8"/>
+            <stop offset="1" stop-color="#C9DDF0"/>
+          </linearGradient>
+        </defs>
+        <path d="M 42 150 H 886 C 966 150 966 470 886 470 H 42" fill="none" stroke="url(#trailGrad)" stroke-width="54" stroke-linecap="round" opacity="0.58"/>
+        <path d="M 42 150 H 886 C 966 150 966 470 886 470 H 42" fill="none" stroke="#FFFDF8" stroke-width="5.5" stroke-dasharray="1 26" stroke-linecap="round" opacity="0.9"/>
+      </svg>
+
+      <div class="journey">
+
+        <article class="station">
+          <span class="num">1</span>
+          <div class="tile" aria-hidden="true">
+            <svg viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M13 12h22a4 4 0 0 1 4 4v3.5a4.5 4.5 0 0 0 0 9V32a4 4 0 0 1-4 4H13a4 4 0 0 1-4-4v-3.5a4.5 4.5 0 0 0 0-9V16a4 4 0 0 1 4-4Z"/>
+              <path d="M17 20h6M17 28h4"/>
+            </svg>
+          </div>
+          <h2>Launch gate</h2>
+          <p>Runtime reads the Jira issue as you. In Review or Done blocks the launch; a busy Worker rejects it.</p>
+          <span class="chip">fails closed</span>
+        </article>
+
+        <article class="station">
+          <span class="num">2</span>
+          <div class="tile" aria-hidden="true">
+            <svg viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="14" cy="13" r="4.2"/>
+              <circle cx="14" cy="35" r="4.2"/>
+              <circle cx="34" cy="19" r="4.2"/>
+              <path d="M14 17.5v13"/>
+              <path d="M18.3 13H24a7 7 0 0 1 7 5.3"/>
+            </svg>
+          </div>
+          <h2>Task branch</h2>
+          <p>Find the real default branch, reuse a branch carrying the Jira key, or create one from the default.</p>
+          <span class="chip">feature/KEY-slug</span>
+        </article>
+
+        <article class="station">
+          <span class="num">3</span>
+          <div class="tile" aria-hidden="true">
+            <svg viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="17" y="10" width="21" height="21" rx="6" opacity="0.45"/>
+              <rect x="10" y="17" width="21" height="21" rx="6"/>
+              <path d="M20.5 27.5h0" opacity="0"/>
+              <path d="M20.5 23v8M16.5 27h8"/>
+            </svg>
+          </div>
+          <h2>Fresh Workspace</h2>
+          <p>Every attempt is a new ordinary git clone of the task branch. Retries are new Executions with new IDs.</p>
+          <span class="chip">every attempt</span>
+        </article>
+
+        <article class="station">
+          <span class="num">4</span>
+          <div class="tile" aria-hidden="true">
+            <svg viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M14 9h12l8 8v18a4 4 0 0 1-4 4H14a4 4 0 0 1-4-4V13a4 4 0 0 1 4-4Z"/>
+              <path d="M26 9v8h8"/>
+              <path d="M17 24h9M17 30h6"/>
+              <path d="M33 27l1.1 3.1 3.1 1.1-3.1 1.1L33 36l-1.1-3.7-3.1-1.1 3.1-1.1L33 27Z" fill="currentColor" stroke="none" opacity="0.55"/>
+            </svg>
+          </div>
+          <h2>INIT if needed</h2>
+          <p>Regenerate CODE_FACTORY.md when its Last Updated date is older than 14 days; the same Workspace carries on.</p>
+          <span class="chip">&gt; 14 days stale</span>
+        </article>
+
+        <article class="station">
+          <span class="num">5</span>
+          <div class="tile" aria-hidden="true">
+            <svg viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="11" y="11" width="26" height="30" rx="6"/>
+              <rect x="18" y="7" width="12" height="8" rx="3.5"/>
+              <path d="M17 23h14M17 30h9"/>
+            </svg>
+          </div>
+          <h2>Planner</h2>
+          <p>A schema-v1 Execution Plan from the ticket, the profile, and the agent catalog. Runtime validates it.</p>
+          <span class="chip">max 5 attempts</span>
+        </article>
+
+        <article class="station">
+          <span class="num">6</span>
+          <div class="tile" aria-hidden="true">
+            <svg viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="14" cy="16" r="5"/>
+              <circle cx="34" cy="16" r="5"/>
+              <circle cx="24" cy="34" r="5"/>
+              <path d="M18.5 18.8 21 22M29.5 18.8 27 22"/>
+            </svg>
+          </div>
+          <h2>Engineering agents</h2>
+          <p>Analyst and Codebase Analyst, then Developer, Tester, and Reviewer, in plan order. Explicit artifacts only.</p>
+          <span class="chip">no chat history</span>
+        </article>
+
+        <article class="station">
+          <span class="num">7</span>
+          <div class="tile" aria-hidden="true">
+            <svg viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 22a12 12 0 0 1 20-8"/>
+              <path d="M32 8v6h-6"/>
+              <path d="M36 26a12 12 0 0 1-20 8"/>
+              <path d="M16 40v-6h6"/>
+            </svg>
+          </div>
+          <h2>Review-Fix</h2>
+          <p>Reviewer findings and failing mandatory tests go back to the Developer, then retest and re-review.</p>
+          <span class="chip">5 rounds total</span>
+        </article>
+
+        <article class="station">
+          <span class="num">8</span>
+          <div class="tile" aria-hidden="true">
+            <svg viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M24 8l13 4.6V23c0 8.3-5.4 14.2-13 17-7.6-2.8-13-8.7-13-17V12.6L24 8Z"/>
+              <path d="M18 23.5l4.2 4.3 8-8.4"/>
+            </svg>
+          </div>
+          <h2>Quality gates</h2>
+          <p>Every blocking gate must pass. A failure that stays unrepaired ends the Execution as Failed.</p>
+          <span class="chip">all blocking</span>
+        </article>
+
+        <article class="station">
+          <span class="num">9</span>
+          <div class="tile" aria-hidden="true">
+            <svg viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="24" cy="34" r="5"/>
+              <path d="M24 29V13"/>
+              <path d="M17 20l7-7 7 7"/>
+            </svg>
+          </div>
+          <h2>Commit &amp; push</h2>
+          <p>One common commit including CODE_FACTORY.md, secrets excluded. A verified push is the publication boundary.</p>
+          <span class="chip">5 tries · 2/4/8/16 s</span>
+        </article>
+
+        <article class="station">
+          <span class="num">10</span>
+          <div class="tile" aria-hidden="true">
+            <svg viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M10 17a6 6 0 0 1 6-6h16a6 6 0 0 1 6 6v7a6 6 0 0 1-6 6H21l-8 7v-7.4A6 6 0 0 1 10 24v-7Z"/>
+              <path d="M17 21l4 4 8-8"/>
+            </svg>
+          </div>
+          <h2>Jira publication</h2>
+          <p>Comment, then move to In Review, with tools discovered live. Jira is tracked and retried apart from Git.</p>
+          <span class="chip">retryable</span>
+        </article>
+
+      </div>
+    </div>
+
+    <div class="finish">
+      <span class="flag" aria-hidden="true">
+        <svg viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M16 40V9"/>
+          <path d="M16 11h18l-4.5 7L34 25H16"/>
+        </svg>
+      </span>
+      <div>
+        <strong>Execution Completed</strong>
+        <small>Git lands first; a failed Jira update stays retryable without rerunning development.</small>
+      </div>
+    </div>
+  </section>
+
+  <section class="guardrails" aria-labelledby="guard-title">
+    <h2 id="guard-title">What never changes</h2>
+    <div class="guard-grid">
+      <article class="guard">
+        <div class="big" aria-hidden="true">1</div>
+        <h3>One execution at a time</h3>
+        <p>A busy Worker rejects the launch instead of queueing it.</p>
+      </article>
+      <article class="guard">
+        <div class="big" aria-hidden="true">5</div>
+        <h3>Five execution states</h3>
+        <p>Running, Completed, Failed, Cancelled, Interrupted.</p>
+      </article>
+      <article class="guard">
+        <div class="big" aria-hidden="true">0</div>
+        <h3>Zero agent Git writes</h3>
+        <p>Agents never commit, push, open a PR, or transition Jira.</p>
+      </article>
+      <article class="guard">
+        <div class="big" aria-hidden="true">1</div>
+        <h3>One fresh clone per attempt</h3>
+        <p>No reused Workspace, no worktree, no merge or rebase.</p>
+      </article>
+    </div>
+  </section>
+
+  <footer class="foot">
+    <span>Code Factory · Ticket Execution · MVP, Phase 11</span>
+    <span>Sources: master architecture §23 · AGENT_WORKFLOW.md · GIT_JIRA_PUBLICATION.md</span>
+  </footer>
+
+</main>

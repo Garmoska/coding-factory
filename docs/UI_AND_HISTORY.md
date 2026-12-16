@@ -12,15 +12,27 @@ publication separation, and secret handling remain server-enforced.
 
 ```powershell
 cd backend
-uv run uvicorn --factory code_factory.main:create_app --reload --port 8000
+uv run uvicorn --factory code_factory.main:create_app --reload --reload-dir src --port 8000
 
 cd frontend
 npm install
 npm run dev        # http://localhost:5173, proxies /api to 127.0.0.1:8000
 ```
 
-The Vite dev server proxies `/api` to the backend. The session cookie and CSRF
-token therefore travel through the same browser origin as the app.
+`--reload-dir src` is required: without it the reloader also watches
+`backend/var/workspaces`, and workspace `.py` files trigger a server shutdown
+that freezes monitor polling until the Execution concludes.
+
+The Vite dev server proxies `/api` to the backend at `http://127.0.0.1:8000`
+internally. The session cookie and CSRF token therefore travel through the same
+browser origin as the app.
+
+Use `http://localhost:5173` in the browser (not `127.0.0.1:5173`; the dev server
+redirects `127.0.0.1` to `localhost`). The default OAuth redirect URIs are
+`http://localhost:8000/api/integrations/{atlassian,github}/callback`. Cookies
+ignore ports, so the session cookie set on `localhost:5173` is sent to the
+callback on `localhost:8000`. `localhost` and `127.0.0.1` are different hosts
+for cookies; using one host consistently is required.
 
 ## Pages and data sources
 
@@ -53,20 +65,38 @@ token therefore travel through the same browser origin as the app.
 - A busy Worker disables the launch form. There is no queue, no queued record,
   and no optimistic `Queued` state.
 
-**Launch form**
+**Launch form (guided steps)**
 
-- Jira issue key (validated client-side against the same uppercase key shape,
-  and validated again by the backend).
-- Optional issue load: `GET /api/integrations/atlassian/issues/{key}` previews
-  the ticket fields. The launch task text is read from Jira by the backend;
-  the UI does not supply requirements.
-- GitHub repository owner/name, with optional repository search through
-  `GET /api/integrations/github/repositories?query=...`.
-- Optional source-branch override; normally the backend derives or reuses the
-  task branch.
-- `POST /api/executions` includes the CSRF token. A `worker_busy`,
-  `duplicate_execution`, `github_not_connected`, `llm_unavailable`, or
-  validation error is rendered as an actionable message.
+The Execute tab presents the launch as an ordered flow. Every step stays visible;
+the first incomplete step is highlighted and completed steps show a check.
+
+1. **Connect integrations** — a compact rail with Jira, GitHub, and LLM tiles.
+   Jira/GitHub show the per-user `GET /api/integrations/{provider}/status` and
+   expose Connect/Reconnect, starting the same OAuth popup used by Settings.
+   LLM is backend-configured and exposes Recheck, which calls
+   `POST /api/integrations/llm/readiness/refresh`; it has no OAuth connection.
+2. **Select a repository** — GitHub owner/name, pasted repository URL, or a
+   result from `GET /api/integrations/github/repositories?query=...`.
+3. **Select a Jira ticket** — Jira project and issue key (validated client-side
+   against the same uppercase key shape and again by the backend). Suggested
+   projects/issues come from the caller's History. Optional issue load:
+   `GET /api/integrations/atlassian/issues/{key}` previews the ticket fields.
+   The launch task text is read from Jira by the backend; the UI does not
+   supply requirements.
+4. **Launch** — a summary of the selected repository and ticket plus the
+   optional source-branch override; normally the backend derives or reuses the
+   task branch.
+
+The selected repository, Jira project, issue key, and source-branch override are
+cached per user in `localStorage` under
+`code-factory:launch:v1:<userKey>`. The draft is a browser-local convenience
+only: no credential is stored, nothing is sent to the backend, and cookies are
+not used because the value exceeds cookie limits and does not belong on every
+request. A malformed or older cached draft is ignored.
+
+`POST /api/executions` includes the CSRF token. A `worker_busy`,
+`duplicate_execution`, `github_not_connected`, `llm_unavailable`, or
+validation error is rendered as an actionable message.
 
 **Execution monitor**
 
@@ -78,7 +108,7 @@ The monitor loads these owner-authorized endpoints:
 | `GET /api/executions/{id}/history` | Event timeline and reports metadata |
 | `GET /api/executions/{id}/init` | Separate INIT status/result |
 | `GET /api/executions/{id}/plan` | Planned agent sequence, gates, plan attempts |
-| `GET /api/executions/{id}/workflow` | Completed stage summaries, reports, structured results, verdicts, blocking findings |
+| `GET /api/executions/{id}/workflow` | Live workflow status and completed/active stage summaries, reports, structured results, verdicts, blocking findings |
 | `GET /api/executions/{id}/configuration` | Pending/resolved configuration requests |
 | `GET /api/executions/{id}/publication` | Separate Git and Jira publication records and attempts |
 | `POST /api/executions/{id}/cancel` | Valid only while the Execution is `Running` |
@@ -99,6 +129,8 @@ Display rules:
 - Cancellation is offered only while the Execution is `Running`.
 - Agent stage views show `summary`, the final Markdown report, and the structured
   result. They do not contain private model reasoning or conversation history.
+  While the workflow is running, the monitor polls the persisted workflow record
+  and shows completed stages plus the currently running agent.
 - Diagnostics show safe errors, diagnostic lines, and History events. Secret
   values, tokens, and stack traces are never rendered.
 

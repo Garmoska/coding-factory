@@ -249,9 +249,10 @@ export default function App({ pollIntervalMs = 2000 }: { pollIntervalMs?: number
     { enabled: session !== null, refreshKey: `${selectedId ?? ''}:${refreshNonce}` },
   )
 
-  // ---- settings data --------------------------------------------------
+  // ---- integration status data ---------------------------------------
+  // Both Execute (step 1 rail) and Settings display live connection state.
   useEffect(() => {
-    if (!session || tab !== 'settings') {
+    if (!session || (tab !== 'settings' && tab !== 'execute')) {
       return
     }
     let cancelled = false
@@ -551,6 +552,17 @@ export default function App({ pollIntervalMs = 2000 }: { pollIntervalMs?: number
   const bundleLoading =
     selectedId !== null && (bundle === null || bundle.execution.execution_id !== selectedId)
 
+  const knownProjects = Array.from(
+    new Set(
+      executions
+        .map((record) => record.jira_issue_key.split('-')[0])
+        .filter((project): project is string => Boolean(project)),
+    ),
+  ).sort()
+  const knownIssueKeys = Array.from(
+    new Set(executions.map((record) => record.jira_issue_key)),
+  )
+
   return (
     <main className="app-shell">
       <header className="app-header">
@@ -650,6 +662,16 @@ export default function App({ pollIntervalMs = 2000 }: { pollIntervalMs?: number
                 onLaunch={handleLaunch}
                 onLoadIssue={handleLoadIssue}
                 onSearchRepositories={handleSearchRepositories}
+                userKey={session.user.user_key}
+                atlassianStatus={settings.atlassian}
+                githubStatus={settings.github}
+                llmStatus={settings.llm?.status ?? readiness?.integrations.llm.status ?? null}
+                connectingProvider={connectingProvider}
+                refreshingLlm={refreshingTarget === 'llm'}
+                knownProjects={knownProjects}
+                knownIssueKeys={knownIssueKeys}
+                onConnect={handleConnect}
+                onRecheckLlm={() => handleRefreshTarget('llm')}
               />
               <ExecutionDetail
                 bundle={bundle}
@@ -708,10 +730,6 @@ export default function App({ pollIntervalMs = 2000 }: { pollIntervalMs?: number
           )}
         </>
       )}
-
-      <footer>
-        <span>Phase 10 · UI, History, and operational visibility</span>
-      </footer>
     </main>
   )
 }

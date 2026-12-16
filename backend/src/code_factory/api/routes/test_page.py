@@ -111,7 +111,7 @@ TEST_PAGE_HTML = """<!doctype html>
     <p>Development-only page for exercising the Phase 2 identity and integration endpoints.
     It logs in automatically as the configured local user on load.</p>
     <div id="origin-warning" class="banner warn" hidden>
-      For OAuth, open this page at <code>http://127.0.0.1:8000/test</code> (the default
+      For OAuth, open this page at <code>http://localhost:8000/test</code> (the default
       redirect origin), or change the Atlassian/GitHub redirect URIs to this origin.
       Cookies are not shared between <code>localhost</code> and <code>127.0.0.1</code>.
     </div>
@@ -427,7 +427,7 @@ TEST_PAGE_HTML = """<!doctype html>
   $("repo-read").addEventListener("click", readRepository);
   $("llm-check").addEventListener("click", checkLlm);
 
-  if (window.location.origin !== "http://127.0.0.1:8000") {
+  if (window.location.origin !== "http://localhost:8000") {
     $("origin-warning").hidden = false;
   }
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import uuid
@@ -472,6 +473,53 @@ async def test_workflow_runs_plan_in_order_and_persists_reports(
     assert record.status == "completed"
     assert len(record.stages) == 4
     assert record.stages[0].report_markdown.startswith("## Report")
+
+
+async def test_workflow_persists_live_progress_while_running(tmp_path: Path) -> None:
+    developer_started = asyncio.Event()
+    release_developer = asyncio.Event()
+
+    async def developer(agent_id: str, call: int, messages, tools) -> LlmResponse:
+        developer_started.set()
+        await release_developer.wait()
+        return envelope(agent_id)
+
+    handler = RoleHandler(overrides={DEVELOPER_AGENT_ID: developer})
+    (
+        service,
+        context,
+        provider,
+        storage,
+        workflow_store,
+        run_store,
+        registry,
+        repo,
+        sleeps,
+    ) = build_workflow(tmp_path, handler=handler)
+    plan = _plan_record(registry, context, _full_plan(context))
+
+    run_task = asyncio.create_task(service.run(context, plan=plan))
+    try:
+        await asyncio.wait_for(developer_started.wait(), timeout=5)
+        live = workflow_store.get(user_key="alice", execution_id=context.execution_id)
+        assert live is not None
+        assert live.status == "running"
+        assert live.finished_at is None
+        assert [stage.agent_id for stage in live.stages] == [
+            ANALYST_AGENT_ID,
+            DEVELOPER_AGENT_ID,
+        ]
+        assert live.stages[0].status == "completed"
+        assert live.stages[1].status == "running"
+    finally:
+        release_developer.set()
+    result = await asyncio.wait_for(run_task, timeout=5)
+    assert result.status == "completed"
+    final = workflow_store.get(user_key="alice", execution_id=context.execution_id)
+    assert final is not None
+    assert final.status == "completed"
+    assert final.finished_at is not None
+    assert [stage.status for stage in final.stages] == ["completed"] * 4
 
 
 async def test_review_fix_loop_runs_fix_retest_and_recheck(

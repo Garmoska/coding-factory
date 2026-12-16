@@ -76,9 +76,10 @@ MVP deliberately does **not** do.
 
 ## UI and observability
 
-19. **Live per-stage progress is contract-limited.** The workflow record is
-    persisted when the workflow finishes; during `agent_workflow` the UI shows
-    the current phase and planned stages.
+19. **Live per-stage progress shows stage boundaries, not tool-level activity.**
+    The workflow record is persisted while running with completed stages and
+    the active stage; detailed tool-call progress remains internal to the Agent
+    Runtime until the stage finishes.
 20. **History grouping is client-side.** `GET /api/executions` returns a flat
     owner-scoped list.
 21. **Retry delay display is computed from attempt timestamps.** The fixed
