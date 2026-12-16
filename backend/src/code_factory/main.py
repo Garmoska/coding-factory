@@ -91,7 +91,19 @@ def create_app(
     provider, and the Runtime-owned engineering workflow.
     """
     settings = settings or load_settings()
-    configure_logging(settings)
+    secret_values = [
+        value.get_secret_value()
+        for value in (
+            settings.secret_key,
+            settings.token_encryption_key,
+            settings.llm_api_key,
+            settings.atlassian_client_secret,
+            settings.github_client_secret,
+        )
+        if value is not None
+    ]
+    redactor = SecretRedactor(secret_values)
+    configure_logging(settings, redactor=redactor)
 
     storage = JsonFileStorage(settings.storage_root)
     sessions = SessionStore(
@@ -153,18 +165,6 @@ def create_app(
         WorkerClaimStore(storage),
     )
 
-    secret_values = [
-        value.get_secret_value()
-        for value in (
-            settings.secret_key,
-            settings.token_encryption_key,
-            settings.llm_api_key,
-            settings.atlassian_client_secret,
-            settings.github_client_secret,
-        )
-        if value is not None
-    ]
-    redactor = SecretRedactor(secret_values)
     configuration_store = JsonConfigurationStore(storage)
     configuration_service = ConfigurationService(
         configuration_store,

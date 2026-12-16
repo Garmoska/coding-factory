@@ -9,6 +9,7 @@ from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any
 
+from ..tools.redaction import SecretRedactor
 from .config import Settings
 
 SENSITIVE_KEY_PATTERN = re.compile(
@@ -39,9 +40,15 @@ def _redact(value: Any, secrets: Sequence[str]) -> Any:
 class JsonFormatter(logging.Formatter):
     """Render log records as single-line JSON with redacted context."""
 
-    def __init__(self, secrets: Sequence[str] | None = None) -> None:
+    def __init__(
+        self,
+        secrets: Sequence[str] | None = None,
+        *,
+        redactor: SecretRedactor | None = None,
+    ) -> None:
         super().__init__()
         self._secrets = tuple(secret for secret in (secrets or ()) if secret)
+        self._redactor = redactor
 
     def format(self, record: logging.LogRecord) -> str:
         payload: dict[str, Any] = {
@@ -57,13 +64,20 @@ class JsonFormatter(logging.Formatter):
         if record.exc_info:
             payload["exception"] = self.formatException(record.exc_info)
 
-        return json.dumps(_redact(payload, self._secrets), ensure_ascii=False, default=str)
+        safe_payload = _redact(payload, self._secrets)
+        if self._redactor is not None:
+            safe_payload = self._redactor.redact(safe_payload)
+        return json.dumps(safe_payload, ensure_ascii=False, default=str)
 
 
-def configure_logging(settings: Settings) -> None:
+def configure_logging(
+    settings: Settings,
+    *,
+    redactor: SecretRedactor | None = None,
+) -> None:
     """Configure root logging once, redacting configured secret values."""
     secrets = [settings.secret_key.get_secret_value()] if settings.secret_key else []
-    formatter = JsonFormatter(secrets=secrets)
+    formatter = JsonFormatter(secrets=secrets, redactor=redactor)
 
     root = logging.getLogger()
     root.setLevel(settings.log_level)

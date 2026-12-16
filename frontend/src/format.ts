@@ -295,7 +295,13 @@ export function jiraRetryable(
   if (git?.status !== 'published') {
     return false
   }
-  return jira?.status === 'failed' || jira?.status === 'partial'
+  return (
+    jira?.status === 'failed' ||
+    jira?.status === 'partial' ||
+    (jira?.status === 'succeeded' &&
+      jira.comment_posted === true &&
+      jira.transition_status === 'unavailable')
+  )
 }
 
 export function jsonText(value: unknown): string {

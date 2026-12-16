@@ -37,7 +37,7 @@ _ON_HOLD_ALIASES = (
 
 
 def _text(option: TransitionOption) -> str:
-    return f"{option.name} {option.target_status or ''}".casefold()
+    return (option.target_status or option.name).casefold()
 
 
 def _word(alias: str, text: str) -> bool:
@@ -50,11 +50,9 @@ def _best(options: list[TransitionOption], aliases: tuple[str, ...]) -> Transiti
         text = _text(option)
         for rank, alias in enumerate(aliases):
             if _word(alias, text):
-                # Earlier (more specific) aliases win; a destination status
-                # match is preferred over only a transition name match.
+                # Earlier (more specific) aliases win. When Jira supplies a
+                # destination, only that status determines the transition.
                 score = (len(aliases) - rank) * 10
-                if option.target_status and _word(alias, option.target_status.casefold()):
-                    score += 5
                 scored.append((score, option))
                 break
     if not scored:

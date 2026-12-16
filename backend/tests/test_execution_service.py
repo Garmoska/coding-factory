@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from pathlib import Path
 
@@ -296,6 +297,40 @@ def test_cancel_is_idempotent(tmp_path: Path) -> None:
     assert cancelled.finished_at is not None
     assert cancel_events(harness, record) == 1
     assert harness.worker.observe() is None
+
+
+async def test_cancel_keeps_worker_claim_until_async_launch_unwinds(tmp_path: Path) -> None:
+    harness = build_execution_harness(tmp_path)
+    record = launch_execution(harness)
+    task = asyncio.current_task()
+    assert task is not None
+    harness.manager._launch_tasks[record.execution_id] = task
+
+    harness.manager.cancel("alice", record.execution_id)
+
+    assert harness.worker.observe() is not None
+    harness.manager._finish_launch_task(task)
+    assert harness.worker.observe() is None
+
+
+def test_cancel_is_rejected_during_git_publication(tmp_path: Path) -> None:
+    harness = build_execution_harness(tmp_path)
+    record = launch_execution(harness)
+    record.phase = "publishing_git"
+    harness.store.save(record)
+    controller = harness.manager._controller_for(record.execution_id)
+    assert controller is not None
+
+    with pytest.raises(ExecutionServiceError) as error:
+        harness.manager.cancel("alice", record.execution_id)
+
+    assert error.value.code == "cancellation_unavailable"
+    assert error.value.status_code == 409
+    assert controller.is_cancelled is False
+    assert harness.worker.observe() is not None
+    record.phase = "ticket_execution_ready"
+    harness.store.save(record)
+    harness.manager.cancel("alice", record.execution_id)
 
 
 def cancel_events(harness, record) -> int:

@@ -4,12 +4,19 @@ from __future__ import annotations
 
 import json
 import logging
+import sys
 from typing import Any
 
 from code_factory.core.logging import REDACTED, JsonFormatter
+from code_factory.tools.redaction import SecretRedactor
 
 
-def _format(message: str, context: Any = None, secrets: tuple[str, ...] = ()) -> dict[str, Any]:
+def _format(
+    message: str,
+    context: Any = None,
+    secrets: tuple[str, ...] = (),
+    redactor: SecretRedactor | None = None,
+) -> dict[str, Any]:
     record = logging.LogRecord(
         name="test",
         level=logging.INFO,
@@ -21,7 +28,7 @@ def _format(message: str, context: Any = None, secrets: tuple[str, ...] = ()) ->
     )
     if context is not None:
         record.context = context
-    return json.loads(JsonFormatter(secrets=secrets).format(record))
+    return json.loads(JsonFormatter(secrets=secrets, redactor=redactor).format(record))
 
 
 def test_sensitive_keys_are_redacted() -> None:
@@ -47,3 +54,39 @@ def test_configured_secret_is_removed_from_message() -> None:
 
     assert "s3cr3t" not in payload["message"]
     assert payload["message"] == f"using {REDACTED}"
+
+
+def test_runtime_secret_is_removed_from_exception_text() -> None:
+    secret = "database-password-canary"
+    redactor = SecretRedactor([secret])
+    try:
+        raise RuntimeError(f"failed to connect using {secret}")
+    except RuntimeError:
+        exc_info = sys.exc_info()
+    record = logging.LogRecord(
+        name="test",
+        level=logging.ERROR,
+        pathname=__file__,
+        lineno=1,
+        msg="request failed",
+        args=(),
+        exc_info=exc_info,
+    )
+
+    payload = json.loads(JsonFormatter(redactor=redactor).format(record))
+
+    assert secret not in payload["exception"]
+
+
+def test_basic_authorization_and_quoted_json_secrets_are_redacted() -> None:
+    redactor = SecretRedactor()
+    authorization = "Authorization: Basic dXNlcjpzeW50aGV0aWMtc2VjcmV0"
+    serialized = '{"password": "synthetic-password-123", "enabled": true}'
+
+    assert "dXNlcjpzeW50aGV0aWMtc2VjcmV0" not in redactor.redact_text(authorization)
+    safe_json = redactor.redact_text(serialized)
+    assert "synthetic-password-123" not in safe_json
+    assert json.loads(safe_json) == {
+        "password": REDACTED,
+        "enabled": True,
+    }

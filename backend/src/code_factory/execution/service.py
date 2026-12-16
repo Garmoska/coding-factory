@@ -131,6 +131,8 @@ class ExecutionManager:
         self._controllers: dict[str, CancellationController] = {}
         self._locks: dict[str, threading.RLock] = {}
         self._state_lock = threading.Lock()
+        self._launch_tasks: dict[str, asyncio.Task[Any]] = {}
+        self._deferred_releases: set[str] = set()
         self._worker_available = True
 
     # ---- launch ---------------------------------------------------------
@@ -147,6 +149,7 @@ class ExecutionManager:
         jira_issue_title: str | None = None,
         branch_summary: str | None = None,
         github_token: str,
+        _launch_task: asyncio.Task[Any] | None = None,
     ) -> ExecutionRecord:
         """Claim the Worker, select the task branch, provision, and run INIT.
 
@@ -224,6 +227,8 @@ class ExecutionManager:
         with self._state_lock:
             self._controllers[execution_id] = controller
             self._locks[execution_id] = threading.RLock()
+            if _launch_task is not None:
+                self._launch_tasks[execution_id] = _launch_task
 
         try:
             try:
@@ -368,6 +373,9 @@ class ExecutionManager:
                 )
             issue_title = (details.summary or "").strip() or None
             branch_summary = issue_title or task_text
+        launch_task = asyncio.current_task()
+        if launch_task is not None:
+            launch_task.add_done_callback(self._finish_launch_task)
         record = await asyncio.to_thread(
             self.launch,
             owner=owner,
@@ -379,6 +387,7 @@ class ExecutionManager:
             jira_issue_title=issue_title,
             branch_summary=branch_summary,
             github_token=github_token,
+            _launch_task=launch_task,
         )
         execution_id = record.execution_id
         self._start_planning(execution_id)
@@ -2016,15 +2025,16 @@ class ExecutionManager:
                 details={"status": record.status.value},
             )
 
-        if self._configuration is not None:
-            self._configuration.cancel_pending(execution_id)
-        controller = self._controller_for(execution_id)
-        if controller is not None:
-            controller.request_cancel()
-
         with self._lock_for(execution_id):
             current = self._store.get(execution_id) or record
             if current.status is ExecutionStatus.RUNNING:
+                if current.phase == ExecutionPhase.PUBLISHING_GIT.value:
+                    raise ExecutionServiceError(
+                        "The Execution cannot be cancelled while Git publication is in progress.",
+                        code="cancellation_unavailable",
+                        status_code=409,
+                        details={"phase": current.phase},
+                    )
                 current.transition(
                     ExecutionStatus.CANCELLED,
                     at=self._now(),
@@ -2040,6 +2050,11 @@ class ExecutionManager:
                     status_code=409,
                     details={"status": current.status.value},
                 )
+        if self._configuration is not None:
+            self._configuration.cancel_pending(execution_id)
+        controller = self._controller_for(execution_id)
+        if controller is not None:
+            controller.request_cancel()
         self._release_for(execution_id)
         return current
 
@@ -2151,10 +2166,34 @@ class ExecutionManager:
             return self._controllers.get(execution_id)
 
     def _release_for(self, execution_id: str) -> None:
+        with self._state_lock:
+            launch_task = self._launch_tasks.get(execution_id)
+            if launch_task is not None and not launch_task.done():
+                self._deferred_releases.add(execution_id)
+                return
+        self._release_now(execution_id)
+
+    def _finish_launch_task(self, task: asyncio.Task[Any]) -> None:
+        with self._state_lock:
+            execution_ids = [
+                execution_id
+                for execution_id, active_task in self._launch_tasks.items()
+                if active_task is task
+            ]
+            for execution_id in execution_ids:
+                self._launch_tasks.pop(execution_id, None)
+            releases = [item for item in execution_ids if item in self._deferred_releases]
+            self._deferred_releases.difference_update(releases)
+        for execution_id in releases:
+            self._release_now(execution_id)
+
+    def _release_now(self, execution_id: str) -> None:
         self._worker.release(execution_id)
         with self._state_lock:
             self._controllers.pop(execution_id, None)
             self._locks.pop(execution_id, None)
+            self._launch_tasks.pop(execution_id, None)
+            self._deferred_releases.discard(execution_id)
 
     def _load_or_record(self, execution_id: str, fallback: ExecutionRecord) -> ExecutionRecord:
         return self._store.get(execution_id) or fallback

@@ -110,7 +110,7 @@ async def test_request_metadata_never_contains_values(tmp_path: Path, workspace:
         workspace,
         target=".env",
         template=None,
-        fields=[ConfigField(name="API_KEY", secret=True)],
+        fields=[ConfigField(name="API_KEY", secret=False)],
         execution_id=execution_id,
     )
     applied = service.submit(
@@ -300,6 +300,7 @@ async def test_submitted_secret_is_registered_with_redactor(
         workspace_path=workspace,
     )
     await task
+    assert request.secret_bearing is True
     assert redactor.redact_text(f"before {CANARY} after") == f"before {REDACTED} after"
 
 

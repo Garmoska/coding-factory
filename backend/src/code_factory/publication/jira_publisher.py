@@ -178,7 +178,10 @@ class JiraPublisher:
 
         for attempt in range(1, self._max_attempts + 1):
             if attempt > 1:
-                self._sleep(self._retry_delays[min(attempt - 2, len(self._retry_delays) - 1)])
+                await asyncio.to_thread(
+                    self._sleep,
+                    self._retry_delays[min(attempt - 2, len(self._retry_delays) - 1)],
+                )
             started = self._now()
 
             if not record.comment_posted:

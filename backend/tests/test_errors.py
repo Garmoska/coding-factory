@@ -35,3 +35,19 @@ def test_unhandled_error_does_not_leak_details(settings: Settings) -> None:
     assert response.json()["error"]["code"] == "internal_error"
     assert "hunter2" not in response.text
     assert "Traceback" not in response.text
+
+
+def test_validation_error_does_not_echo_rejected_input(settings: Settings) -> None:
+    app = create_app(settings)
+
+    @app.post("/api/validated")
+    def validated(payload: dict[str, str]) -> None:
+        return None
+
+    secret = "synthetic-password-value"
+    with TestClient(app) as client:
+        response = client.post("/api/validated", json=[{"password": secret}])
+
+    assert response.status_code == 422
+    assert secret not in response.text
+    assert "input" not in response.json()["error"]["details"][0]

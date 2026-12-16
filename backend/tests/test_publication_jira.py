@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 
 from code_factory.integrations.errors import (
@@ -33,9 +34,11 @@ IN_QA = TransitionOption(id="61", name="In QA", target_status="In QA")
 class Recorder:
     def __init__(self) -> None:
         self.delays: list[float] = []
+        self.thread_ids: list[int] = []
 
     def __call__(self, seconds: float) -> None:
         self.delays.append(seconds)
+        self.thread_ids.append(threading.get_ident())
 
 
 def build(adapter: FakeJiraAdapter, tmp_path: Path) -> tuple[JiraPublisher, Recorder]:
@@ -157,6 +160,40 @@ async def test_missing_suitable_transition_is_recorded_not_guessed(tmp_path: Pat
     assert adapter.transition_calls == []
 
 
+async def test_transition_label_cannot_override_a_different_destination(
+    tmp_path: Path,
+) -> None:
+    wrong_direction = TransitionOption(
+        id="22",
+        name="Exit Review",
+        target_status="In Progress",
+    )
+    adapter = FakeJiraAdapter(transitions=[wrong_direction])
+    publisher, _ = build(adapter, tmp_path)
+
+    record = await publish(publisher)
+
+    assert record.transition_status == "unavailable"
+    assert adapter.transition_calls == []
+
+
+async def test_on_hold_label_cannot_override_a_different_destination(
+    tmp_path: Path,
+) -> None:
+    wrong_direction = TransitionOption(
+        id="42",
+        name="Release Hold",
+        target_status="In Progress",
+    )
+    adapter = FakeJiraAdapter(transitions=[wrong_direction])
+    publisher, _ = build(adapter, tmp_path)
+
+    record = await publish(publisher, mode=MODE_ON_HOLD)
+
+    assert record.transition_status == "unavailable"
+    assert adapter.transition_calls == []
+
+
 async def test_missing_transition_tool_is_recorded_as_unavailable(tmp_path: Path) -> None:
     adapter = FakeJiraAdapter(
         list_error=McpToolSelectionError("No discovered transition listing tool.")
@@ -183,6 +220,7 @@ async def test_comment_transient_failure_is_retried(tmp_path: Path) -> None:
     assert len(adapter.comments) == 2
     assert record.attempts[0].outcome == "transient_error"
     assert sleeper.delays == [2.0]
+    assert sleeper.thread_ids[0] != threading.get_ident()
 
 
 async def test_comment_auth_failure_is_not_retried(tmp_path: Path) -> None:

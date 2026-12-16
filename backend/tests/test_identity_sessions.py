@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -108,3 +111,46 @@ def test_delete_removes_session(tmp_path: Path) -> None:
     session_id, _ = store.create(UserIdentity(user_key="alice"))
     store.delete(session_id)
     assert store.get(session_id) is None
+
+
+def test_concurrent_pending_consumers_are_serialized(tmp_path: Path) -> None:
+    class SlowStorage(JsonFileStorage):
+        def __init__(self, root: Path) -> None:
+            super().__init__(root)
+            self.active_reads = 0
+            self.max_active_reads = 0
+            self.guard = threading.Lock()
+
+        def read_json(self, key: str):
+            with self.guard:
+                self.active_reads += 1
+                self.max_active_reads = max(self.max_active_reads, self.active_reads)
+            try:
+                time.sleep(0.03)
+                return super().read_json(key)
+            finally:
+                with self.guard:
+                    self.active_reads -= 1
+
+    clock = Clock()
+    storage = SlowStorage(tmp_path / "storage")
+    store = SessionStore(
+        storage,
+        idle_timeout=timedelta(minutes=10),
+        absolute_timeout=timedelta(hours=1),
+        now=clock,
+    )
+    session_id, _ = store.create(UserIdentity(user_key="alice"))
+    store.set_pending(session_id, "atlassian", {"state": "one-time"})
+    start = threading.Barrier(2)
+
+    def consume() -> dict[str, str] | None:
+        start.wait()
+        return store.take_pending(session_id, "atlassian")
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda _index: consume(), range(2)))
+
+    assert results.count({"state": "one-time"}) == 1
+    assert results.count(None) == 1
+    assert storage.max_active_reads == 1

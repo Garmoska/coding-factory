@@ -564,7 +564,7 @@ class AgentWorkflowService:
         extra_artifacts: Sequence[ContextArtifact] = (),
     ) -> WorkflowStage:
         definition = self._definition(plan_agent)
-        effective_tools = tuple(plan_agent.get("tools") or definition.tools)
+        effective_tools = tuple(plan_agent["tools"] if "tools" in plan_agent else definition.tools)
         try:
             validate_role_tools(definition, effective_tools)
         except RolePolicyError as exc:
@@ -886,7 +886,9 @@ class AgentWorkflowService:
     def _preflight(self, planned: Sequence[dict[str, Any]]) -> None:
         for plan_agent in planned:
             definition = self._definition(plan_agent)
-            effective_tools = tuple(plan_agent.get("tools") or definition.tools)
+            effective_tools = tuple(
+                plan_agent["tools"] if "tools" in plan_agent else definition.tools
+            )
             try:
                 validate_role_tools(definition, effective_tools)
             except RolePolicyError as exc:
@@ -998,9 +1000,8 @@ class AgentWorkflowService:
             if category == "e2e":
                 satisfied = e2e is not None and e2e.tests_passed is True
             elif category == "test":
-                satisfied = (tester is not None and tester.tests_passed is True) or (
-                    e2e is not None and e2e.tests_passed is True
-                )
+                test_result = tester if tester is not None else e2e
+                satisfied = test_result is not None and test_result.tests_passed is True
             elif category == "review":
                 satisfied = reviewer is not None and reviewer.review_verdict == "approved"
             elif category == "spec":

@@ -15,12 +15,12 @@ SENSITIVE_KEY_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
-_AUTH_VALUE_PATTERN = re.compile(r"(?i)\b(authorization\s*[:=]\s*)(?:bearer\s+)?[^\s,;]+")
+_AUTH_VALUE_PATTERN = re.compile(r"(?i)\b(authorization\s*[:=]\s*)(?:(?:bearer|basic)\s+)?[^\s,;]+")
 _ASSIGNMENT_PATTERN = re.compile(
-    r"(?i)\b("
+    r"(?i)([\"']?)(\b(?:"
     r"api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|"
-    r"password|passwd|secret|private[_-]?key"
-    r")\b(\s*[:=]\s*)(['\"]?)([^\s'\"]{4,})\3"
+    r"password|passwd|secret|private[_-]?key)\b)"
+    r"\1(\s*[:=]\s*)(['\"]?)([^\s'\"]{4,})\4"
 )
 _BEARER_PATTERN = re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{8,}")
 
@@ -78,9 +78,11 @@ class SecretRedactor:
 
     def redact_text(self, text: str) -> str:
         result = text
-        for secret in self._secrets:
+        with self._lock:
+            secrets = self._secrets
+        for secret in secrets:
             result = result.replace(secret, REDACTED)
         result = _AUTH_VALUE_PATTERN.sub(r"\1" + REDACTED, result)
-        result = _ASSIGNMENT_PATTERN.sub(r"\1\2\3" + REDACTED + r"\3", result)
+        result = _ASSIGNMENT_PATTERN.sub(r"\1\2\1\3\4" + REDACTED + r"\4", result)
         result = _BEARER_PATTERN.sub("Bearer " + REDACTED, result)
         return result

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { issueDisplayTitle } from './format'
+import { issueDisplayTitle, jiraRetryable } from './format'
 
 describe('issueDisplayTitle', () => {
   it('prefers the stored Jira title', () => {
@@ -26,5 +26,30 @@ describe('issueDisplayTitle', () => {
 
   it('returns null when there is no text', () => {
     expect(issueDisplayTitle({ jira_issue_summary: null })).toBeNull()
+  })
+})
+
+describe('jiraRetryable', () => {
+  const completed = { status: 'Completed' } as Parameters<typeof jiraRetryable>[0]
+  const published = { status: 'published' } as Parameters<typeof jiraRetryable>[1]
+
+  it('allows retrying a posted comment with an unavailable transition', () => {
+    expect(
+      jiraRetryable(completed, published, {
+        status: 'succeeded',
+        comment_posted: true,
+        transition_status: 'unavailable',
+      }),
+    ).toBe(true)
+  })
+
+  it('does not retry a successful Jira publication with an applied transition', () => {
+    expect(
+      jiraRetryable(completed, published, {
+        status: 'succeeded',
+        comment_posted: true,
+        transition_status: 'applied',
+      }),
+    ).toBe(false)
   })
 })

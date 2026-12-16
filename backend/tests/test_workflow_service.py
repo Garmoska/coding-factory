@@ -1534,6 +1534,69 @@ async def test_mandatory_test_failure_without_reviewer_repairs_and_completes(
     assert handler.counts.get(REVIEWER_AGENT_ID, 0) == 0
 
 
+async def test_passing_e2e_does_not_override_a_failed_planned_tester(
+    tmp_path: Path,
+) -> None:
+    def failed_tester(agent_id: str, call: int, messages, tools) -> LlmResponse:
+        return envelope(
+            agent_id,
+            structured={
+                "role": "tester",
+                "tests_passed": False,
+                "retest_scope": ["unit"],
+                "commands": [{"command": "pytest", "passed": False}],
+                "defects": [],
+            },
+        )
+
+    handler = RoleHandler({TESTER_AGENT_ID: failed_tester})
+    (
+        service,
+        context,
+        provider,
+        storage,
+        workflow_store,
+        run_store,
+        registry,
+        repo,
+        _,
+    ) = build_workflow(tmp_path, handler=handler)
+    plan = _plan_record(registry, context, _full_plan(context, include_e2e=True))
+
+    result = await service.run(context, plan=plan)
+
+    assert result.status == "failed"
+    assert handler.counts[E2E_TESTER_AGENT_ID] >= 1
+    assert handler.counts[DEVELOPER_AGENT_ID] > 1
+
+
+async def test_explicitly_empty_plan_tools_stay_empty(tmp_path: Path) -> None:
+    handler = RoleHandler()
+    (
+        service,
+        context,
+        provider,
+        storage,
+        workflow_store,
+        run_store,
+        registry,
+        repo,
+        _,
+    ) = build_workflow(tmp_path, handler=handler)
+    plan_payload = _full_plan(context)
+    developer = next(
+        agent for agent in plan_payload["agents"] if agent["agent_id"] == DEVELOPER_AGENT_ID
+    )
+    developer["tools"] = []
+    plan = _plan_record(registry, context, plan_payload)
+
+    result = await service.run(context, plan=plan)
+
+    assert result.status == "completed"
+    developer_call = next(call for call in handler.calls if call["agent_id"] == DEVELOPER_AGENT_ID)
+    assert not developer_call["tools"]
+
+
 async def test_exhausted_mandatory_test_repairs_fail_the_workflow(
     tmp_path: Path,
 ) -> None:

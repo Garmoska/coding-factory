@@ -14,7 +14,7 @@ import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
-from ..execution.cancellation import CancellationController
+from ..execution.cancellation import CancellationController, terminate_process_tree
 from ..execution.models import validate_repository_component, validate_source_branch
 
 _URL_CREDENTIAL_PATTERN = re.compile(r"(https?://)[^/@\s]+@", re.IGNORECASE)
@@ -557,20 +557,26 @@ class GitCliRunner:
         except OSError as exc:
             raise GitError(f"Git could not be started: {exc}") from exc
 
-        if cancellation is not None:
-            cancellation.register_process(process)
-
         try:
+            if cancellation is not None:
+                cancellation.register_process(process)
             stdout, stderr = process.communicate(timeout=self._timeout)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            stdout, stderr = process.communicate()
+        except subprocess.TimeoutExpired as timeout_error:
+            terminate_process_tree(process, timeout_seconds=2.0)
+            try:
+                stdout, stderr = process.communicate(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                stdout = timeout_error.output or ""
+                stderr = timeout_error.stderr or ""
             raise GitError(
                 "Git command timed out.",
                 returncode=process.returncode,
                 stderr=stderr,
                 cancelled=cancellation.is_cancelled if cancellation else False,
             ) from None
+        finally:
+            if cancellation is not None:
+                cancellation.unregister_process(process)
 
         if process.returncode != 0:
             raise GitError(

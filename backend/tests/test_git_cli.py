@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import base64
+import os
+import time
 from pathlib import Path
 
 import pytest
@@ -115,3 +117,35 @@ def test_child_environment_excludes_application_secrets(
     assert environment["GIT_TERMINAL_PROMPT"] == "0"
     assert "CODE_FACTORY_TOKEN_ENCRYPTION_KEY" not in environment
     assert "CODE_FACTORY_LLM_API_KEY" not in environment
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Process group behavior is POSIX-specific.")
+def test_git_timeout_terminates_descendants_and_bounds_cleanup(tmp_path: Path) -> None:
+    pid_file = tmp_path / "child.pid"
+    executable = tmp_path / "fake-git"
+    executable.write_text(
+        "#!/usr/bin/env python3\n"
+        "import pathlib, subprocess, sys, time\n"
+        f"child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(child.pid))\n"
+        "time.sleep(30)\n",
+        encoding="utf-8",
+    )
+    executable.chmod(0o755)
+
+    runner = GitCliRunner(str(executable), timeout_seconds=0.2)
+    started = time.monotonic()
+    with pytest.raises(GitError, match="timed out"):
+        runner.run([str(executable)])
+
+    assert time.monotonic() - started < 5
+    child_pid = int(pid_file.read_text(encoding="utf-8"))
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline:
+        try:
+            os.kill(child_pid, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.02)
+    else:
+        pytest.fail("The Git descendant survived timeout cleanup.")

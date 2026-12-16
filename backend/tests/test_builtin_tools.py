@@ -113,6 +113,24 @@ async def test_search_text_is_literal_and_scoped(repo: Path) -> None:
     assert sensitive.content.count('"line"') == 1
 
 
+async def test_search_text_skips_file_symlinks(repo: Path, tmp_path: Path) -> None:
+    outside = tmp_path / "outside.txt"
+    outside.write_text("external-canary\n", encoding="utf-8")
+    link = repo / "linked.txt"
+    try:
+        link.symlink_to(outside)
+    except (OSError, NotImplementedError):
+        pytest.skip("File symlinks are unavailable on this platform.")
+
+    result = await SearchTextTool().execute(
+        {"query": "external-canary"},
+        context(repo),
+    )
+
+    assert "external-canary" not in result.content
+    assert "linked.txt" not in result.content
+
+
 async def test_command_requires_allowlist_and_uses_no_shell(repo: Path) -> None:
     disabled = RunCommandTool(allowed_prefixes=())
     with pytest.raises(ToolNotAllowedError):
@@ -201,6 +219,59 @@ async def test_command_timeout_and_cancellation(repo: Path) -> None:
             {"command": "python", "args": ["-c", "import time; time.sleep(5)"]},
             context(repo, cancellation=controller),
         )
+
+
+async def test_command_output_is_bounded_while_streaming(repo: Path) -> None:
+    result = await RunCommandTool(allowed_prefixes=(("python",),)).execute(
+        {
+            "command": "python",
+            "args": [
+                "-c",
+                "import sys; sys.stdout.write('x' * 1000000); sys.stderr.write('y' * 1000000)",
+            ],
+        },
+        context(repo),
+    )
+
+    import json
+
+    payload = json.loads(result.content)
+    assert payload["truncated"] is True
+    assert len(payload["stdout"]) < 61_000
+    assert len(payload["stderr"]) < 61_000
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Process group behavior is POSIX-specific.")
+async def test_cancellation_terminates_command_descendants(repo: Path, tmp_path: Path) -> None:
+    import time
+
+    pid_file = tmp_path / "child.pid"
+    code = (
+        "import pathlib, subprocess, sys, time; "
+        f"child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(child.pid)); "
+        "time.sleep(30)"
+    )
+    controller = CancellationController()
+    loop = asyncio.get_running_loop()
+    loop.call_later(0.3, controller.request_cancel)
+
+    with pytest.raises(ToolCancelled):
+        await RunCommandTool(allowed_prefixes=(("python",),), timeout_seconds=10).execute(
+            {"command": "python", "args": ["-c", code]},
+            context(repo, cancellation=controller),
+        )
+
+    child_pid = int(pid_file.read_text(encoding="utf-8"))
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        try:
+            os.kill(child_pid, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.02)
+    else:
+        pytest.fail("The command descendant survived cancellation.")
 
 
 async def test_write_test_file_allows_only_test_code(repo: Path) -> None:

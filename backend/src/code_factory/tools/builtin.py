@@ -9,7 +9,9 @@ import posixpath
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -20,6 +22,7 @@ from ..configuration.tools import (
     InspectConfigurationTool,
     RequestConfigurationTool,
 )
+from ..execution.cancellation import terminate_process_tree
 from .base import (
     TOOL_NAME_PATTERN,
     Tool,
@@ -120,6 +123,8 @@ class _WorkspaceGuard:
             except ValueError:
                 continue
             if any(part in IGNORED_DIRECTORIES for part in relative.parts):
+                continue
+            if candidate.is_symlink():
                 continue
             if candidate.is_file() and not is_secret_file(candidate.name):
                 results.append(candidate)
@@ -482,6 +487,9 @@ class RunCommandTool:
         context: ToolContext,
         timeout_seconds: float,
     ) -> ToolResult:
+        creation_flags = (
+            getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) if sys.platform == "win32" else 0
+        )
         try:
             process = subprocess.Popen(
                 [executable, *args],
@@ -490,11 +498,34 @@ class RunCommandTool:
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
+                creationflags=creation_flags,
+                start_new_session=sys.platform != "win32",
             )
         except OSError as exc:
             raise ToolExecutionError(
                 f"The command executable could not be started ({type(exc).__name__})."
             ) from exc
+
+        assert process.stdout is not None
+        assert process.stderr is not None
+        stdout_capture: list[tuple[bytes, bool]] = []
+        stderr_capture: list[tuple[bytes, bool]] = []
+        readers = (
+            threading.Thread(
+                target=_read_bounded,
+                args=(process.stdout, _MAX_COMMAND_OUTPUT_CHARS, stdout_capture),
+                daemon=True,
+            ),
+            threading.Thread(
+                target=_read_bounded,
+                args=(process.stderr, _MAX_COMMAND_OUTPUT_CHARS, stderr_capture),
+                daemon=True,
+            ),
+        )
+        for reader in readers:
+            reader.start()
+        if context.cancellation is not None:
+            context.cancellation.register_process(process)
 
         deadline = time.monotonic() + timeout_seconds
         try:
@@ -505,16 +536,35 @@ class RunCommandTool:
                 if remaining <= 0:
                     raise ToolTimeoutError("The command timed out.")
                 try:
-                    stdout, stderr = process.communicate(timeout=min(0.25, remaining))
+                    process.wait(timeout=min(0.25, remaining))
                     break
                 except subprocess.TimeoutExpired:
                     continue
+            for reader in readers:
+                reader.join(timeout=5.0)
+            if any(reader.is_alive() for reader in readers):
+                _terminate(process)
+                for reader in readers:
+                    reader.join(timeout=1.0)
+            if any(reader.is_alive() for reader in readers):
+                raise ToolExecutionError("The command output could not be drained safely.")
+            if context.is_cancelled:
+                raise ToolCancelled("The Execution was cancelled.")
         except BaseException:
             _terminate(process)
             raise
+        finally:
+            if context.cancellation is not None:
+                context.cancellation.unregister_process(process)
+            for stream in (process.stdout, process.stderr):
+                stream.close()
+            for reader in readers:
+                reader.join(timeout=1.0)
 
-        stdout_text, stdout_truncated = _bound_command_output(stdout)
-        stderr_text, stderr_truncated = _bound_command_output(stderr)
+        stdout, stdout_overflow = stdout_capture[0]
+        stderr, stderr_overflow = stderr_capture[0]
+        stdout_text, stdout_truncated = _bound_command_output(stdout, stdout_overflow)
+        stderr_text, stderr_truncated = _bound_command_output(stderr, stderr_overflow)
         return ToolResult(
             content=_json(
                 {
@@ -562,24 +612,35 @@ def _command_environment() -> dict[str, str]:
     return env
 
 
-def _bound_command_output(data: bytes) -> tuple[str, bool]:
+def _read_bounded(stream, max_bytes: int, result: list[tuple[bytes, bool]]) -> None:
+    retained = bytearray()
+    truncated = False
+    try:
+        while chunk := stream.read(8192):
+            available = max_bytes - len(retained)
+            if available > 0:
+                retained.extend(chunk[:available])
+            if len(chunk) > available:
+                truncated = True
+    except OSError:
+        truncated = True
+    finally:
+        result.append((bytes(retained), truncated))
+
+
+def _bound_command_output(data: bytes, truncated: bool = False) -> tuple[str, bool]:
     text = data.decode("utf-8", errors="replace")
-    if len(text) <= _MAX_COMMAND_OUTPUT_CHARS:
-        return text, False
-    return text[:_MAX_COMMAND_OUTPUT_CHARS] + "... [truncated]", True
+    if len(text) > _MAX_COMMAND_OUTPUT_CHARS:
+        text = text[:_MAX_COMMAND_OUTPUT_CHARS]
+        truncated = True
+    if truncated:
+        return text + "... [truncated]", True
+    return text, False
 
 
 def _terminate(process: subprocess.Popen[bytes]) -> None:
-    """Kill a child process and reap it so no zombie or open pipe is left."""
-    if process.poll() is None:
-        try:
-            process.kill()
-        except OSError:
-            pass
-    try:
-        process.communicate(timeout=5.0)
-    except (subprocess.TimeoutExpired, OSError):
-        pass
+    """Terminate the child process tree and reap its leader with bounded waits."""
+    terminate_process_tree(process, timeout_seconds=2.0)
 
 
 def default_agent_tools(

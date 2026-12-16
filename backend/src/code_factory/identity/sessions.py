@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import hashlib
 import secrets
-from collections.abc import Callable
+import threading
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -72,6 +74,12 @@ class Session:
         )
 
 
+@dataclass
+class _SessionLock:
+    lock: threading.RLock = field(default_factory=threading.RLock)
+    users: int = 0
+
+
 class SessionStore:
     """Persist sessions behind the storage interface."""
 
@@ -87,6 +95,26 @@ class SessionStore:
         self._idle_timeout = idle_timeout
         self._absolute_timeout = absolute_timeout
         self._now = now
+        self._lock_registry = threading.Lock()
+        self._session_locks: dict[str, _SessionLock] = {}
+
+    @contextmanager
+    def _locked(self, session_id: str) -> Iterator[None]:
+        key = self._key(session_id)
+        with self._lock_registry:
+            entry = self._session_locks.get(key)
+            if entry is None:
+                entry = _SessionLock()
+                self._session_locks[key] = entry
+            entry.users += 1
+        try:
+            with entry.lock:
+                yield
+        finally:
+            with self._lock_registry:
+                entry.users -= 1
+                if entry.users == 0:
+                    self._session_locks.pop(key, None)
 
     @staticmethod
     def _key(session_id: str) -> str:
@@ -120,6 +148,10 @@ class SessionStore:
 
     def get(self, session_id: str) -> Session | None:
         """Return a live session, refreshing its idle expiry."""
+        with self._locked(session_id):
+            return self._get_locked(session_id)
+
+    def _get_locked(self, session_id: str) -> Session | None:
         try:
             raw = self._storage.read_json(self._key(session_id))
         except StorageNotFoundError:
@@ -139,24 +171,27 @@ class SessionStore:
         return session
 
     def delete(self, session_id: str) -> None:
-        self._delete_quietly(session_id)
+        with self._locked(session_id):
+            self._delete_quietly(session_id)
 
     def set_pending(
         self, session_id: str, provider: str, pending: dict[str, Any]
     ) -> Session | None:
         """Store a one-time pending authorization for a provider."""
-        session = self.get(session_id)
-        if session is None:
-            return None
-        session.pending[provider] = pending
-        self._save(session_id, session)
-        return session
+        with self._locked(session_id):
+            session = self._get_locked(session_id)
+            if session is None:
+                return None
+            session.pending[provider] = pending
+            self._save(session_id, session)
+            return session
 
     def take_pending(self, session_id: str, provider: str) -> dict[str, Any] | None:
         """Remove and return a pending authorization (one-time use)."""
-        session = self.get(session_id)
-        if session is None:
-            return None
-        pending = session.pending.pop(provider, None)
-        self._save(session_id, session)
-        return pending
+        with self._locked(session_id):
+            session = self._get_locked(session_id)
+            if session is None:
+                return None
+            pending = session.pending.pop(provider, None)
+            self._save(session_id, session)
+            return pending

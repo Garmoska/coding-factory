@@ -486,7 +486,9 @@ class ConfigurationService:
             secret_values = [
                 str(typed[field.name])
                 for field in request.fields
-                if field.secret and field.name in typed and str(typed[field.name])
+                if (field.secret or classification.secret_bearing)
+                and field.name in typed
+                and str(typed[field.name])
             ]
             self._redactor.add_secrets(secret_values)
 
