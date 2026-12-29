@@ -1,7 +1,13 @@
+import { useState } from 'react'
 import type {
+  AuthMethodsResponse,
   HealthResponse,
+  IntegrationOverview,
   LlmReadinessResponse,
+  McpAuthorizationsResponse,
   ReadinessResponse,
+  RepositoryItem,
+  SessionInfo,
   SessionResponse,
 } from '../../api/client'
 import { Notice } from '../../components/Notice'
@@ -99,6 +105,15 @@ export function SettingsPanel({
   onDisconnect,
   onRefresh,
   onLogout,
+  authMethods = null,
+  sessions = null,
+  mcpAuthorizations = null,
+  overview = null,
+  availableRepositories = null,
+  onRevokeSession,
+  onRevokeOtherSessions,
+  onRevokeMcpAuthorization,
+  onSelectAtlassianSite,
 }: {
   session: SessionResponse
   readiness: ReadinessResponse | null
@@ -115,6 +130,15 @@ export function SettingsPanel({
   onDisconnect: (provider: Provider) => void
   onRefresh: () => void
   onLogout: () => void
+  authMethods?: AuthMethodsResponse | null
+  sessions?: SessionInfo[] | null
+  mcpAuthorizations?: McpAuthorizationsResponse | null
+  overview?: IntegrationOverview | null
+  availableRepositories?: RepositoryItem[] | null
+  onRevokeSession?: (ref: string) => void
+  onRevokeOtherSessions?: () => void
+  onRevokeMcpAuthorization?: (id: string) => void
+  onSelectAtlassianSite?: (cloudId: string) => void
 }) {
   const atlassianConfigured = readiness
     ? readiness.integrations.atlassian.status === 'configured'
@@ -123,6 +147,10 @@ export function SettingsPanel({
     ? readiness.integrations.github.status === 'configured'
     : true
   const identity = readiness?.identity ?? null
+  const [siteChoice, setSiteChoice] = useState<string | null>(null)
+  const jiraSites = overview?.jira.sites ?? []
+  const chosenSite =
+    siteChoice ?? overview?.jira.selected_site?.cloud_id ?? jiraSites[0]?.cloud_id ?? ''
 
   return (
     <div className="settings-grid">
@@ -151,6 +179,43 @@ export function SettingsPanel({
             <dd>{formatDateTime(session.expires_at)}</dd>
           </div>
         </dl>
+        {authMethods && (
+          <p className="hint">
+            Sign-in methods: local accounts {authMethods.local_accounts ? 'enabled' : 'disabled'},
+            one-click local login {authMethods.local_login ? 'enabled' : 'disabled'}.
+          </p>
+        )}
+        {sessions !== null && (
+          <div className="session-list">
+            <h3>Active sessions</h3>
+            {sessions.length === 0 ? (
+              <p className="muted">No active sessions.</p>
+            ) : (
+              <ul>
+                {sessions.map((item) => (
+                  <li key={item.ref}>
+                    <span>
+                      {item.current ? <StatusBadge label="This session" tone="ok" /> : null}{' '}
+                      {item.provider} — created {formatDateTime(item.created_at)}, last seen{' '}
+                      {formatDateTime(item.last_seen_at)}
+                    </span>{' '}
+                    <button
+                      type="button"
+                      onClick={() => onRevokeSession?.(item.ref)}
+                    >
+                      Revoke
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+            {sessions.length > 1 && (
+              <button type="button" onClick={onRevokeOtherSessions}>
+                Revoke all other sessions
+              </button>
+            )}
+          </div>
+        )}
         <div className="actions">
           <button type="button" className="danger" onClick={onLogout}>
             Log out
@@ -215,7 +280,155 @@ export function SettingsPanel({
           onConnect={() => onConnect('github')}
           onDisconnect={() => onDisconnect('github')}
         />
+        {overview && (
+          <div className="integration-details">
+            <div className="integration-detail-block">
+              <h3>Jira site</h3>
+              {overview.jira.selected_site ? (
+                <p>
+                  Selected site:{' '}
+                  <strong>{overview.jira.selected_site.name}</strong>{' '}
+                  <span className="mono">{overview.jira.selected_site.url}</span>
+                </p>
+              ) : (
+                <p className="muted">No Jira site is selected.</p>
+              )}
+              {jiraSites.length > 1 && (
+                <div className="site-select">
+                  <label htmlFor="jira-site-select">Available Jira sites</label>
+                  <select
+                    id="jira-site-select"
+                    value={chosenSite}
+                    onChange={(event) => setSiteChoice(event.target.value)}
+                  >
+                    {jiraSites.map((site) => (
+                      <option key={site.cloud_id} value={site.cloud_id}>
+                        {site.name} ({site.url})
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    disabled={!chosenSite}
+                    onClick={() => chosenSite && onSelectAtlassianSite?.(chosenSite)}
+                  >
+                    Use site
+                  </button>
+                </div>
+              )}
+              {overview.jira.last_connected_at && (
+                <p className="hint">
+                  Last connected: {formatDateTime(overview.jira.last_connected_at)}
+                </p>
+              )}
+            </div>
+            <div className="integration-detail-block">
+              <h3>GitHub account</h3>
+              {overview.github.account ? (
+                <p>
+                  Authorized account:{' '}
+                  <strong>
+                    {overview.github.account_name ?? overview.github.account}
+                  </strong>{' '}
+                  <span className="mono">({overview.github.account})</span>
+                </p>
+              ) : (
+                <p className="muted">No GitHub account is connected.</p>
+              )}
+              {overview.github.installations.length > 0 && (
+                <p>
+                  Installations:{' '}
+                  {overview.github.installations
+                    .map((item) => item.account ?? `#${item.id}`)
+                    .join(', ')}
+                </p>
+              )}
+              {overview.github.install_url && (
+                <p className="hint">
+                  {overview.github.installations.length === 0
+                    ? 'Install the GitHub App to grant repository access: '
+                    : 'Install or manage repositories: '}
+                  <a
+                    href={overview.github.install_url}
+                    target="_blank"
+                    rel="noreferrer"
+                  >
+                    GitHub App installation
+                  </a>
+                </p>
+              )}
+              <p className="hint">
+                Requested permissions:{' '}
+                {Object.entries(overview.github.required_permissions)
+                  .map(([key, value]) => `${key}: ${value}`)
+                  .join(', ')}
+              </p>
+              {overview.github.last_connected_at && (
+                <p className="hint">
+                  Last connected: {formatDateTime(overview.github.last_connected_at)}
+                </p>
+              )}
+              {availableRepositories !== null && (
+                <div>
+                  <p>
+                    Available repositories: <strong>{availableRepositories.length}</strong>
+                  </p>
+                  {availableRepositories.length > 0 && (
+                    <ul>
+                      {availableRepositories.slice(0, 5).map((repository) => (
+                        <li key={repository.full_name} className="mono">
+                          {repository.full_name}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
       </section>
+
+      {mcpAuthorizations !== null && (
+        <section className="card" aria-labelledby="mcp-clients-heading">
+          <h2 id="mcp-clients-heading">MCP clients</h2>
+          {!mcpAuthorizations.oauth_enabled ? (
+            <p className="muted">
+              Remote MCP OAuth is not enabled on this instance. Local STDIO MCP uses the
+              configured local identity without OAuth.
+            </p>
+          ) : mcpAuthorizations.authorizations.length === 0 ? (
+            <p className="muted">No MCP clients are authorized for your account.</p>
+          ) : (
+            <ul className="mcp-client-list">
+              {mcpAuthorizations.authorizations.map((item) => (
+                <li key={item.id}>
+                  <div>
+                    <strong>{item.client_name}</strong>{' '}
+                    <StatusBadge
+                      label={item.active ? 'active' : 'inactive'}
+                      tone={item.active ? 'ok' : 'neutral'}
+                    />{' '}
+                    <span className="hint">
+                      scopes: {item.scopes.join(', ') || '—'}; created{' '}
+                      {formatDateTime(item.created_at)}
+                      {item.last_used_at
+                        ? `; last used ${formatDateTime(item.last_used_at)}`
+                        : ''}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => onRevokeMcpAuthorization?.(item.id)}
+                  >
+                    Revoke access
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
+      )}
 
       <section className="card" aria-labelledby="llm-heading">
         <div className="section-heading">

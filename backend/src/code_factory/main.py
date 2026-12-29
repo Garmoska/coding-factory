@@ -27,15 +27,21 @@ from .configuration.store import JsonConfigurationStore
 from .core.config import Settings, load_settings
 from .core.logging import configure_logging
 from .execution.history import JsonExecutionHistory
+from .execution.launch_service import ExecutionLaunchService
 from .execution.models import utc_now
 from .execution.service import ExecutionManager, JiraIssueDetails
 from .execution.store import JsonExecutionStore
 from .execution.worker_lock import WorkerClaimStore, WorkerGuard, WorkerLock
 from .identity.local import LocalIdentityProvider
 from .identity.sessions import SessionStore
+from .identity.users import UserStore
 from .integrations.atlassian.adapter import AtlassianJiraAdapter
+from .integrations.atlassian.auth3lo import Atlassian3LOAuthService
 from .integrations.atlassian.oauth import AtlassianOAuthService
+from .integrations.atlassian.rest_adapter import JiraRestAdapter
 from .integrations.github.adapter import GitHubMcpAdapter
+from .integrations.github.app_adapter import GitHubAppAdapter
+from .integrations.github.app_oauth import GitHubAppOAuthService
 from .integrations.github.oauth import GitHubOAuthService
 from .integrations.github.rest_adapter import GitHubRestAdapter
 from .integrations.llm.capability import LlmCapabilityChecker
@@ -43,7 +49,11 @@ from .integrations.llm.openai_compatible import OpenAICompatibleProvider
 from .integrations.llm.readiness import JsonLlmReadinessStore, LlmReadinessService
 from .integrations.mcp.client import sdk_mcp_client_factory
 from .integrations.oauth.crypto import TokenCipher, TokenEncryptionUnavailable
+from .integrations.oauth.refresh import TokenRefreshCoordinator
 from .integrations.oauth.token_store import DisabledTokenStore, EncryptedTokenStore
+from .mcp_server.authorize_routes import router as mcp_authorize_router
+from .mcp_server.http import LifespanFactory, install_mcp_http
+from .mcp_server.tool_service import McpTicketService
 from .planner.service import PlannerService
 from .planner.store import JsonPlanStore
 from .project_profile.service import InitService
@@ -56,6 +66,7 @@ from .runtime.agent_runtime import AgentRuntime
 from .runtime.context import ContextAssembler
 from .runtime.store import JsonAgentRunStore
 from .storage.filesystem import JsonFileStorage
+from .storage.migrations import run_migrations
 from .tools.builtin import default_agent_tools
 from .tools.probes import probe_tools
 from .tools.redaction import SecretRedactor
@@ -98,7 +109,10 @@ def create_app(
             settings.token_encryption_key,
             settings.llm_api_key,
             settings.atlassian_client_secret,
+            settings.atlassian_3lo_client_secret,
             settings.github_client_secret,
+            settings.github_app_client_secret,
+            settings.github_app_private_key,
         )
         if value is not None
     ]
@@ -106,6 +120,13 @@ def create_app(
     configure_logging(settings, redactor=redactor)
 
     storage = JsonFileStorage(settings.storage_root)
+    run_migrations(storage)
+    users = UserStore(storage)
+    users.ensure_local_user(
+        settings.local_user_id,
+        display_name=settings.local_display_name,
+        auth_identity=f"local:{settings.local_user_id}",
+    )
     sessions = SessionStore(
         storage,
         idle_timeout=timedelta(minutes=settings.session_idle_timeout_minutes),
@@ -139,12 +160,59 @@ def create_app(
     )
     clients = (atlassian_http, github_http, llm_http)
 
-    atlassian_oauth = AtlassianOAuthService(settings, http_client=atlassian_http)
-    github_oauth = GitHubOAuthService(settings, http_client=github_http)
-    llm = OpenAICompatibleProvider(settings, http_client=llm_http)
-    atlassian_adapter = AtlassianJiraAdapter(
-        settings, atlassian_oauth, token_store, sdk_mcp_client_factory
+    refresh_coordinator = TokenRefreshCoordinator(
+        token_store,
+        lock_dir=Path(settings.storage_root) / "locks" / "tokens",
     )
+    if settings.atlassian_auth_mode == "3lo":
+        atlassian_oauth = Atlassian3LOAuthService(settings, http_client=atlassian_http)
+        atlassian_adapter = JiraRestAdapter(
+            settings,
+            atlassian_oauth,
+            token_store,
+            atlassian_http,
+            users=users,
+            refresh_coordinator=refresh_coordinator,
+        )
+    else:
+        atlassian_oauth = AtlassianOAuthService(settings, http_client=atlassian_http)
+        atlassian_adapter = AtlassianJiraAdapter(
+            settings,
+            atlassian_oauth,
+            token_store,
+            sdk_mcp_client_factory,
+            refresh_coordinator=refresh_coordinator,
+        )
+    if settings.github_effective_auth_mode == "github_app":
+        github_oauth = GitHubAppOAuthService(settings, http_client=github_http)
+        github_adapter = GitHubAppAdapter(
+            settings,
+            github_oauth,
+            token_store,
+            github_http,
+            users=users,
+            refresh_coordinator=refresh_coordinator,
+        )
+    else:
+        github_oauth = GitHubOAuthService(settings, http_client=github_http)
+        github_adapter = (
+            GitHubMcpAdapter(
+                settings,
+                github_oauth,
+                token_store,
+                sdk_mcp_client_factory,
+                refresh_coordinator=refresh_coordinator,
+            )
+            if settings.github_metadata_mode == "mcp"
+            else GitHubRestAdapter(
+                settings,
+                github_oauth,
+                token_store,
+                github_http,
+                refresh_coordinator=refresh_coordinator,
+            )
+        )
+    llm = OpenAICompatibleProvider(settings, http_client=llm_http)
 
     execution_store = JsonExecutionStore(storage)
     execution_history = JsonExecutionHistory(storage)
@@ -302,31 +370,49 @@ def create_app(
         checker=LlmCapabilityChecker(settings, tool_registry),
         store=JsonLlmReadinessStore(storage),
     )
+    active_git_credentials = git_credentials or GitHubCredentialProvider(github_adapter)
+    launch_service = ExecutionLaunchService(
+        executions=executions,
+        git_credentials=active_git_credentials,
+        llm_readiness=readiness,
+        github=github_adapter,
+        repository_access_check_enabled=settings.github_configured,
+    )
+    mcp_service = McpTicketService(
+        launch_service=launch_service,
+        executions=executions,
+        settings=settings,
+    )
+    mcp_lifespan_ref: dict[str, LifespanFactory | None] = {"factory": None}
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
         executions.recover()
         await readiness.start()
-        yield
-        await readiness.stop()
-        executions.shutdown()
-        for client in clients:
-            await client.aclose()
+        factory = mcp_lifespan_ref["factory"]
+        try:
+            if factory is not None:
+                async with factory():
+                    yield
+            else:
+                yield
+        finally:
+            await readiness.stop()
+            executions.shutdown()
+            for client in clients:
+                await client.aclose()
 
     app = FastAPI(title=settings.app_name, version=__version__, lifespan=lifespan)
     app.state.settings = settings
     app.state.storage = storage
     app.state.sessions = sessions
+    app.state.users = users
     app.state.identity = LocalIdentityProvider(settings)
     app.state.tokens = token_store
     app.state.atlassian_oauth = atlassian_oauth
     app.state.atlassian = atlassian_adapter
     app.state.github_oauth = github_oauth
-    app.state.github = (
-        GitHubMcpAdapter(settings, github_oauth, token_store, sdk_mcp_client_factory)
-        if settings.github_metadata_mode == "mcp"
-        else GitHubRestAdapter(settings, github_oauth, token_store, github_http)
-    )
+    app.state.github = github_adapter
     app.state.llm = llm
     app.state.llm_readiness = readiness
     app.state.tools = tool_registry
@@ -334,6 +420,8 @@ def create_app(
     app.state.runtime = runtime
     app.state.redactor = redactor
     app.state.executions = executions
+    app.state.launch_service = launch_service
+    app.state.mcp_service = mcp_service
     app.state.init_service = init_service
     app.state.planner = planner
     app.state.plans = plan_store
@@ -343,7 +431,14 @@ def create_app(
     app.state.configurations = configuration_store
     app.state.publication = publication_service
     app.state.publications = publication_store
-    app.state.git_credentials = git_credentials or GitHubCredentialProvider(app.state.github)
+    app.state.git_credentials = active_git_credentials
+    launch_service.set_llm_readiness_getter(lambda: app.state.llm_readiness)
+    mcp_lifespan_ref["factory"] = install_mcp_http(
+        app,
+        settings=settings,
+        service=mcp_service,
+        users=users,
+    )
 
     app.add_middleware(
         CORSMiddleware,
@@ -360,6 +455,7 @@ def create_app(
     app.include_router(executions_router, prefix=settings.api_prefix)
     app.include_router(configuration_router, prefix=settings.api_prefix)
     app.include_router(publication_router, prefix=settings.api_prefix)
+    app.include_router(mcp_authorize_router)
     if settings.app_env != "production":
         app.include_router(test_page_router)
 

@@ -41,6 +41,11 @@ class Settings(BaseSettings):
     session_cookie_secure: bool | None = None
     session_cookie_samesite: Literal["lax", "strict", "none"] = "lax"
     session_cookie_domain: str | None = None
+    # Multi-user local accounts (remote/shared deployments). One-click local
+    # login remains available unless local accounts are enabled and one-click
+    # is not explicitly re-enabled.
+    local_accounts_enabled: bool = False
+    local_login_one_click_enabled: bool | None = None
 
     # Per-user OAuth token encryption at rest.
     token_encryption_key: SecretStr | None = None
@@ -60,7 +65,33 @@ class Settings(BaseSettings):
     atlassian_send_resource_indicator: bool = True
     atlassian_send_audience_and_prompt: bool = False
 
-    # GitHub OAuth App + self-hosted Remote MCP.
+    # Atlassian OAuth 2.0 3LO (per-user Jira REST integration; mode "3lo").
+    atlassian_auth_mode: Literal["mcp", "3lo"] = "mcp"
+    atlassian_3lo_client_id: str | None = None
+    atlassian_3lo_client_secret: SecretStr | None = None
+    atlassian_3lo_redirect_uri: str = "http://localhost:8000/api/integrations/atlassian/callback"
+    atlassian_3lo_scopes: str = "read:jira-work write:jira-work offline_access"
+    atlassian_3lo_authorize_url: str = "https://auth.atlassian.com/authorize"
+    atlassian_3lo_token_url: str = "https://auth.atlassian.com/oauth/token"
+    atlassian_3lo_accessible_resources_url: str = (
+        "https://api.atlassian.com/oauth/token/accessible-resources"
+    )
+    atlassian_3lo_revoke_url: str = "https://auth.atlassian.com/oauth/token/revoke"
+    atlassian_api_base_url: str = "https://api.atlassian.com"
+
+    # GitHub OAuth App + GitHub App + self-hosted Remote MCP.
+    github_auth_mode: Literal["auto", "oauth_app", "github_app"] = "auto"
+    github_app_id: str | None = None
+    github_app_client_id: str | None = None
+    github_app_client_secret: SecretStr | None = None
+    github_app_private_key: SecretStr | None = None
+    github_app_private_key_path: str | None = None
+    github_app_slug: str | None = None
+    github_app_redirect_uri: str = "http://localhost:8000/api/integrations/github/callback"
+    github_app_authorize_url: str = "https://github.com/login/oauth/authorize"
+    github_app_token_url: str = "https://github.com/login/oauth/access_token"
+    github_app_api_base_url: str = "https://api.github.com"
+    github_app_install_base_url: str = "https://github.com/apps"
     github_client_id: str | None = None
     github_client_secret: SecretStr | None = None
     github_redirect_uri: str = "http://localhost:8000/api/integrations/github/callback"
@@ -133,6 +164,27 @@ class Settings(BaseSettings):
     # Empty disables the command tool.
     tool_command_allowlist: str = ""
 
+    # MCP interface (STDIO local + Streamable HTTP remote).
+    mcp_enabled: bool = True
+    # Public base URL of this Code Factory deployment, e.g.
+    # https://factory.example.com. Used as OAuth issuer and to build the MCP
+    # resource URL ({base}/mcp). Required for remote OAuth mode.
+    mcp_public_base_url: str | None = None
+    # Explicit override. Unset: enabled when mcp_public_base_url is set or in
+    # production; disabled otherwise (development uses localhost-only HTTP).
+    mcp_auth_enabled: bool | None = None
+    mcp_http_path: str = "/mcp"
+    mcp_required_scopes: str = "mcp:tools"
+    mcp_token_ttl_seconds: int = 3600
+    mcp_refresh_token_ttl_seconds: int = 30 * 24 * 3600
+    mcp_authorization_code_ttl_seconds: int = 300
+    mcp_authorization_request_ttl_seconds: int = 900
+    mcp_session_idle_timeout_seconds: float = 1800.0
+    mcp_max_request_body_bytes: int = 1024 * 1024
+    mcp_max_sessions: int = 1000
+    mcp_dynamic_client_registration_enabled: bool = True
+    mcp_tool_timeout_seconds: float = 3600.0
+
     @field_validator("api_prefix")
     @classmethod
     def _validate_api_prefix(cls, value: str) -> str:
@@ -149,12 +201,50 @@ class Settings(BaseSettings):
         "llm_readiness_refresh_seconds",
         "agent_tool_timeout_seconds",
         "configuration_request_timeout_seconds",
+        "mcp_session_idle_timeout_seconds",
+        "mcp_tool_timeout_seconds",
     )
     @classmethod
     def _validate_positive_timeout(cls, value: float) -> float:
         if value <= 0:
             raise ValueError("Timeouts must be positive.")
         return value
+
+    @field_validator(
+        "mcp_token_ttl_seconds",
+        "mcp_refresh_token_ttl_seconds",
+        "mcp_authorization_code_ttl_seconds",
+        "mcp_authorization_request_ttl_seconds",
+        "mcp_max_request_body_bytes",
+        "mcp_max_sessions",
+    )
+    @classmethod
+    def _validate_positive_mcp_limit(cls, value: int) -> int:
+        if value <= 0:
+            raise ValueError("MCP limits must be positive.")
+        return value
+
+    @field_validator("mcp_public_base_url")
+    @classmethod
+    def _validate_mcp_public_base_url(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        candidate = value.strip().rstrip("/")
+        if not candidate:
+            return None
+        parsed = urlsplit(candidate)
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            raise ValueError("mcp_public_base_url must be an http(s) URL.")
+        if parsed.username or parsed.password:
+            raise ValueError("mcp_public_base_url must not embed credentials.")
+        if parsed.query or parsed.fragment:
+            raise ValueError("mcp_public_base_url must not have a query or fragment.")
+        if parsed.path not in {"", "/"}:
+            raise ValueError("mcp_public_base_url must be an origin without a path.")
+        host = (parsed.hostname or "").lower()
+        if parsed.scheme != "https" and host not in {"localhost", "127.0.0.1", "::1"}:
+            raise ValueError("mcp_public_base_url must use https:// outside localhost.")
+        return candidate
 
     @field_validator("llm_max_tokens")
     @classmethod
@@ -355,18 +445,86 @@ class Settings(BaseSettings):
         return tuple(prefixes)
 
     @property
+    def local_login_one_click_effective(self) -> bool:
+        """Whether one-click login as the configured local user is allowed."""
+        if self.local_login_one_click_enabled is not None:
+            return self.local_login_one_click_enabled
+        return not self.local_accounts_enabled
+
+    @property
+    def atlassian_3lo_configured(self) -> bool:
+        """Whether Atlassian 3LO client credentials are present."""
+        return bool(self.atlassian_3lo_client_id and self.atlassian_3lo_client_secret)
+
+    @property
     def atlassian_configured(self) -> bool:
         """Whether the Atlassian integration has enough configuration to connect."""
+        if self.atlassian_auth_mode == "3lo":
+            return self.atlassian_3lo_configured
         return bool(self.atlassian_mcp_base_uri.strip() and self.atlassian_mcp_endpoint.strip())
 
     @property
+    def github_app_configured(self) -> bool:
+        """Whether GitHub App credentials are present."""
+        has_key = bool(self.github_app_private_key) or bool(self.github_app_private_key_path)
+        return bool(
+            (self.github_app_id or self.github_app_client_id)
+            and self.github_app_client_secret
+            and self.github_app_client_id
+            and has_key
+        )
+
+    @property
+    def github_effective_auth_mode(self) -> str:
+        """Resolved GitHub authentication mode: ``oauth_app`` or ``github_app``."""
+        if self.github_auth_mode == "github_app":
+            return "github_app"
+        if self.github_auth_mode == "oauth_app":
+            return "oauth_app"
+        return "github_app" if self.github_app_configured else "oauth_app"
+
+    @property
     def github_configured(self) -> bool:
-        """Whether GitHub OAuth and repository metadata access are configured."""
+        """Whether the effective GitHub authentication mode is configured."""
+        if self.github_effective_auth_mode == "github_app":
+            return self.github_app_configured
         if not (self.github_client_id and self.github_client_secret):
             return False
         if self.github_metadata_mode == "mcp":
             return bool(self.github_mcp_url)
         return bool(self.github_api_base_url.strip())
+
+    @property
+    def mcp_required_scope_list(self) -> list[str]:
+        """Configured MCP scopes (space-separated setting)."""
+        return [scope for scope in self.mcp_required_scopes.split() if scope]
+
+    @property
+    def mcp_auth_effective(self) -> bool:
+        """Whether remote MCP OAuth is required when HTTP MCP is enabled."""
+        if self.mcp_auth_enabled is not None:
+            return self.mcp_auth_enabled
+        return bool(self.mcp_public_base_url) or self.app_env == "production"
+
+    @property
+    def mcp_http_mode(self) -> str:
+        """Resolved HTTP MCP mode: ``oauth``, ``local``, ``disabled`` or ``misconfigured``."""
+        if not self.mcp_enabled:
+            return "disabled"
+        if self.mcp_auth_effective:
+            if self.mcp_public_base_url:
+                return "oauth"
+            return "misconfigured"
+        if self.app_env == "production":
+            return "disabled"
+        return "local"
+
+    @property
+    def mcp_resource_url(self) -> str | None:
+        """Canonical MCP resource/audience URL (``{base}/mcp``)."""
+        if not self.mcp_public_base_url:
+            return None
+        return f"{self.mcp_public_base_url.rstrip('/')}/mcp"
 
 
 def load_settings() -> Settings:

@@ -225,3 +225,101 @@ class SessionStore:
                 return False
             completed = session.oauth_completed.get(provider)
             return bool(completed and secrets.compare_digest(completed, attempt))
+
+    # ---- own-session management -----------------------------------------
+
+    @staticmethod
+    def session_ref(session_id: str) -> str:
+        """Return a non-secret reference for a session (never the cookie value)."""
+        return hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:24]
+
+    def _iter_live_sessions(self) -> Iterator[tuple[str, str, Session]]:
+        """Yield (storage key, session ref, session) for non-expired sessions."""
+        now = self._now()
+        for key in self._storage.list_keys():
+            if not key.startswith("sessions/"):
+                continue
+            try:
+                raw = self._storage.read_json(key)
+            except StorageNotFoundError:
+                continue
+            except Exception:
+                continue
+            try:
+                session = Session.from_dict(raw)
+            except (KeyError, TypeError, ValueError):
+                continue
+            if now >= session.expires_at:
+                continue
+            yield key, key.rsplit("/", 1)[-1][:24], session
+
+    def list_user_sessions(
+        self, user_key: str, *, current_session_id: str | None = None
+    ) -> list[dict[str, Any]]:
+        """Return safe metadata for this user's live sessions."""
+        current_ref = self.session_ref(current_session_id) if current_session_id else None
+        rows: list[dict[str, Any]] = []
+        for _key, ref, session in self._iter_live_sessions():
+            if session.user_key != user_key:
+                continue
+            rows.append(
+                {
+                    "ref": ref,
+                    "current": bool(current_ref and secrets.compare_digest(ref, current_ref)),
+                    "provider": session.provider,
+                    "display_name": session.display_name,
+                    "created_at": _as_iso(session.created_at),
+                    "last_seen_at": _as_iso(session.last_seen),
+                    "expires_at": _as_iso(session.expires_at),
+                }
+            )
+        rows.sort(key=lambda row: row["created_at"])
+        return rows
+
+    def revoke_user_session(
+        self,
+        user_key: str,
+        ref: str,
+        *,
+        current_session_id: str | None = None,
+    ) -> tuple[bool, bool]:
+        """Revoke one owned session by its non-secret ref.
+
+        Returns ``(revoked, was_current)`` where ``was_current`` tells the caller
+        whether the revoked session was the active cookie-bearing session.
+        """
+        if not ref or len(ref) != 24:
+            return False, False
+        current_ref = self.session_ref(current_session_id) if current_session_id else None
+        revoked = False
+        was_current = False
+        for key, candidate_ref, session in list(self._iter_live_sessions()):
+            if session.user_key != user_key:
+                continue
+            if not secrets.compare_digest(candidate_ref, ref):
+                continue
+            try:
+                self._storage.delete(key)
+            except StorageNotFoundError:
+                pass
+            revoked = True
+            if current_ref and secrets.compare_digest(candidate_ref, current_ref):
+                was_current = True
+            break
+        return revoked, was_current
+
+    def revoke_all_user_sessions(self, user_key: str, *, keep_session_id: str | None = None) -> int:
+        """Revoke every session for this user except an optional kept session."""
+        keep_ref = self.session_ref(keep_session_id) if keep_session_id else None
+        revoked = 0
+        for key, ref, session in list(self._iter_live_sessions()):
+            if session.user_key != user_key:
+                continue
+            if keep_ref and secrets.compare_digest(ref, keep_ref):
+                continue
+            try:
+                self._storage.delete(key)
+            except StorageNotFoundError:
+                continue
+            revoked += 1
+        return revoked

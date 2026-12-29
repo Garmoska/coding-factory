@@ -1,0 +1,89 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1800" height="1340" viewBox="0 0 1800 1340" role="img" aria-labelledby="title desc">
+  <title id="title">Code Factory: from Jira ticket to reviewed change</title>
+  <desc id="desc">Technical overview of Code Factory inputs, Runtime and agent roles, workspace changes, quality gates, and Git and Jira publication.</desc>
+  <defs>
+    <linearGradient id="bg" x2="0" y2="1"><stop stop-color="#F3F8F7"/><stop offset="1" stop-color="#FFFFFF"/></linearGradient>
+    <filter id="shadow" x="-10%" y="-10%" width="120%" height="130%"><feDropShadow dx="0" dy="5" stdDeviation="8" flood-color="#014C54" flood-opacity=".09"/></filter>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="8" markerHeight="8" orient="auto"><path d="M1 1 9 5 1 9" fill="none" stroke="#007A73" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></marker>
+    <style>
+      text{font-family:Arial,'Segoe UI',sans-serif;fill:#123F43}.title{font-size:44px;font-weight:700}.sub{font-size:20px;fill:#47686A}.head{font-size:22px;font-weight:700}.label{font-size:15px;font-weight:700;letter-spacing:1px;fill:#007A73}.body{font-size:17px;fill:#244E51}.small{font-size:15px;fill:#47686A}.mono{font-family:Consolas,'Courier New',monospace;font-size:14px;fill:#014C54}.card{fill:white;stroke:#D5E5E2;stroke-width:1.5;rx:18;filter:url(#shadow)}.soft{fill:#E8F3F1;stroke:#CBE2DE;stroke-width:1.2;rx:14}.accent{fill:#F4D35E}.line{fill:none;stroke:#007A73;stroke-width:3;marker-end:url(#arrow)}
+    </style>
+  </defs>
+  <rect width="1800" height="1340" fill="url(#bg)"/>
+  <rect x="0" y="0" width="1800" height="14" fill="#007A73"/>
+  <text x="64" y="77" class="label">CODE FACTORY · HOW IT WORKS</text>
+  <text x="64" y="132" class="title">From Jira ticket to a reviewed change</text>
+  <text x="64" y="169" class="sub">Runtime orchestrates the work. Agents prepare the change. Git and Jira publish after quality gates pass.</text>
+  <!-- workflow -->
+  <rect x="64" y="205" width="1672" height="286" class="card"/>
+  <text x="92" y="246" class="label">WORKFLOW</text>
+  <g>
+    <rect x="92" y="273" width="290" height="150" class="soft"/>
+    <circle cx="122" cy="306" r="17" class="accent"/><text x="122" y="312" text-anchor="middle" style="font-size:16px;font-weight:bold">1</text>
+    <text x="151" y="312" class="head">Input &amp; workspace</text>
+    <text x="116" y="349" class="body">Jira issue + GitHub repository</text><text x="116" y="376" class="body">fresh clone · task branch</text><text x="116" y="403" class="small">INIT updates CODE_FACTORY.md</text>
+    <rect x="421" y="273" width="290" height="150" class="soft"/>
+    <circle cx="451" cy="306" r="17" class="accent"/><text x="451" y="312" text-anchor="middle" style="font-size:16px;font-weight:bold">2</text>
+    <text x="480" y="312" class="head">Plan</text>
+    <text x="445" y="349" class="body">Planner drafts plan v1</text><text x="445" y="376" class="body">Runtime validates and stores it</text><text x="445" y="403" class="small">roles · inputs · gates · stop conditions</text>
+    <rect x="750" y="273" width="290" height="150" class="soft"/>
+    <circle cx="780" cy="306" r="17" class="accent"/><text x="780" y="312" text-anchor="middle" style="font-size:16px;font-weight:bold">3</text>
+    <text x="809" y="312" class="head">Agent work</text>
+    <text x="774" y="349" class="body">planned roles run in sequence</text><text x="774" y="376" class="body">reports and results → Runtime</text><text x="774" y="403" class="small">secrets stay hidden / are redacted</text>
+    <rect x="1079" y="273" width="290" height="150" class="soft"/>
+    <circle cx="1109" cy="306" r="17" class="accent"/><text x="1109" y="312" text-anchor="middle" style="font-size:16px;font-weight:bold">4</text>
+    <text x="1138" y="312" class="head">Verify</text>
+    <text x="1103" y="349" class="body">tests · planned E2E · review</text><text x="1103" y="376" class="body">findings → fix → retest</text><text x="1103" y="403" class="small">up to 5 review / repair rounds</text>
+    <rect x="1408" y="273" width="290" height="150" class="soft"/>
+    <circle cx="1438" cy="306" r="17" class="accent"/><text x="1438" y="312" text-anchor="middle" style="font-size:16px;font-weight:bold">5</text>
+    <text x="1467" y="312" class="head">Git Push</text>
+    <text x="1432" y="349" class="body">Runtime: one commit + push</text><text x="1432" y="376" class="body">then comment on Jira</text><text x="1432" y="403" class="small">verified push = Git published</text>
+    <path d="M386 348h25 M715 348h25 M1044 348h25 M1373 348h25" class="line"/>
+  </g>
+  <text x="98" y="462" class="small">The Planner selects the roles and order for each ticket; not every role runs on every task.</text>
+
+  <!-- inputs -->
+  <rect x="64" y="518" width="420" height="384" class="card"/>
+  <text x="94" y="562" class="label">INPUTS</text><text x="94" y="598" class="head">What starts an execution</text>
+  <circle cx="105" cy="641" r="5" fill="#007A73"/><text x="123" y="647" class="body">Jira: issue key, summary, criteria</text>
+  <circle cx="105" cy="681" r="5" fill="#007A73"/><text x="123" y="687" class="body">GitHub: owner/repo, default branch</text>
+  <circle cx="105" cy="721" r="5" fill="#007A73"/><text x="123" y="727" class="body">Repository code and conventions</text>
+  <circle cx="105" cy="761" r="5" fill="#007A73"/><text x="123" y="767" class="body">Project profile + execution context</text>
+  <circle cx="105" cy="801" r="5" fill="#007A73"/><text x="123" y="807" class="body">Configuration, when requested</text>
+  <rect x="92" y="828" width="364" height="48" rx="12" fill="#FFF6D8"/><text x="108" y="849" class="small">Secret values are never exposed to agents;</text><text x="108" y="869" class="small">secret files are excluded from the commit.</text>
+
+  <!-- expanded agent team, spanning former artifacts area -->
+  <rect x="510" y="518" width="1226" height="384" class="card"/>
+  <text x="540" y="562" class="label">AGENT TEAM · SELECTED BY THE PLANNER</text>
+  <rect x="540" y="585" width="370" height="88" class="soft"/><text x="560" y="616" class="head">PLANNER_AGENT</text><text x="560" y="645" class="small">Creates or revises the plan; Runtime validates it.</text>
+  <rect x="928" y="585" width="370" height="88" class="soft"/><text x="948" y="616" class="head">ANALYST_AGENT</text><text x="948" y="645" class="small">Requirements, acceptance criteria, risks, questions.</text>
+  <rect x="1316" y="585" width="390" height="88" class="soft"/><text x="1336" y="616" class="head">CODEBASE_ANALYST_AGENT</text><text x="1336" y="645" class="small">Maps code, behavior, conventions, and tests.</text>
+  <rect x="540" y="686" width="370" height="88" class="soft"/><text x="560" y="717" class="head">DEVELOPER_AGENT</text><text x="560" y="746" class="small">Changes task files and fixes review findings.</text>
+  <rect x="928" y="686" width="370" height="88" class="soft"/><text x="948" y="717" class="head">TESTER_AGENT</text><text x="948" y="746" class="small">Runs checks; may write test files only.</text>
+  <rect x="1316" y="686" width="390" height="88" class="soft"/><text x="1336" y="717" class="head">E2E_TESTER_AGENT · conditional</text><text x="1336" y="746" class="small">Checks end-to-end scenarios when planned.</text>
+  <rect x="540" y="790" width="1166" height="78" class="soft"/>
+  <text x="564" y="821" class="head">REVIEWER_AGENT</text>
+  <text x="564" y="847" class="body">Read-only review · returns approved or changes_required; findings can route work back for a bounded fix and retest.</text>
+
+  <!-- git lifecycle -->
+  <rect x="64" y="932" width="1672" height="356" class="card"/>
+  <text x="94" y="976" class="label">GIT OUTPUT · WHERE THE WORKFLOW STOPS</text>
+  <rect x="96" y="1005" width="486" height="130" class="soft"/>
+  <text x="124" y="1041" class="head">1 · Before quality gates pass</text>
+  <text x="124" y="1073" class="body">Files change in the isolated workspace.</text>
+  <text x="124" y="1101" class="body">Agents cannot commit or push.</text>
+  <path d="M594 1070h58" class="line"/>
+  <rect x="668" y="1005" width="486" height="130" class="soft"/>
+  <text x="696" y="1041" class="head">2 · Gates pass → Runtime</text>
+  <text x="696" y="1073" class="body">Checks the staged diff and excludes secrets;</text>
+  <text x="696" y="1101" class="body">creates one shared commit on the task branch.</text>
+  <path d="M1166 1070h58" class="line"/>
+  <rect x="1240" y="1005" width="456" height="130" class="soft"/>
+  <text x="1268" y="1041" class="head">3 · Push verified</text>
+  <text x="1268" y="1073" class="body">Git is published. Runtime then posts</text>
+  <text x="1268" y="1101" class="body">a Jira comment and attempts a transition.</text>
+  <rect x="96" y="1161" width="1600" height="92" rx="14" fill="#F1F6F5" stroke="#D5E5E2"/>
+  <text x="124" y="1197" class="head">End of this workflow</text>
+  <text x="124" y="1228" class="body">Change pushed to the task branch + Jira updated (or Jira publication can be retried separately).</text>
+  <text x="124" y="1250" class="small">No PR, merge, or rebase is performed. The task branch is left ready for review.</text>
+</svg>

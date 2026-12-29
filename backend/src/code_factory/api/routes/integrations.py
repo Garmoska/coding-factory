@@ -6,10 +6,11 @@ the stable user key from the authenticated session, never from request input.
 
 from __future__ import annotations
 
-from typing import NoReturn
+from datetime import UTC, datetime
+from typing import Any, NoReturn
 
 from fastapi import APIRouter, Request
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from ...integrations.atlassian.oauth import PendingAuthorization as AtlassianPending
 from ...integrations.errors import IntegrationError
@@ -31,6 +32,29 @@ def _fail(exc: IntegrationError) -> NoReturn:
 
 class CommentRequest(BaseModel):
     comment: str
+
+
+class SelectSiteRequest(BaseModel):
+    cloud_id: str = Field(min_length=1, max_length=200)
+
+
+def _update_integration_metadata(
+    request: Request, user_key: str, provider: str, fields: dict[str, Any]
+) -> None:
+    users = getattr(request.app.state, "users", None)
+    if users is None:
+        return
+    user = users.get_by_id(user_key)
+    existing = dict(user.integrations.get(provider, {})) if user else {}
+    users.update_integration(user_key, provider, {**existing, **fields})
+
+
+def _pending_dict(value: Any) -> dict[str, Any]:
+    if hasattr(value, "to_dict"):
+        return value.to_dict()
+    if isinstance(value, dict):
+        return value
+    raise AppError("Authorization state is invalid.", code="oauth_state_invalid", status_code=400)
 
 
 # ---- Atlassian --------------------------------------------------------------
@@ -62,7 +86,7 @@ async def atlassian_connect(request: Request) -> dict[str, str]:
         )
     oauth = request.app.state.atlassian_oauth
     pending = oauth.new_pending()
-    request.app.state.sessions.set_pending(session_id, "atlassian", pending.to_dict())
+    request.app.state.sessions.set_pending(session_id, "atlassian", _pending_dict(pending))
     try:
         url = await oauth.build_authorization_url(pending)
     except IntegrationError as exc:
@@ -91,7 +115,11 @@ async def atlassian_callback(
             code="oauth_state_missing",
             status_code=400,
         )
-    pending = AtlassianPending.from_dict(pending_raw)
+    oauth = request.app.state.atlassian_oauth
+    if hasattr(oauth, "pending_from_dict"):
+        pending = oauth.pending_from_dict(pending_raw)
+    else:
+        pending = AtlassianPending.from_dict(pending_raw)
     if not states_match(pending.state, state):
         raise AppError(
             "OAuth state did not match.",
@@ -104,22 +132,97 @@ async def atlassian_callback(
             code="oauth_code_missing",
             status_code=400,
         )
+    provider_key = getattr(oauth, "provider", "atlassian")
     try:
-        tokens = await request.app.state.atlassian_oauth.exchange_code(code, pending)
-        request.app.state.tokens.set("atlassian", session.user_key, tokens)
+        tokens = await oauth.exchange_code(code, pending)
+        request.app.state.tokens.set(provider_key, session.user_key, tokens)
     except IntegrationError as exc:
         _fail(exc)
+    _update_integration_metadata(
+        request,
+        session.user_key,
+        "atlassian",
+        {
+            "mode": request.app.state.settings.atlassian_auth_mode,
+            "last_connected_at": datetime.now(UTC).isoformat(),
+        },
+    )
+    adapter = request.app.state.atlassian
+    if hasattr(adapter, "after_connect"):
+        try:
+            await adapter.after_connect(session.user_key)
+        except IntegrationError as exc:
+            _fail(exc)
     request.app.state.sessions.mark_oauth_completed(session_id, "atlassian", pending.state)
     return {"provider": "atlassian", "status": "connected"}
 
 
 @router.post("/integrations/atlassian/disconnect")
-def atlassian_disconnect(request: Request) -> dict[str, str]:
+async def atlassian_disconnect(request: Request) -> dict[str, str]:
     _, session = require_session(request)
     require_csrf(request, session)
     check_origin(request, request.app.state.settings)
-    request.app.state.atlassian.disconnect(session.user_key)
+    adapter = request.app.state.atlassian
+    if hasattr(adapter, "revoke_and_disconnect"):
+        await adapter.revoke_and_disconnect(session.user_key)
+    else:
+        adapter.disconnect(session.user_key)
+    _update_integration_metadata(request, session.user_key, "atlassian", {})
+    users = getattr(request.app.state, "users", None)
+    if users is not None:
+        users.remove_integration(session.user_key, "atlassian")
     return {"provider": "atlassian", "status": "not_connected"}
+
+
+@router.get("/integrations/atlassian/sites")
+async def atlassian_sites(request: Request) -> dict[str, object]:
+    _, session = require_session(request)
+    adapter = request.app.state.atlassian
+    sites: list[dict[str, Any]] = []
+    if hasattr(adapter, "list_sites"):
+        try:
+            sites = [site.to_dict() for site in await adapter.list_sites(session.user_key)]
+        except IntegrationError as exc:
+            _fail(exc)
+    else:
+        users = getattr(request.app.state, "users", None)
+        user = users.get_by_id(session.user_key) if users else None
+        cached = user.integrations.get("atlassian", {}).get("sites") if user else None
+        if isinstance(cached, list):
+            sites = [item for item in cached if isinstance(item, dict)]
+    selected = None
+    if hasattr(adapter, "selected_site"):
+        selected = adapter.selected_site(session.user_key)
+    return {
+        "mode": request.app.state.settings.atlassian_auth_mode,
+        "sites": sites,
+        "selected_site": selected,
+    }
+
+
+@router.post("/integrations/atlassian/sites/select")
+async def atlassian_select_site(request: Request, body: SelectSiteRequest) -> dict[str, object]:
+    settings = request.app.state.settings
+    _, session = require_session(request)
+    require_csrf(request, session)
+    check_origin(request, settings)
+    adapter = request.app.state.atlassian
+    if not hasattr(adapter, "select_site"):
+        raise AppError(
+            "Jira site selection requires the Atlassian 3LO integration mode.",
+            code="atlassian_site_selection_unsupported",
+            status_code=409,
+        )
+    try:
+        await adapter.select_site(session.user_key, body.cloud_id)
+        sites = [site.to_dict() for site in await adapter.list_sites(session.user_key)]
+    except IntegrationError as exc:
+        _fail(exc)
+    return {
+        "mode": settings.atlassian_auth_mode,
+        "sites": sites,
+        "selected_site": adapter.selected_site(session.user_key),
+    }
 
 
 @router.get("/integrations/atlassian/issues/{issue_key}")
@@ -177,15 +280,15 @@ def github_connect(request: Request) -> dict[str, str]:
     require_csrf(request, session)
     settings = request.app.state.settings
     check_origin(request, settings)
-    if not settings.github_client_id or settings.github_client_secret is None:
+    if not settings.github_configured:
         raise AppError(
-            "GitHub OAuth is not configured.",
+            "GitHub is not configured.",
             code="github_not_configured",
             status_code=503,
         )
     oauth = request.app.state.github_oauth
     pending = oauth.new_pending()
-    request.app.state.sessions.set_pending(session_id, "github", pending.to_dict())
+    request.app.state.sessions.set_pending(session_id, "github", _pending_dict(pending))
     try:
         url = oauth.build_authorization_url(pending)
     except IntegrationError as exc:
@@ -214,7 +317,11 @@ async def github_callback(
             code="oauth_state_missing",
             status_code=400,
         )
-    pending = GitHubPending.from_dict(pending_raw)
+    oauth = request.app.state.github_oauth
+    if hasattr(oauth, "pending_from_dict"):
+        pending = oauth.pending_from_dict(pending_raw)
+    else:
+        pending = GitHubPending.from_dict(pending_raw)
     if not states_match(pending.state, state):
         raise AppError(
             "OAuth state did not match.",
@@ -227,23 +334,49 @@ async def github_callback(
             code="oauth_code_missing",
             status_code=400,
         )
-    oauth = request.app.state.github_oauth
+    provider_key = getattr(oauth, "provider", "github")
     try:
         tokens = await oauth.exchange_code(code, pending)
         user = await oauth.fetch_user(tokens.access_token)
-        request.app.state.tokens.set("github", session.user_key, tokens)
+        request.app.state.tokens.set(provider_key, session.user_key, tokens)
     except IntegrationError as exc:
         _fail(exc)
+    settings = request.app.state.settings
+    _update_integration_metadata(
+        request,
+        session.user_key,
+        "github",
+        {
+            "mode": settings.github_effective_auth_mode,
+            "account": user.login,
+            "account_name": user.display_name,
+            "last_connected_at": datetime.now(UTC).isoformat(),
+        },
+    )
+    adapter = request.app.state.github
+    if hasattr(adapter, "on_connected"):
+        try:
+            await adapter.on_connected(session.user_key, user)
+        except IntegrationError:
+            # Authorization is stored; installation discovery can be retried.
+            pass
     request.app.state.sessions.mark_oauth_completed(session_id, "github", pending.state)
     return {"provider": "github", "status": "connected", "login": user.login}
 
 
 @router.post("/integrations/github/disconnect")
-def github_disconnect(request: Request) -> dict[str, str]:
+async def github_disconnect(request: Request) -> dict[str, str]:
     _, session = require_session(request)
     require_csrf(request, session)
     check_origin(request, request.app.state.settings)
-    request.app.state.github.disconnect(session.user_key)
+    adapter = request.app.state.github
+    if hasattr(adapter, "revoke_and_disconnect"):
+        await adapter.revoke_and_disconnect(session.user_key)
+    else:
+        adapter.disconnect(session.user_key)
+    users = getattr(request.app.state, "users", None)
+    if users is not None:
+        users.remove_integration(session.user_key, "github")
     return {"provider": "github", "status": "not_connected"}
 
 
@@ -284,6 +417,56 @@ async def github_repository(owner: str, repo: str, request: Request) -> dict[str
         "default_branch": repository.default_branch,
         "private": repository.private,
         "url": repository.url,
+    }
+
+
+@router.get("/integrations/overview")
+async def integrations_overview(request: Request) -> dict[str, object]:
+    """Safe per-user integration metadata for the unified integrations UI."""
+    _, session = require_session(request)
+    settings = request.app.state.settings
+    users = request.app.state.users
+    user = users.get_by_id(session.user_key)
+    metadata = dict(user.integrations) if user else {}
+    jira_meta = dict(metadata.get("atlassian", {}))
+    github_meta = dict(metadata.get("github", {}))
+    try:
+        jira_status = await request.app.state.atlassian.status(session.user_key)
+    except IntegrationError:
+        jira_status = "unavailable"
+    try:
+        github_status = await request.app.state.github.status(session.user_key)
+    except IntegrationError:
+        github_status = "unavailable"
+    github_adapter = request.app.state.github
+    install_url = getattr(github_adapter, "install_url", None)
+    permissions = github_meta.get("permissions")
+    return {
+        "jira": {
+            "mode": settings.atlassian_auth_mode,
+            "status": jira_status,
+            "selected_site": jira_meta.get("selected_site"),
+            "sites": jira_meta.get("sites") if isinstance(jira_meta.get("sites"), list) else [],
+            "account": jira_meta.get("account"),
+            "site_url": jira_meta.get("site_url"),
+            "last_connected_at": jira_meta.get("last_connected_at"),
+            "available": settings.atlassian_configured,
+        },
+        "github": {
+            "mode": settings.github_effective_auth_mode,
+            "status": github_status,
+            "account": github_meta.get("account"),
+            "account_name": github_meta.get("account_name"),
+            "installations": (
+                github_meta.get("installations")
+                if isinstance(github_meta.get("installations"), list)
+                else []
+            ),
+            "install_url": install_url,
+            "last_connected_at": github_meta.get("last_connected_at"),
+            "available": settings.github_configured,
+            "required_permissions": permissions or {"contents": "write", "metadata": "read"},
+        },
     }
 
 

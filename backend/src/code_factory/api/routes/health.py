@@ -72,11 +72,28 @@ def readiness(request: Request) -> JSONResponse:
     }
 
     ready = all(check["status"] == "ok" for check in checks.values()) and identity_configured
+    mcp_mode = settings.mcp_http_mode
+    mcp_http_status = {
+        "oauth": "configured",
+        "local": "local_only",
+        "disabled": "disabled",
+        "misconfigured": "not_configured",
+    }[mcp_mode]
+    mcp_info = {
+        "http": {
+            "status": mcp_http_status,
+            "endpoint": settings.mcp_resource_url if mcp_mode == "oauth" else None,
+            "local_endpoint": "/mcp" if mcp_mode == "local" else None,
+            "auth": "oauth" if mcp_mode == "oauth" else "local" if mcp_mode == "local" else None,
+        },
+        "stdio": {"status": "available"},
+    }
     body: dict[str, Any] = {
         "status": "ready" if ready else "not_ready",
         "checks": checks,
         "identity": identity,
         "integrations": integrations,
         "execution_launch": execution_launch,
+        "mcp": mcp_info,
     }
     return JSONResponse(status_code=200 if ready else 503, content=body)

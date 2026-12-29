@@ -17,10 +17,27 @@ from .base import (
     ToolUnavailableError,
     ToolValidationError,
 )
-from .builtin import WriteTestFileTool, default_agent_tools, is_test_path
-from .probes import probe_tools
 from .redaction import SecretRedactor
-from .registry import ToolRegistry
+
+_LAZY_EXPORTS = {
+    "WriteTestFileTool": (".builtin", "WriteTestFileTool"),
+    "default_agent_tools": (".builtin", "default_agent_tools"),
+    "is_test_path": (".builtin", "is_test_path"),
+    "probe_tools": (".probes", "probe_tools"),
+    "ToolRegistry": (".registry", "ToolRegistry"),
+}
+
+
+def __getattr__(name: str):
+    """Load heavier tool modules lazily to avoid configuration/tools import cycles."""
+    target = _LAZY_EXPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    from importlib import import_module
+
+    module = import_module(target[0], __name__)
+    return getattr(module, target[1])
+
 
 __all__ = [
     "SecretRedactor",

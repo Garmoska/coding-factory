@@ -14,7 +14,6 @@ from pydantic import BaseModel, Field
 from ...execution.models import InvalidLaunchRequest
 from ...execution.service import ExecutionManager, ExecutionServiceError
 from ...identity.base import UserIdentity
-from ...integrations.errors import IntegrationError
 from ..errors import AppError
 from ..security import check_origin, require_csrf, require_session
 
@@ -64,26 +63,7 @@ async def launch_execution(request: Request, body: LaunchRequest) -> dict[str, o
     check_origin(request, settings)
 
     try:
-        token = await request.app.state.git_credentials.access_token(session.user_key)
-    except IntegrationError as exc:
-        raise AppError(
-            "GitHub is not connected for this user.",
-            code="github_not_connected",
-            status_code=409,
-        ) from exc
-
-    llm_readiness = request.app.state.llm_readiness
-    if not llm_readiness.available:
-        state = llm_readiness.state
-        raise AppError(
-            "The LLM endpoint is not available; new Executions are disabled.",
-            code="llm_unavailable",
-            status_code=409,
-            details={"status": state.status, "reason": state.reason},
-        )
-
-    try:
-        record = await _manager(request).launch_with_planning(
+        record = await request.app.state.launch_service.launch(
             owner=UserIdentity(
                 user_key=session.user_key,
                 display_name=session.display_name,
@@ -94,7 +74,6 @@ async def launch_execution(request: Request, body: LaunchRequest) -> dict[str, o
             repository_name=body.repository.name,
             source_branch=body.source_branch,
             jira_issue_summary=body.jira_issue_summary,
-            github_token=token,
         )
     except InvalidLaunchRequest as exc:
         raise AppError(

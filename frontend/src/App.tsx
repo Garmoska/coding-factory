@@ -3,12 +3,16 @@ import type { KeyboardEvent as ReactKeyboardEvent } from 'react'
 
 import './App.css'
 import type {
+  AuthMethodsResponse,
   ExecutionRecord,
   HealthResponse,
+  IntegrationOverview,
   LaunchPayload,
   LlmReadinessResponse,
+  McpAuthorizationsResponse,
   ReadinessResponse,
   RepositoryItem,
+  SessionInfo,
   SessionResponse,
   WorkerStatus,
 } from './api/client'
@@ -115,6 +119,15 @@ export default function App({ pollIntervalMs = 2000 }: { pollIntervalMs?: number
     llm: null,
   })
   const [connectingProvider, setConnectingProvider] = useState<Provider | null>(null)
+  const [authMethods, setAuthMethods] = useState<AuthMethodsResponse | null>(null)
+  const [sessions, setSessions] = useState<SessionInfo[] | null>(null)
+  const [mcpAuthorizations, setMcpAuthorizations] =
+    useState<McpAuthorizationsResponse | null>(null)
+  const [overview, setOverview] = useState<IntegrationOverview | null>(null)
+  const [availableRepositories, setAvailableRepositories] = useState<
+    RepositoryItem[] | null
+  >(null)
+  const [accountNonce, setAccountNonce] = useState(0)
   const connectPollRef = useRef<number | null>(null)
 
   // ---- bootstrap ------------------------------------------------------
@@ -123,12 +136,18 @@ export default function App({ pollIntervalMs = 2000 }: { pollIntervalMs?: number
     const controller = new AbortController()
     void (async () => {
       try {
-        const [readinessResult, sessionResult] = await Promise.allSettled([
+        const [readinessResult, sessionResult, methodsResult] = await Promise.allSettled([
           client.readiness(controller.signal),
           client.session(controller.signal),
+          client.authMethods(controller.signal),
         ])
         if (cancelled) {
           return
+        }
+        if (methodsResult.status === 'fulfilled') {
+          setAuthMethods(methodsResult.value)
+        } else {
+          setAuthMethods(null)
         }
         if (readinessResult.status === 'fulfilled') {
           setReadiness(readinessResult.value)
@@ -290,6 +309,43 @@ export default function App({ pollIntervalMs = 2000 }: { pollIntervalMs?: number
     }
   }, [client, session, tab, refreshNonce])
 
+  // ---- optional account/integration detail data ----------------------
+  useEffect(() => {
+    if (!session || tab !== 'settings') {
+      return
+    }
+    let cancelled = false
+    const controller = new AbortController()
+    void (async () => {
+      const [sessionsResult, mcpResult, overviewResult, repositoriesResult] =
+        await Promise.allSettled([
+          client.sessions(controller.signal),
+          client.mcpAuthorizations(controller.signal),
+          client.integrationOverview(controller.signal),
+          client.repositories(undefined, controller.signal),
+        ])
+      if (cancelled) {
+        return
+      }
+      if (sessionsResult.status === 'fulfilled') {
+        setSessions(sessionsResult.value.sessions)
+      }
+      if (mcpResult.status === 'fulfilled') {
+        setMcpAuthorizations(mcpResult.value)
+      }
+      if (overviewResult.status === 'fulfilled') {
+        setOverview(overviewResult.value)
+      }
+      if (repositoriesResult.status === 'fulfilled') {
+        setAvailableRepositories(repositoriesResult.value.repositories)
+      }
+    })()
+    return () => {
+      cancelled = true
+      controller.abort()
+    }
+  }, [client, session, tab, refreshNonce, accountNonce])
+
   // ---- actions --------------------------------------------------------
   async function handleLogin() {
     setLoginBusy(true)
@@ -297,6 +353,23 @@ export default function App({ pollIntervalMs = 2000 }: { pollIntervalMs?: number
     setSessionError(null)
     try {
       const result = await client.login()
+      setSession(result)
+      setTab('execute')
+      setNotice(`Signed in as ${result.user.user_key}.`)
+      setRefreshNonce((value) => value + 1)
+    } catch (error) {
+      setSessionError(describeError(error))
+    } finally {
+      setLoginBusy(false)
+    }
+  }
+
+  async function handleAccountLogin(username: string, password: string) {
+    setLoginBusy(true)
+    setActionError(null)
+    setSessionError(null)
+    try {
+      const result = await client.loginAccount(username, password)
       setSession(result)
       setTab('execute')
       setNotice(`Signed in as ${result.user.user_key}.`)
@@ -320,6 +393,10 @@ export default function App({ pollIntervalMs = 2000 }: { pollIntervalMs?: number
     setWorker(null)
     setExecutions([])
     setSettings(EMPTY_SETTINGS)
+    setSessions(null)
+    setMcpAuthorizations(null)
+    setOverview(null)
+    setAvailableRepositories(null)
     setRefreshErrors({ atlassian: null, github: null, llm: null })
     setRefreshingTarget(null)
     setNotice('Signed out.')
@@ -521,6 +598,54 @@ export default function App({ pollIntervalMs = 2000 }: { pollIntervalMs?: number
     setRefreshNonce((value) => value + 1)
   }
 
+  async function handleRevokeSession(ref: string) {
+    setActionError(null)
+    try {
+      const result = await client.revokeSession(ref)
+      if (result.current_revoked) {
+        await handleLogout()
+        return
+      }
+      setNotice('Session revoked.')
+      setAccountNonce((value) => value + 1)
+    } catch (error) {
+      setActionError(describeError(error))
+    }
+  }
+
+  async function handleRevokeOtherSessions() {
+    setActionError(null)
+    try {
+      const result = await client.revokeAllSessions(true)
+      setNotice(`Revoked ${result.revoked} other session(s).`)
+      setAccountNonce((value) => value + 1)
+    } catch (error) {
+      setActionError(describeError(error))
+    }
+  }
+
+  async function handleRevokeMcpAuthorization(id: string) {
+    setActionError(null)
+    try {
+      const result = await client.revokeMcpAuthorization(id)
+      setMcpAuthorizations(result)
+      setNotice('MCP client access revoked.')
+    } catch (error) {
+      setActionError(describeError(error))
+    }
+  }
+
+  async function handleSelectAtlassianSite(cloudId: string) {
+    setActionError(null)
+    try {
+      await client.selectAtlassianSite(cloudId)
+      setNotice('Jira site selected.')
+      setAccountNonce((value) => value + 1)
+    } catch (error) {
+      setActionError(describeError(error))
+    }
+  }
+
   async function handleRefreshTarget(target: RefreshTarget) {
     setRefreshingTarget(target)
     setRefreshErrors((previous) => ({ ...previous, [target]: null }))
@@ -652,6 +777,8 @@ export default function App({ pollIntervalMs = 2000 }: { pollIntervalMs?: number
           busy={loginBusy}
           error={sessionError}
           onLogin={handleLogin}
+          methods={authMethods}
+          onAccountLogin={handleAccountLogin}
         />
       ) : (
         <>
@@ -750,6 +877,15 @@ export default function App({ pollIntervalMs = 2000 }: { pollIntervalMs?: number
                 onDisconnect={handleDisconnect}
                 onRefresh={handleRefresh}
                 onLogout={handleLogout}
+                authMethods={authMethods}
+                sessions={sessions}
+                mcpAuthorizations={mcpAuthorizations}
+                overview={overview}
+                availableRepositories={availableRepositories}
+                onRevokeSession={handleRevokeSession}
+                onRevokeOtherSessions={handleRevokeOtherSessions}
+                onRevokeMcpAuthorization={handleRevokeMcpAuthorization}
+                onSelectAtlassianSite={handleSelectAtlassianSite}
               />
             </div>
           )}

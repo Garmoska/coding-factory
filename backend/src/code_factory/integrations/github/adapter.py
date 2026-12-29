@@ -19,6 +19,7 @@ from ..mcp.tools import (
     tool_names,
 )
 from ..models import RepositoryInfo, RepositoryListResult
+from ..oauth.refresh import TokenRefreshCoordinator
 from ..oauth.token_store import TokenStore
 from .base import GitHubAdapterBase
 from .oauth import GitHubOAuthService
@@ -40,8 +41,10 @@ class GitHubMcpAdapter(GitHubAdapterBase):
         oauth: GitHubOAuthService,
         tokens: TokenStore,
         mcp_factory: McpClientFactory,
+        *,
+        refresh_coordinator: TokenRefreshCoordinator | None = None,
     ) -> None:
-        super().__init__(settings, oauth, tokens)
+        super().__init__(settings, oauth, tokens, refresh_coordinator=refresh_coordinator)
         self._mcp_factory = mcp_factory
 
     def is_configured(self) -> bool:

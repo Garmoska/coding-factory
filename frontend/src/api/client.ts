@@ -389,6 +389,85 @@ export interface RepositoryListResponse {
   repositories: RepositoryItem[]
 }
 
+export interface AuthMethodsResponse {
+  local_login: boolean
+  local_accounts: boolean
+}
+
+export interface SessionInfo {
+  ref: string
+  current: boolean
+  provider: string
+  display_name: string | null
+  created_at: string
+  last_seen_at: string
+  expires_at: string
+}
+
+export interface SessionsResponse {
+  sessions: SessionInfo[]
+}
+
+export interface McpAuthorization {
+  id: string
+  client_id: string
+  client_name: string
+  scopes: string[]
+  created_at: string
+  last_used_at: string | null
+  expires_at: string
+  active: boolean
+  revoked: boolean
+}
+
+export interface McpAuthorizationsResponse {
+  oauth_enabled: boolean
+  authorizations: McpAuthorization[]
+}
+
+export interface AtlassianSite {
+  cloud_id: string
+  url: string
+  name: string
+  scopes?: string[]
+}
+
+export interface AtlassianSitesResponse {
+  mode: string
+  sites: AtlassianSite[]
+  selected_site: AtlassianSite | null
+}
+
+export interface IntegrationOverview {
+  jira: {
+    mode: string
+    status: string
+    selected_site: AtlassianSite | null
+    sites: AtlassianSite[]
+    account: string | null
+    site_url: string | null
+    last_connected_at: string | null
+    available: boolean
+  }
+  github: {
+    mode: string
+    status: string
+    account: string | null
+    account_name: string | null
+    installations: {
+      id: number
+      account: string | null
+      account_type: string | null
+      repository_selection: string | null
+      suspended_at: string | null
+    }[]
+    install_url: string | null
+    last_connected_at: string | null
+    available: boolean
+    required_permissions: Record<string, string>
+  }
+}
+
 export interface IntegrationStatusResponse {
   provider: string
   status: string
@@ -555,6 +634,63 @@ export class ApiClient {
     })
     this.setCsrf(result.csrf_token)
     return result
+  }
+
+  async authMethods(signal?: AbortSignal): Promise<AuthMethodsResponse> {
+    return this.request<AuthMethodsResponse>('/api/auth/methods', {}, [], signal)
+  }
+
+  async loginAccount(username: string, password: string): Promise<SessionResponse> {
+    const result = await this.request<SessionResponse>('/api/auth/account-login', {
+      method: 'POST',
+      body: JSON.stringify({ username, password }),
+    })
+    this.setCsrf(result.csrf_token)
+    return result
+  }
+
+  async sessions(signal?: AbortSignal): Promise<SessionsResponse> {
+    return this.request<SessionsResponse>('/api/auth/sessions', {}, [], signal)
+  }
+
+  async revokeSession(ref: string): Promise<{ revoked: boolean; current_revoked: boolean }> {
+    return this.request<{ revoked: boolean; current_revoked: boolean }>(
+      '/api/auth/sessions/revoke',
+      { method: 'POST', body: JSON.stringify({ ref }) },
+    )
+  }
+
+  async revokeAllSessions(keepCurrent: boolean): Promise<{ revoked: number }> {
+    return this.request<{ revoked: number }>('/api/auth/sessions/revoke-all', {
+      method: 'POST',
+      body: JSON.stringify({ keep_current: keepCurrent }),
+    })
+  }
+
+  async mcpAuthorizations(signal?: AbortSignal): Promise<McpAuthorizationsResponse> {
+    return this.request<McpAuthorizationsResponse>('/api/mcp/authorizations', {}, [], signal)
+  }
+
+  async revokeMcpAuthorization(familyId: string): Promise<McpAuthorizationsResponse> {
+    return this.request<McpAuthorizationsResponse>(
+      `/api/mcp/authorizations/${encodeURIComponent(familyId)}/revoke`,
+      { method: 'POST' },
+    )
+  }
+
+  async atlassianSites(signal?: AbortSignal): Promise<AtlassianSitesResponse> {
+    return this.request<AtlassianSitesResponse>('/api/integrations/atlassian/sites', {}, [], signal)
+  }
+
+  async selectAtlassianSite(cloudId: string): Promise<AtlassianSitesResponse> {
+    return this.request<AtlassianSitesResponse>('/api/integrations/atlassian/sites/select', {
+      method: 'POST',
+      body: JSON.stringify({ cloud_id: cloudId }),
+    })
+  }
+
+  async integrationOverview(signal?: AbortSignal): Promise<IntegrationOverview> {
+    return this.request<IntegrationOverview>('/api/integrations/overview', {}, [], signal)
   }
 
   async logout(): Promise<void> {

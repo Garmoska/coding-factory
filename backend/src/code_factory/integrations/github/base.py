@@ -6,11 +6,9 @@ from ...core.config import Settings
 from ..errors import (
     IntegrationError,
     IntegrationNotConfigured,
-    IntegrationNotConnected,
-    IntegrationReauthenticationRequired,
-    IntegrationUnavailable,
 )
 from ..models import RepositoryInfo, RepositoryListResult
+from ..oauth.refresh import TokenRefreshCoordinator
 from ..oauth.token_store import TokenStore
 from .oauth import GitHubOAuthService
 
@@ -25,10 +23,13 @@ class GitHubAdapterBase:
         settings: Settings,
         oauth: GitHubOAuthService,
         tokens: TokenStore,
+        *,
+        refresh_coordinator: TokenRefreshCoordinator | None = None,
     ) -> None:
         self._settings = settings
         self._oauth = oauth
         self._tokens = tokens
+        self._refresh = refresh_coordinator or TokenRefreshCoordinator(tokens)
 
     def is_configured(self) -> bool:
         return bool(self._settings.github_client_id and self._settings.github_client_secret)
@@ -70,28 +71,4 @@ class GitHubAdapterBase:
             raise IntegrationNotConfigured(
                 "GitHub is not configured. Set the OAuth client and metadata mode."
             )
-        try:
-            tokens = self._tokens.get(self.provider, user_key)
-        except IntegrationError as exc:
-            raise IntegrationUnavailable(
-                "GitHub credentials are unavailable; reconnect to GitHub."
-            ) from exc
-        if tokens is None:
-            raise IntegrationNotConnected("Not connected to GitHub. Connect first.")
-        if not tokens.is_expired():
-            return tokens.access_token
-        if not tokens.refresh_token:
-            raise IntegrationReauthenticationRequired(
-                "The GitHub token expired; reconnect to GitHub."
-            )
-        try:
-            refreshed = await self._oauth.refresh(tokens)
-        except IntegrationReauthenticationRequired:
-            self._tokens.delete(self.provider, user_key)
-            raise
-        except IntegrationError as exc:
-            raise IntegrationUnavailable(
-                "GitHub token refresh failed temporarily; try again later."
-            ) from exc
-        self._tokens.set(self.provider, user_key, refreshed)
-        return refreshed.access_token
+        return await self._refresh.get_access_token(self.provider, user_key, self._oauth)

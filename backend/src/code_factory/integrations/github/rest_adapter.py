@@ -24,6 +24,7 @@ from ..errors import (
     UpstreamError,
 )
 from ..models import RepositoryInfo, RepositoryListResult
+from ..oauth.refresh import TokenRefreshCoordinator
 from ..oauth.token_store import TokenStore
 from .base import GitHubAdapterBase
 from .oauth import GitHubOAuthService
@@ -43,8 +44,10 @@ class GitHubRestAdapter(GitHubAdapterBase):
         oauth: GitHubOAuthService,
         tokens: TokenStore,
         http_client: httpx.AsyncClient,
+        *,
+        refresh_coordinator: TokenRefreshCoordinator | None = None,
     ) -> None:
-        super().__init__(settings, oauth, tokens)
+        super().__init__(settings, oauth, tokens, refresh_coordinator=refresh_coordinator)
         self._http = http_client
 
     def is_configured(self) -> bool:

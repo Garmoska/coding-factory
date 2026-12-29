@@ -67,6 +67,11 @@ class UnsupportedIntegrationOperation(IntegrationError):
     status_code = 501
 
 
+class IntegrationSiteSelectionRequired(IntegrationError):
+    code = "atlassian_site_selection_required"
+    status_code = 409
+
+
 def unwrap_integration_error(
     exc: BaseException, _seen: set[int] | None = None
 ) -> IntegrationError | None:

@@ -44,6 +44,8 @@ ROUTES_DIR = Path(__file__).resolve().parents[1] / "src" / "code_factory" / "api
 
 # Endpoints that are intentionally reachable without a Code Factory session.
 PUBLIC_ENDPOINTS = {
+    ("auth.py", "account_login"),
+    ("auth.py", "auth_methods"),
     ("auth.py", "local_login"),
     ("auth.py", "logout"),
     ("health.py", "health"),
@@ -52,16 +54,18 @@ PUBLIC_ENDPOINTS = {
     ("integrations.py", "github_callback"),
     ("test_page.py", "integration_test_page"),
 }
-# `local_login` creates the first session (there is no CSRF token yet).
-# `logout` is idempotent: it checks CSRF only when a session exists.
-CSRF_EXEMPT = {("auth.py", "local_login"), ("auth.py", "logout")}
+# `local_login`/`account_login` create the first session (there is no CSRF token
+# yet). `logout` is idempotent: it checks CSRF only when a session exists.
+CSRF_EXEMPT = {("auth.py", "local_login"), ("auth.py", "account_login"), ("auth.py", "logout")}
 MUTATING_METHODS = {"post", "put", "patch", "delete"}
 
 PUBLIC_PATHS = {
     "/api/health",
     "/api/readiness",
+    "/api/auth/methods",
     "/api/integrations/atlassian/callback",
     "/api/integrations/github/callback",
+    "/oauth/authorize",
     "/test",
 }
 
@@ -130,8 +134,8 @@ def _route_functions():
 
 def test_every_route_enforces_session_csrf_and_origin() -> None:
     endpoints = list(_route_functions())
-    # 33 route functions exist today. A new endpoint must be reviewed here.
-    assert len(endpoints) == 33
+    # 41 route functions exist today. A new endpoint must be reviewed here.
+    assert len(endpoints) == 41
 
     for module, name, method, calls in endpoints:
         endpoint = (module, name)

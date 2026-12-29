@@ -10,8 +10,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from ..tools.redaction import SENSITIVE_KEY_PATTERN
-
 SECRET_FILE_NAMES = frozenset(
     {
         ".env",
@@ -50,6 +48,9 @@ def is_safe_template(name: str) -> bool:
 
 def is_sensitive_key(name: str) -> bool:
     """Return whether a configuration key looks like it carries a credential."""
+    # Imported lazily to avoid the tools/configuration package initialization cycle.
+    from ..tools.redaction import SENSITIVE_KEY_PATTERN
+
     return bool(SENSITIVE_KEY_PATTERN.search(name))
 
 

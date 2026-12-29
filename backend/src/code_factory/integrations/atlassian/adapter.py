@@ -9,9 +9,6 @@ from typing import Any
 from ...core.config import Settings
 from ..errors import (
     IntegrationError,
-    IntegrationNotConnected,
-    IntegrationReauthenticationRequired,
-    IntegrationUnavailable,
     UnsupportedIntegrationOperation,
     UpstreamError,
     unwrap_integration_error,
@@ -46,6 +43,7 @@ from ..mcp.tools import (
     validate_comment,
     validate_issue_key,
 )
+from ..oauth.refresh import TokenRefreshCoordinator
 from ..oauth.token_store import TokenStore
 from .oauth import AtlassianOAuthService
 
@@ -79,11 +77,14 @@ class AtlassianJiraAdapter:
         oauth: AtlassianOAuthService,
         tokens: TokenStore,
         mcp_factory: McpClientFactory,
+        *,
+        refresh_coordinator: TokenRefreshCoordinator | None = None,
     ) -> None:
         self._settings = settings
         self._oauth = oauth
         self._tokens = tokens
         self._mcp_factory = mcp_factory
+        self._refresh = refresh_coordinator or TokenRefreshCoordinator(tokens)
 
     async def status(self, user_key: str) -> str:
         try:
@@ -498,28 +499,4 @@ class AtlassianJiraAdapter:
         )
 
     async def _access_token(self, user_key: str) -> str:
-        try:
-            tokens = self._tokens.get(self.provider, user_key)
-        except IntegrationError as exc:
-            raise IntegrationUnavailable(
-                "Atlassian credentials are unavailable; reconnect to Atlassian."
-            ) from exc
-        if tokens is None:
-            raise IntegrationNotConnected("Not connected to Atlassian. Connect first.")
-        if not tokens.is_expired():
-            return tokens.access_token
-        if not tokens.refresh_token:
-            raise IntegrationReauthenticationRequired(
-                "The Atlassian token expired; reconnect to Atlassian."
-            )
-        try:
-            refreshed = await self._oauth.refresh(tokens)
-        except IntegrationReauthenticationRequired:
-            self._tokens.delete(self.provider, user_key)
-            raise
-        except IntegrationError as exc:
-            raise IntegrationUnavailable(
-                "Atlassian token refresh failed temporarily; try again later."
-            ) from exc
-        self._tokens.set(self.provider, user_key, refreshed)
-        return refreshed.access_token
+        return await self._refresh.get_access_token(self.provider, user_key, self._oauth)

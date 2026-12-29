@@ -118,6 +118,16 @@ npm run dev
 Open [http://localhost:5173](http://localhost:5173). The frontend development
 server proxies API requests to the backend on port 8000.
 
+## MCP interface
+
+Code Factory also exposes its launch workflow as an MCP server: a local STDIO
+entry point (`python -m code_factory.mcp_server.stdio`) and a remote OAuth 2.1
+protected Streamable HTTP endpoint (`/mcp`). The single tool
+`create_from_ticket(ticket, repository)` resolves the authenticated user's own
+Jira and GitHub connections internally and returns a structured Execution
+result. See [`docs/mcp/README.md`](docs/mcp/README.md) for setup, authentication,
+deployment, and security documentation.
+
 ## Project map
 
 ```text
