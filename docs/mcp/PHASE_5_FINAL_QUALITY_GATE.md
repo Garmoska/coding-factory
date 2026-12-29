@@ -3,7 +3,7 @@
 Date: 2026-12-29
 Repository: `C:\Leonov\coding-factory` (branch `develop`)
 Baseline checkpoint: `27e63d1dd8bdb306975dc87f8e9e998421a75fe5`
-Phase 5 validation commit: `PHASE5_VALIDATION_COMMIT_SHA`
+Phase 5 validation commit: `f7168e58e0617ad9a86c7917bd595ba048743bc9`
 
 ## 1. Overall verdict
 

@@ -5,7 +5,7 @@ Repository: `C:\Leonov\coding-factory`
 Branch: `develop`
 Baseline HEAD: `5b3223c0e0e7752c95bec6415101a2b2825ab1f0`
 Baseline checkpoint commit: `27e63d1dd8bdb306975dc87f8e9e998421a75fe5`
-Phase 5 validation commit: `PHASE5_VALIDATION_COMMIT_SHA`
+Phase 5 validation commit: `f7168e58e0617ad9a86c7917bd595ba048743bc9`
 Final git state: clean (only ignored local `.env`, caches, build output remain).
 
 ## 1. Overall assessment
@@ -29,7 +29,7 @@ reproducible offline, mocked, and local-application validation passed. See
 - Initial HEAD (Stage 0): `5b3223c0e0e7752c95bec6415101a2b2825ab1f0`
 - Stage 0 checkpoint (Phases 1–4): `27e63d1dd8bdb306975dc87f8e9e998421a75fe5`
   (`checkpoint: complete Code Factory MCP phases 1-4`)
-- Phase 5 validation commit: `PHASE5_VALIDATION_COMMIT_SHA`
+- Phase 5 validation commit: `f7168e58e0617ad9a86c7917bd595ba048743bc9`
   (`test: validate Code Factory MCP security and interoperability`)
 - A follow-up docs commit records the validation commit hash above (it does
   not change code or tests).
