@@ -11,6 +11,7 @@ business logic are used as in local mode.
 CODE_FACTORY_APP_ENV=production
 CODE_FACTORY_SECRET_KEY=<long-random-secret>
 CODE_FACTORY_TOKEN_ENCRYPTION_KEY=<fernet-key>
+CODE_FACTORY_LOCAL_AUTH_ENABLED=true
 CODE_FACTORY_LOCAL_ACCOUNTS_ENABLED=true
 CODE_FACTORY_LOCAL_LOGIN_ONE_CLICK_ENABLED=false
 CODE_FACTORY_SESSION_COOKIE_SECURE=true
@@ -40,8 +41,11 @@ CODE_FACTORY_GITHUB_APP_REDIRECT_URI=https://factory.example.com/api/integration
 
 Notes:
 
+- Production requires `CODE_FACTORY_LOCAL_AUTH_ENABLED=true` for local account
+  sign-in; without it `/api/auth/methods` reports local auth disabled and
+  readiness reports identity as not configured/misconfigured.
 - Production without `CODE_FACTORY_MCP_PUBLIC_BASE_URL` reports MCP HTTP as
-  `not_configured` and does **not** expose unauthenticated `/mcp`.
+  `not_configured`, is not ready, and does **not** expose unauthenticated `/mcp`.
 - `http://` public URLs are rejected outside localhost.
 - Keep session cookies `Secure` and terminate TLS at a reverse proxy.
 

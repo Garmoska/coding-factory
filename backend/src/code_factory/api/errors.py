@@ -23,12 +23,14 @@ class AppError(Exception):
         code: str = "application_error",
         status_code: int = 500,
         details: Any = None,
+        headers: dict[str, str] | None = None,
     ) -> None:
         super().__init__(message)
         self.message = message
         self.code = code
         self.status_code = status_code
         self.details = details
+        self.headers = dict(headers or {})
 
 
 def _error_response(
@@ -36,10 +38,12 @@ def _error_response(
     code: str,
     message: str,
     details: Any = None,
+    headers: dict[str, str] | None = None,
 ) -> JSONResponse:
     return JSONResponse(
         status_code=status_code,
         content={"error": {"code": code, "message": message, "details": details}},
+        headers=headers,
     )
 
 
@@ -52,7 +56,13 @@ def install_error_handlers(app: FastAPI) -> None:
             "application_error",
             extra={"context": {"code": exc.code, "path": request.url.path}},
         )
-        return _error_response(exc.status_code, exc.code, exc.message, exc.details)
+        return _error_response(
+            exc.status_code,
+            exc.code,
+            exc.message,
+            exc.details,
+            headers=exc.headers or None,
+        )
 
     @app.exception_handler(RequestValidationError)
     async def _validation_error_handler(

@@ -15,10 +15,14 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
+from pydantic import AnyHttpUrl
 
 from ..api.errors import AppError
 from ..api.security import (
+    check_login_allowed,
     check_origin,
+    record_login_failure,
+    record_login_success,
     require_csrf,
     require_session,
     set_session_cookie,
@@ -110,7 +114,9 @@ def _current_session(request: Request):
     return session_id, session
 
 
-def _login_page(request_id: str, *, error: str | None = None) -> HTMLResponse:
+def _login_page(
+    request_id: str, *, error: str | None = None, status_code: int = 200
+) -> HTMLResponse:
     error_html = f'<p class="error">{html.escape(error)}</p>' if error else ""
     body = f"""
 <h1>Sign in to authorize Code Factory MCP</h1>
@@ -124,7 +130,7 @@ def _login_page(request_id: str, *, error: str | None = None) -> HTMLResponse:
   <input id="password" name="password" type="password" autocomplete="current-password" required>
   <button type="submit">Sign in</button>
 </form>"""
-    return _page("Authorize Code Factory MCP", body)
+    return _page("Authorize Code Factory MCP", body, status_code=status_code)
 
 
 def _consent_page(
@@ -200,7 +206,7 @@ async def authorize_login(request: Request) -> Response:
             "<p>Return to your MCP client and start authorization again.</p>",
             status_code=400,
         )
-    if not settings.local_accounts_enabled:
+    if not (settings.local_auth_effective and settings.local_accounts_enabled):
         logger.warning("mcp_oauth_login_unavailable", extra={"context": {}})
         return _login_page(
             request_id,
@@ -208,15 +214,30 @@ async def authorize_login(request: Request) -> Response:
         )
     username = form.get("username", "")
     password = form.get("password", "")
+    try:
+        check_login_allowed(request, username)
+    except AppError as exc:
+        response = _login_page(
+            request_id,
+            error="Too many failed sign-in attempts. Try again later.",
+            status_code=exc.status_code,
+        )
+        for header, value in exc.headers.items():
+            response.headers[header] = value
+        return response
     user = request.app.state.users.authenticate_password(username, password)
     if user is None:
+        record_login_failure(request, username)
         logger.warning(
             "mcp_oauth_login_failed",
             extra={"context": {"username": username.strip().lower()[:64]}},
         )
-        response = _login_page(request_id, error="Invalid username or password.")
-        response.status_code = 401
-        return response
+        return _login_page(
+            request_id,
+            error="Invalid username or password.",
+            status_code=401,
+        )
+    record_login_success(request, username)
     session_id, _session = request.app.state.sessions.create(
         UserIdentity(
             user_key=user.user_id,
@@ -259,10 +280,18 @@ async def authorize_decision(request: Request) -> Response:
     decision = form.get("decision", "")
     redirect_uri = str(pending["redirect_uri"])
     state = pending.get("state")
+    # RFC 9207: identify the issuer in authorization responses (advertised in
+    # AS metadata as authorization_response_iss_parameter_supported). The
+    # value must match the AS metadata ``issuer`` string byte-for-byte, which
+    # the URL model serializes with a trailing slash for an origin-only URL.
+    issuer = str(AnyHttpUrl(settings.mcp_public_base_url)) if settings.mcp_public_base_url else None
     if decision == "deny":
         provider.deny_request(request_id)
         response = RedirectResponse(
-            url=_append_query(redirect_uri, {"error": "access_denied", "state": state}),
+            url=_append_query(
+                redirect_uri,
+                {"error": "access_denied", "state": state, "iss": issuer},
+            ),
             status_code=302,
         )
         response.headers["Cache-Control"] = "no-store"
@@ -279,7 +308,7 @@ async def authorize_decision(request: Request) -> Response:
     response = RedirectResponse(
         url=_append_query(
             str(approved["redirect_uri"]),
-            {"code": approved["code"], "state": approved.get("state")},
+            {"code": approved["code"], "state": approved.get("state"), "iss": issuer},
         ),
         status_code=302,
     )

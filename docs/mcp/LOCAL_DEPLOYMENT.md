@@ -97,5 +97,6 @@ cd backend
 uv run python -m code_factory.identity.cli create-user alice --display-name Alice
 ```
 
-Set `CODE_FACTORY_LOCAL_ACCOUNTS_ENABLED=true` and
-`CODE_FACTORY_LOCAL_LOGIN_ONE_CLICK_ENABLED=false`.
+Set `CODE_FACTORY_LOCAL_ACCOUNTS_ENABLED=true`,
+`CODE_FACTORY_LOCAL_LOGIN_ONE_CLICK_ENABLED=false`, and (in production)
+`CODE_FACTORY_LOCAL_AUTH_ENABLED=true`.

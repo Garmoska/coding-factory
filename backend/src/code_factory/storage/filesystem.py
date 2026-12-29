@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -16,11 +18,37 @@ from .base import (
 )
 
 
+def _strip_extended_prefix(path: Path) -> Path:
+    r"""Normalize Windows extended-length paths (``\\?\C:\...``).
+
+    ``Path.resolve()`` can return the extended-length form intermittently on
+    Windows (for example while another thread replaces the file), which would
+    otherwise compare unequal to the storage root and falsely fail the path
+    safety check.
+    """
+    if os.name != "nt":
+        return path
+    text = str(path)
+    if text.startswith("\\\\?\\UNC\\"):
+        return Path("\\\\" + text[8:])
+    if text.startswith("\\\\?\\"):
+        return Path(text[4:])
+    return path
+
+
+# Serializes write/delete operations within this process. The supported
+# deployment model is a single application process; serializing here avoids
+# Windows sharing violations when two threads replace the same file at once.
+_WRITE_LOCK = threading.RLock()
+_REPLACE_RETRIES = 10
+_REPLACE_RETRY_DELAY_SECONDS = 0.01
+
+
 class JsonFileStorage(StorageBackend):
     """Store JSON documents as files beneath a single root directory."""
 
     def __init__(self, root: Path | str) -> None:
-        self._root = Path(root).expanduser().resolve()
+        self._root = _strip_extended_prefix(Path(root).expanduser().resolve())
         self._root.mkdir(parents=True, exist_ok=True)
 
     def _path(self, key: str) -> Path:
@@ -33,7 +61,7 @@ class JsonFileStorage(StorageBackend):
         if key_path.is_absolute():
             raise StoragePathError(f"Storage key must be relative: {key!r}")
 
-        candidate = (self._root / f"{key}.json").resolve()
+        candidate = _strip_extended_prefix((self._root / f"{key}.json").resolve())
         try:
             candidate.relative_to(self._root)
         except ValueError as exc:
@@ -56,30 +84,40 @@ class JsonFileStorage(StorageBackend):
 
     def write_json(self, key: str, value: Any) -> None:
         path = self._path(key)
-        path.parent.mkdir(parents=True, exist_ok=True)
-
-        descriptor, temporary_name = tempfile.mkstemp(
-            dir=path.parent,
-            prefix=f".{path.name}.",
-            suffix=".tmp",
-        )
-        temporary_path = Path(temporary_name)
-        try:
-            with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-                json.dump(value, handle, ensure_ascii=False, indent=2, sort_keys=True)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(temporary_path, path)
-        except Exception:
-            temporary_path.unlink(missing_ok=True)
-            raise
+        with _WRITE_LOCK:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            descriptor, temporary_name = tempfile.mkstemp(
+                dir=path.parent,
+                prefix=f".{path.name}.",
+                suffix=".tmp",
+            )
+            temporary_path = Path(temporary_name)
+            try:
+                with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+                    json.dump(value, handle, ensure_ascii=False, indent=2, sort_keys=True)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                for attempt in range(_REPLACE_RETRIES):
+                    try:
+                        os.replace(temporary_path, path)
+                        break
+                    except PermissionError:
+                        # Windows can transiently deny replacing a file that
+                        # another process/handle is reading or replacing.
+                        if attempt == _REPLACE_RETRIES - 1:
+                            raise
+                        time.sleep(_REPLACE_RETRY_DELAY_SECONDS)
+            except Exception:
+                temporary_path.unlink(missing_ok=True)
+                raise
 
     def delete(self, key: str) -> None:
         path = self._path(key)
-        try:
-            path.unlink()
-        except FileNotFoundError as exc:
-            raise StorageNotFoundError(f"No value stored for key {key!r}.") from exc
+        with _WRITE_LOCK:
+            try:
+                path.unlink()
+            except FileNotFoundError as exc:
+                raise StorageNotFoundError(f"No value stored for key {key!r}.") from exc
 
     def exists(self, key: str) -> bool:
         return self._path(key).is_file()

@@ -229,6 +229,14 @@ class ExecutionManager:
             self._locks[execution_id] = threading.RLock()
             if _launch_task is not None:
                 self._launch_tasks[execution_id] = _launch_task
+        # A cancellation request can arrive between record creation and
+        # controller registration; honour it now instead of continuing work.
+        try:
+            stored = self._store.get(execution_id)
+        except Exception:  # noqa: BLE001 - cancellation check is best effort
+            stored = None
+        if stored is not None and stored.status is ExecutionStatus.CANCELLED:
+            controller.request_cancel()
 
         try:
             try:
@@ -2025,6 +2033,11 @@ class ExecutionManager:
     def cancel(self, user_key: str, execution_id: str) -> ExecutionRecord:
         record = self.get_for_user(user_key, execution_id)
         if record.status is ExecutionStatus.CANCELLED:
+            # Always propagate the cancellation to a live controller so a
+            # Racing launch cannot keep working after the record was cancelled.
+            controller = self._controller_for(execution_id)
+            if controller is not None:
+                controller.request_cancel()
             return record
         if record.status is not ExecutionStatus.RUNNING:
             raise ExecutionServiceError(

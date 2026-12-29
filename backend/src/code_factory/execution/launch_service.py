@@ -104,6 +104,16 @@ class ExecutionLaunchService:
                 code="github_reauth_required",
                 status_code=409,
             ) from exc
+        except (IntegrationResourceNotFound, IntegrationPermissionDenied) as exc:
+            # GitHub App repository-scoped token resolution verifies that the
+            # repository belongs to one of this user's installations. Report
+            # the permission failure accurately instead of "not connected".
+            raise ExecutionServiceError(
+                "The requested GitHub repository is not accessible to the connected "
+                "GitHub account or installation.",
+                code="github_repository_not_accessible",
+                status_code=403,
+            ) from exc
         except IntegrationError as exc:
             raise ExecutionServiceError(
                 "GitHub is not connected for this user.",

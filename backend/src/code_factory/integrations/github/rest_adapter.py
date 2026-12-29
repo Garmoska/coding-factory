@@ -171,7 +171,11 @@ class GitHubRestAdapter(GitHubAdapterBase):
             pages += 1
             first = False
             match = _NEXT_LINK.search(response.headers.get("Link", ""))
-            url = match.group(1) if match else None
+            next_url = match.group(1) if match else None
+            api_base = f"{self._settings.github_api_base_url.rstrip('/')}/"
+            if next_url is not None and not next_url.startswith(api_base):
+                raise UpstreamError("GitHub returned an unexpected pagination link.")
+            url = next_url
         return items
 
     def _raise_for_status(self, user_key: str, response: httpx.Response) -> None:

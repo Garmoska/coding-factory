@@ -11,8 +11,11 @@ from ...identity.base import IdentityError, UserIdentity
 from ...identity.sessions import Session
 from ..errors import AppError
 from ..security import (
+    check_login_allowed,
     check_origin,
     clear_session_cookie,
+    record_login_failure,
+    record_login_success,
     require_csrf,
     require_session,
     session_id_from_request,
@@ -120,8 +123,10 @@ def account_login(
             code="local_accounts_disabled",
             status_code=403,
         )
+    check_login_allowed(request, body.username)
     user = request.app.state.users.authenticate_password(body.username, body.password)
     if user is None:
+        record_login_failure(request, body.username)
         logger.warning(
             "auth_login_failed",
             extra={"context": {"username": body.username.strip().lower()[:64]}},
@@ -131,6 +136,7 @@ def account_login(
             code="invalid_credentials",
             status_code=401,
         )
+    record_login_success(request, body.username)
     identity = UserIdentity(
         user_key=user.user_id,
         display_name=user.display_name,

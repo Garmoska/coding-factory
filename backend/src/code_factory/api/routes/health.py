@@ -30,6 +30,7 @@ def readiness(request: Request) -> JSONResponse:
     settings = request.app.state.settings
     storage = request.app.state.storage
     checks: dict[str, dict[str, str]] = {}
+    # Note: mcp_http is added below when the configured MCP mode is invalid.
 
     try:
         storage.list_keys()
@@ -38,10 +39,14 @@ def readiness(request: Request) -> JSONResponse:
         checks["storage"] = {"status": "unavailable"}
 
     identity_configured = settings.local_auth_effective
-    identity = {
-        "mode": "local" if identity_configured else "sso",
-        "status": "ok" if identity_configured else "not_configured",
-    }
+    if identity_configured:
+        identity = {"mode": "local", "status": "ok"}
+    elif settings.local_accounts_enabled:
+        # Local accounts are configured but local authentication is disabled;
+        # this deployment cannot sign anyone in and must not report ready.
+        identity = {"mode": "local", "status": "misconfigured"}
+    else:
+        identity = {"mode": "sso", "status": "not_configured"}
     readiness_service = getattr(request.app.state, "llm_readiness", None)
     if readiness_service is not None:
         llm_state = readiness_service.state
@@ -71,8 +76,12 @@ def readiness(request: Request) -> JSONResponse:
         else "New Executions require a verified LLM capability check.",
     }
 
-    ready = all(check["status"] == "ok" for check in checks.values()) and identity_configured
     mcp_mode = settings.mcp_http_mode
+    if mcp_mode == "misconfigured":
+        # Production/MCP auth requested without a public base URL is an
+        # operator error, not a ready deployment.
+        checks["mcp_http"] = {"status": "not_configured"}
+    ready = all(check["status"] == "ok" for check in checks.values()) and identity_configured
     mcp_http_status = {
         "oauth": "configured",
         "local": "local_only",

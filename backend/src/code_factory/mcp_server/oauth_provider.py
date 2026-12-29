@@ -29,7 +29,7 @@ from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
 from pydantic import AnyUrl
 
 from ..identity.users import UserStore
-from .oauth_store import McpOAuthStore, RefreshGrantError
+from .oauth_store import McpOAuthStore, OAuthStoreError, RefreshGrantError
 
 logger = logging.getLogger(__name__)
 
@@ -109,7 +109,10 @@ class CodeFactoryOAuthProvider(
                 "invalid_redirect_uri",
                 "redirect_uri must use https (http is allowed only for loopback hosts).",
             )
-        self._store.save_client(client_info)
+        try:
+            self._store.save_client(client_info)
+        except OAuthStoreError as exc:
+            raise RegistrationError("invalid_client_metadata", str(exc)) from exc
         logger.info(
             "mcp_oauth_client_registered",
             extra={

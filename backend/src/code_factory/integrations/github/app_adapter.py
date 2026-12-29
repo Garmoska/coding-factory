@@ -10,6 +10,7 @@ import time
 from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 
@@ -261,7 +262,10 @@ class GitHubAppAdapter(GitHubAdapterBase):
             pages += 1
             params = None
             match = _NEXT_LINK.search(response.headers.get("Link", ""))
-            url = match.group(1) if match else None
+            next_url = match.group(1) if match else None
+            if next_url is not None and not next_url.startswith(f"{self._api_base}/"):
+                raise UpstreamError("GitHub returned an unexpected pagination link.")
+            url = next_url
         return items
 
     async def _fetch_installations(self, user_key: str) -> list[dict[str, Any]]:
@@ -385,7 +389,7 @@ class GitHubAppAdapter(GitHubAdapterBase):
         installation, _basic = await self._find_installation_for_repo(user_key, owner, repo)
         token = await self._installation_token(user_key, installation["id"], repo, write=False)
         response = await self._get_json(
-            f"{self._api_base}/repos/{owner}/{repo}",
+            f"{self._api_base}/repos/{quote(owner, safe='')}/{quote(repo, safe='')}",
             headers=self._headers(token),
             user_key=user_key,
         )

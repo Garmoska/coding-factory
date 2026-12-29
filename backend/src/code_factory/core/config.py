@@ -41,6 +41,10 @@ class Settings(BaseSettings):
     session_cookie_secure: bool | None = None
     session_cookie_samesite: Literal["lax", "strict", "none"] = "lax"
     session_cookie_domain: str | None = None
+    # Application-level password login throttling (single-process deployment).
+    login_max_failures: int = 5
+    login_max_failures_per_client: int = 50
+    login_failure_window_seconds: int = 900
     # Multi-user local accounts (remote/shared deployments). One-click local
     # login remains available unless local accounts are enabled and one-click
     # is not explicitly re-enabled.
@@ -222,6 +226,17 @@ class Settings(BaseSettings):
     def _validate_positive_mcp_limit(cls, value: int) -> int:
         if value <= 0:
             raise ValueError("MCP limits must be positive.")
+        return value
+
+    @field_validator(
+        "login_max_failures",
+        "login_max_failures_per_client",
+        "login_failure_window_seconds",
+    )
+    @classmethod
+    def _validate_positive_login_limit(cls, value: int) -> int:
+        if value <= 0:
+            raise ValueError("Login throttling limits must be positive.")
         return value
 
     @field_validator("mcp_public_base_url")

@@ -321,8 +321,14 @@ class UserStore:
         with self._lock:
             user = self.get_by_identity(f"local:{normalized}") if normalized else None
             if user is None or not user.password_hash:
-                # Keep timing closer to the valid-user path.
-                verify_password(password, None)
+                # Keep timing close to the valid-user path so usernames cannot
+                # be enumerated through response latency.
+                hashlib.pbkdf2_hmac(
+                    "sha256",
+                    (password or "").encode("utf-8"),
+                    b"\x00" * 16,
+                    self._iterations,
+                )
                 return None
             if not verify_password(password, user.password_hash):
                 return None

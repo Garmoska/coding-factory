@@ -79,8 +79,13 @@ class McpOAuthStore:
         code_ttl_seconds: int,
         request_ttl_seconds: int,
         now: Callable[[], float] = time.time,
+        cipher: Any | None = None,
     ) -> None:
         self._storage = storage
+        # Optional authenticated encryption for dynamically registered client
+        # secrets. Public clients (PKCE, token_endpoint_auth_method="none") have
+        # no secret; confidential clients require the cipher to be configured.
+        self._cipher = cipher
         self._access_ttl = access_ttl_seconds
         self._refresh_ttl = refresh_ttl_seconds
         self._code_ttl = code_ttl_seconds
@@ -91,11 +96,17 @@ class McpOAuthStore:
     # ---- clients --------------------------------------------------------
 
     def save_client(self, client: OAuthClientInformationFull) -> None:
+        record = client.model_dump(mode="json")
+        secret = record.pop("client_secret", None)
+        if isinstance(secret, str) and secret:
+            if self._cipher is None:
+                raise OAuthStoreError(
+                    "Client registration with a client_secret requires token encryption "
+                    "to be configured."
+                )
+            record["client_secret_encrypted"] = self._cipher.encrypt(secret.encode("utf-8"))
         with self._lock:
-            self._storage.write_json(
-                _client_key(client.client_id),
-                client.model_dump(mode="json"),
-            )
+            self._storage.write_json(_client_key(client.client_id), record)
 
     def get_client(self, client_id: str) -> OAuthClientInformationFull | None:
         with self._lock:
@@ -103,6 +114,18 @@ class McpOAuthStore:
                 raw = self._storage.read_json(_client_key(client_id))
             except (StorageNotFoundError, StorageCorruptionError):
                 return None
+            if not isinstance(raw, dict):
+                return None
+            encrypted = raw.get("client_secret_encrypted")
+            if isinstance(encrypted, dict):
+                if self._cipher is None:
+                    return None
+                try:
+                    secret = self._cipher.decrypt(encrypted).decode("utf-8")
+                except Exception:  # noqa: BLE001 - undecryptable client fails closed
+                    return None
+                raw = {key: value for key, value in raw.items() if key != "client_secret_encrypted"}
+                raw["client_secret"] = secret
             try:
                 return OAuthClientInformationFull.model_validate(raw)
             except Exception:  # noqa: BLE001 - corrupt client fails closed

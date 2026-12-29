@@ -34,6 +34,7 @@ from .execution.store import JsonExecutionStore
 from .execution.worker_lock import WorkerClaimStore, WorkerGuard, WorkerLock
 from .identity.local import LocalIdentityProvider
 from .identity.sessions import SessionStore
+from .identity.throttle import LoginThrottle
 from .identity.users import UserStore
 from .integrations.atlassian.adapter import AtlassianJiraAdapter
 from .integrations.atlassian.auth3lo import Atlassian3LOAuthService
@@ -406,6 +407,11 @@ def create_app(
     app.state.settings = settings
     app.state.storage = storage
     app.state.sessions = sessions
+    app.state.login_throttle = LoginThrottle(
+        max_failures=settings.login_max_failures,
+        max_failures_per_client=settings.login_max_failures_per_client,
+        window_seconds=settings.login_failure_window_seconds,
+    )
     app.state.users = users
     app.state.identity = LocalIdentityProvider(settings)
     app.state.tokens = token_store
@@ -447,6 +453,26 @@ def create_app(
         allow_methods=["*"],
         allow_headers=["*"],
     )
+
+    @app.middleware("http")
+    async def security_headers(request, call_next):
+        response = await call_next(request)
+        headers = response.headers
+        headers.setdefault("X-Content-Type-Options", "nosniff")
+        headers.setdefault("Referrer-Policy", "no-referrer")
+        headers.setdefault("X-Frame-Options", "DENY")
+        path = request.url.path
+        if path.startswith(("/api/auth", "/api/mcp/", "/oauth/")):
+            headers.setdefault("Cache-Control", "no-store")
+            headers.setdefault("Pragma", "no-cache")
+        content_type = headers.get("content-type", "")
+        if content_type and not content_type.startswith("text/html"):
+            # API/JSON responses never need to load or frame anything.
+            headers.setdefault(
+                "Content-Security-Policy",
+                "default-src 'none'; frame-ancestors 'none'; base-uri 'none'",
+            )
+        return response
 
     install_error_handlers(app)
     app.include_router(health_router, prefix=settings.api_prefix)

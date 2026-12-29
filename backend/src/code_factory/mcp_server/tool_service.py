@@ -350,15 +350,26 @@ class McpTicketService:
                 await launch_task
             except (asyncio.CancelledError, Exception):  # noqa: BLE001
                 pass
-        active = self._active_record(principal.user_key, ticket, repository)
-        if active is not None:
-            try:
-                self._executions.cancel(principal.user_key, active.execution_id)
-            except Exception:  # noqa: BLE001 - cancellation is best effort
-                logger.warning(
-                    "mcp_tool_cancellation_failed",
-                    extra={"context": {"execution_id": active.execution_id}},
-                )
+        # A cancelled launch task may have a worker thread still completing the
+        # blocking claim/record creation step. Poll briefly for the resulting
+        # record so a timeout never leaves an orphaned Running Execution holding
+        # the global Worker.
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 2.0
+        while True:
+            active = self._active_record(principal.user_key, ticket, repository)
+            if active is not None:
+                try:
+                    self._executions.cancel(principal.user_key, active.execution_id)
+                except Exception:  # noqa: BLE001 - cancellation is best effort
+                    logger.warning(
+                        "mcp_tool_cancellation_failed",
+                        extra={"context": {"execution_id": active.execution_id}},
+                    )
+                return
+            if loop.time() >= deadline:
+                return
+            await asyncio.sleep(0.05)
 
     async def _report(
         self,
