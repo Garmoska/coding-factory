@@ -52,10 +52,37 @@ from .worker_lock import WorkerClaim, WorkerGuard
 logger = logging.getLogger(__name__)
 
 # The composed task text is bounded so one long ticket cannot dominate the
-# Planner and agent contexts (their own limits are much larger).
-MAX_JIRA_TASK_TEXT_CHARS = 4000
+# Planner and agent contexts (their own limits are much larger), while still
+# leaving room for implementation grounding, draw facts, and acceptance
+# criteria that Jira tickets commonly carry at the end of the description.
+MAX_JIRA_TASK_TEXT_CHARS = 16000
+# Appended when a ticket exceeds the bound so the Planner and agents can tell
+# that the text they received is incomplete.
+TASK_TEXT_TRUNCATION_MARKER = (
+    "\n\n[Task text truncated by Code Factory: the ticket exceeds the "
+    f"{MAX_JIRA_TASK_TEXT_CHARS}-character task text budget.]"
+)
 # Minimum interval between lazy Worker-lock recovery retries.
 WORKER_RECOVERY_RETRY_SECONDS = 5.0
+
+
+def _truncate_task_text(text: str) -> str:
+    """Bound the composed task text at a paragraph boundary, never mid-sentence.
+
+    A plain character slice used to cut a Jira grounding section mid-sentence.
+    Prefer a section/paragraph break, then a line break, then a word boundary;
+    a single unbroken run of text still falls back to the hard character bound.
+    """
+    if len(text) <= MAX_JIRA_TASK_TEXT_CHARS:
+        return text
+    budget = MAX_JIRA_TASK_TEXT_CHARS - len(TASK_TEXT_TRUNCATION_MARKER)
+    head = text[:budget]
+    for separator in ("\n\n", "\n", " "):
+        cut = head.rfind(separator)
+        if cut >= budget // 2:
+            head = head[:cut]
+            break
+    return head.rstrip() + TASK_TEXT_TRUNCATION_MARKER
 
 
 @dataclass(frozen=True)
@@ -551,7 +578,7 @@ class ExecutionManager:
         text = "\n\n".join(section for section in sections if section).strip()
         if not text:
             return None
-        return text[:MAX_JIRA_TASK_TEXT_CHARS].strip() or None
+        return _truncate_task_text(text).strip() or None
 
     async def _run_agent_workflow(
         self,
@@ -1370,7 +1397,7 @@ class ExecutionManager:
             location = finding.get("location")
             diagnostics.append(f"{str(location)[:200]}: {issue}" if location else issue)
         if not diagnostics and result.error:
-            diagnostics.append(f"{result.error.get('code')}: {result.error.get('message')}"[:500])
+            diagnostics.append(f"{result.error.get('code')}: {result.error.get('message')}"[:1200])
         return diagnostics
 
     def _start_planning(self, execution_id: str) -> None:

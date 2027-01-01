@@ -9,6 +9,12 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
+# The agent escalation reason is bounded upstream (MAX_REASON_CHARS = 1000);
+# keep the failure explanation and each diagnostic whole. The Jira publisher
+# still enforces the hard 32767-character comment limit.
+_MAX_EXPLANATION_CHARS = 2000
+_MAX_DIAGNOSTIC_CHARS = 1200
+
 
 def _one_line(value: str, limit: int = 200) -> str:
     return " ".join(value.split())[:limit]
@@ -70,14 +76,16 @@ def build_blocked_comment(
         f"Reason: {error_code}",
     ]
     if error_message:
-        lines.append(f"Explanation: {_one_line(error_message, 800)}")
+        lines.append(f"Explanation: {_one_line(error_message, _MAX_EXPLANATION_CHARS)}")
     if branch:
         lines.append(f"Branch: {branch}")
     if base_commit_sha:
         lines.append(f"Base commit: {base_commit_sha}")
     if diagnostics:
         lines.extend(["", "Details:"])
-        lines.extend(f"- {_one_line(item, 300)}" for item in list(diagnostics)[:8])
+        lines.extend(
+            f"- {_one_line(item, _MAX_DIAGNOSTIC_CHARS)}" for item in list(diagnostics)[:8]
+        )
     lines.extend(
         [
             "",
@@ -108,7 +116,7 @@ def build_failure_comment(
         f"Reason: {_one_line(error_code or 'agent_workflow_failed', 200)}",
     ]
     if error_message:
-        lines.append(f"Explanation: {_one_line(error_message, 800)}")
+        lines.append(f"Explanation: {_one_line(error_message, _MAX_EXPLANATION_CHARS)}")
     if execution_id:
         lines.append(f"Execution: {execution_id}")
     if branch:
@@ -117,7 +125,9 @@ def build_failure_comment(
         lines.append(f"Base commit: {base_commit_sha}")
     if diagnostics:
         lines.extend(["", "Details:"])
-        lines.extend(f"- {_one_line(item, 300)}" for item in list(diagnostics)[:8])
+        lines.extend(
+            f"- {_one_line(item, _MAX_DIAGNOSTIC_CHARS)}" for item in list(diagnostics)[:8]
+        )
     lines.extend(
         [
             "",

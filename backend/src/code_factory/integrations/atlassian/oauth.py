@@ -12,6 +12,7 @@ from urllib.parse import quote, urlencode, urlparse
 import httpx
 
 from ...core.config import Settings
+from ...storage.base import StorageBackend, StorageError, StorageNotFoundError
 from ..errors import (
     IntegrationReauthenticationRequired,
     IntegrationUnavailable,
@@ -24,6 +25,86 @@ logger = logging.getLogger(__name__)
 
 _RESOURCE_METADATA = re.compile(r'resource_metadata="([^"]+)"')
 _MAX_ERROR_DETAIL = 200
+_REFRESH_INVALID_ERRORS = frozenset({"invalid_grant", "invalid_token", "unauthorized_client"})
+
+
+class OAuthClientRegistry:
+    """Persist public DCR client IDs per redirect URI across processes.
+
+    Atlassian binds refresh tokens to the dynamically registered client that
+    authorized them. Registering a fresh client after a process restart makes
+    the stored refresh token invalid (``unauthorized_client``), so the public
+    ``client_id`` is remembered per redirect URI. Only the client ID and the
+    redirect URI are stored; no secret or token is persisted here.
+    """
+
+    storage_key = "integrations/atlassian/oauth_clients"
+
+    def __init__(self, storage: StorageBackend | None = None) -> None:
+        self._storage = storage
+
+    def _empty(self) -> dict[str, Any]:
+        return {"clients": {}, "last_redirect_uri": None}
+
+    def _load(self) -> dict[str, Any]:
+        if self._storage is None:
+            return self._empty()
+        try:
+            raw = self._storage.read_json(self.storage_key)
+        except StorageNotFoundError:
+            return self._empty()
+        except StorageError as exc:
+            logger.warning(
+                "atlassian_oauth_client_registry_load_failed",
+                extra={"context": {"reason": type(exc).__name__}},
+            )
+            return self._empty()
+        if not isinstance(raw, dict):
+            return self._empty()
+        stored_clients = raw.get("clients")
+        clients: dict[str, str] = {}
+        if isinstance(stored_clients, dict):
+            for redirect_uri, client_id in stored_clients.items():
+                if (
+                    isinstance(redirect_uri, str)
+                    and redirect_uri
+                    and isinstance(client_id, str)
+                    and client_id
+                ):
+                    clients[redirect_uri] = client_id
+        last = raw.get("last_redirect_uri")
+        return {
+            "clients": clients,
+            "last_redirect_uri": last if isinstance(last, str) and last in clients else None,
+        }
+
+    def client_for_redirect(self, redirect_uri: str) -> str | None:
+        return self._load()["clients"].get(redirect_uri)
+
+    def last_client(self) -> tuple[str, str] | None:
+        """Return ``(client_id, redirect_uri)`` for the most recent registration."""
+        data = self._load()
+        last = data["last_redirect_uri"]
+        if last is None:
+            return None
+        client_id = data["clients"].get(last)
+        if client_id is None:
+            return None
+        return client_id, last
+
+    def remember(self, redirect_uri: str, client_id: str) -> None:
+        if self._storage is None:
+            return
+        data = self._load()
+        data["clients"][redirect_uri] = client_id
+        data["last_redirect_uri"] = redirect_uri
+        try:
+            self._storage.write_json(self.storage_key, data)
+        except StorageError as exc:
+            logger.warning(
+                "atlassian_oauth_client_registry_save_failed",
+                extra={"context": {"reason": type(exc).__name__}},
+            )
 
 
 @dataclass(frozen=True)
@@ -76,12 +157,15 @@ class AtlassianOAuthService:
         self,
         settings: Settings,
         http_client: httpx.AsyncClient | None = None,
+        *,
+        client_registry: OAuthClientRegistry | None = None,
     ) -> None:
         self._settings = settings
         self._http = http_client or httpx.AsyncClient(
             timeout=settings.atlassian_request_timeout_seconds,
             follow_redirects=False,
         )
+        self._clients = client_registry or OAuthClientRegistry()
         self._metadata: AuthorizationServerMetadata | None = None
         self._client_id: str | None = None
         self._client_redirect_uri: str | None = None
@@ -94,11 +178,11 @@ class AtlassianOAuthService:
     def resource_url(self) -> str:
         return self._settings.atlassian_mcp_url
 
-    def new_pending(self) -> PendingAuthorization:
+    def new_pending(self, *, redirect_uri: str | None = None) -> PendingAuthorization:
         return PendingAuthorization(
             state=new_state(),
             code_verifier=new_verifier(),
-            redirect_uri=self.redirect_uri,
+            redirect_uri=redirect_uri or self.redirect_uri,
             started_at=datetime.now(UTC),
         )
 
@@ -145,7 +229,7 @@ class AtlassianOAuthService:
 
     async def build_authorization_url(self, pending: PendingAuthorization) -> str:
         metadata = await self.discover()
-        client_id = await self._get_client_id(metadata)
+        client_id = await self._get_client_id(metadata, pending.redirect_uri)
         params: dict[str, str] = {
             "response_type": "code",
             "client_id": client_id,
@@ -169,7 +253,7 @@ class AtlassianOAuthService:
             "grant_type": "authorization_code",
             "code": code,
             "redirect_uri": pending.redirect_uri,
-            "client_id": await self._get_client_id(metadata),
+            "client_id": await self._get_client_id(metadata, pending.redirect_uri),
             "code_verifier": pending.code_verifier,
         }
         if self._settings.atlassian_send_resource_indicator:
@@ -185,7 +269,11 @@ class AtlassianOAuthService:
         data: dict[str, str] = {
             "grant_type": "refresh_token",
             "refresh_token": current.refresh_token,
-            "client_id": await self._get_client_id(metadata),
+            "client_id": await self._get_client_id(
+                metadata,
+                self._client_redirect_uri or self.redirect_uri,
+                reuse_registered=True,
+            ),
         }
         if self._settings.atlassian_send_resource_indicator:
             data["resource"] = self.resource_url
@@ -230,16 +318,36 @@ class AtlassianOAuthService:
             raise UpstreamError(f"Atlassian {what} was not a JSON object.")
         return payload
 
-    async def _get_client_id(self, metadata: AuthorizationServerMetadata) -> str:
+    async def _get_client_id(
+        self,
+        metadata: AuthorizationServerMetadata,
+        redirect_uri: str | None = None,
+        *,
+        reuse_registered: bool = False,
+    ) -> str:
         configured = self._settings.atlassian_client_id
         if configured:
             return configured
-        if self._client_id and self._client_redirect_uri == self.redirect_uri:
+        effective_redirect = redirect_uri or self.redirect_uri
+        if self._client_id and (
+            reuse_registered or self._client_redirect_uri == effective_redirect
+        ):
             return self._client_id
+        if reuse_registered:
+            last = self._clients.last_client()
+            if last is not None:
+                self._client_id, self._client_redirect_uri = last
+                return self._client_id
+        else:
+            stored = self._clients.client_for_redirect(effective_redirect)
+            if stored:
+                self._client_id = stored
+                self._client_redirect_uri = effective_redirect
+                return stored
 
         payload = {
             "client_name": self._settings.atlassian_client_name,
-            "redirect_uris": [self.redirect_uri],
+            "redirect_uris": [effective_redirect],
             "grant_types": ["authorization_code", "refresh_token"],
             "response_types": ["code"],
             "token_endpoint_auth_method": "none",
@@ -268,7 +376,8 @@ class AtlassianOAuthService:
         if not isinstance(client_id, str) or not client_id:
             raise UpstreamError("Atlassian dynamic client registration returned no client_id.")
         self._client_id = client_id
-        self._client_redirect_uri = self.redirect_uri
+        self._client_redirect_uri = effective_redirect
+        self._clients.remember(effective_redirect, client_id)
         logger.info("atlassian_oauth_client_registered")
         return client_id
 
@@ -295,10 +404,7 @@ class AtlassianOAuthService:
             raise IntegrationUnavailable("Could not reach Atlassian token endpoint.") from exc
         if response.status_code // 100 != 2:
             error_value = self._error_value(response)
-            if data.get("grant_type") == "refresh_token" and error_value in {
-                "invalid_grant",
-                "invalid_token",
-            }:
+            if data.get("grant_type") == "refresh_token" and error_value in _REFRESH_INVALID_ERRORS:
                 raise IntegrationReauthenticationRequired(
                     "The Atlassian refresh token is invalid or revoked; reconnect to Atlassian."
                 )
@@ -314,10 +420,7 @@ class AtlassianOAuthService:
             raise UpstreamError("Atlassian token response was not a JSON object.")
         if body.get("error"):
             error_value = body.get("error")
-            if data.get("grant_type") == "refresh_token" and error_value in {
-                "invalid_grant",
-                "invalid_token",
-            }:
+            if data.get("grant_type") == "refresh_token" and error_value in _REFRESH_INVALID_ERRORS:
                 raise IntegrationReauthenticationRequired(
                     "The Atlassian refresh token is invalid or revoked; reconnect to Atlassian."
                 )

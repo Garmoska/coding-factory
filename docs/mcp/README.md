@@ -37,8 +37,13 @@ create_from_ticket(ticket: str, repository: str)
 The tool resolves the user from the transport's verified identity, resolves
 that user's Jira and GitHub credentials internally, verifies GitHub repository
 access when GitHub is configured, enforces LLM readiness, and launches the
-existing Code Factory Execution. Long-running operations emit MCP progress
-notifications derived from Execution phases. A per-user lock plus active
+existing Code Factory Execution. In local STDIO (and loopback HTTP) mode, a
+missing Jira/GitHub connection triggers a browser OAuth connect on the user's
+machine (temporary loopback callback listener, validated state, tokens stored
+encrypted in the shared token store) and the launch is retried once; the
+browser wait limit is `CODE_FACTORY_MCP_CONNECT_TIMEOUT_SECONDS` (default 300).
+Long-running operations emit MCP progress notifications derived from Execution
+phases. A per-user lock plus active
 Execution reuse prevents accidental duplicate launches. Timeouts request
 cancellation of the Execution started by that call; client cancellation
 propagates and cancels it.

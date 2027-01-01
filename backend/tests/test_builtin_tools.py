@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import sys
 import uuid
@@ -386,6 +387,66 @@ async def test_git_invocation_and_sandbox_bypass_flags_are_rejected(repo: Path) 
             {"command": "python", "args": ["-S", "-c", "print('bypass')"]},
             context(repo, agent_id="TESTER_AGENT"),
         )
+
+
+def _nested_workspace(tmp_path: Path, *, host_pytest_config: bool) -> Path:
+    """A workspace nested below a host directory, mirroring var/workspaces/<id>/repo."""
+    host = tmp_path / "host"
+    workspace = host / "var" / "workspaces" / "alice" / str(uuid.uuid4()) / "repo"
+    (workspace / "tests").mkdir(parents=True)
+    (workspace / "tests" / "test_ok.py").write_text(
+        "def test_ok() -> None:\n    assert True\n", encoding="utf-8"
+    )
+    if host_pytest_config:
+        (host / "pyproject.toml").write_text(
+            '[tool.pytest.ini_options]\ntestpaths = ["missing"]\n', encoding="utf-8"
+        )
+    return workspace
+
+
+async def test_pytest_rootdir_discovery_stays_inside_the_workspace(tmp_path: Path) -> None:
+    workspace = _nested_workspace(tmp_path, host_pytest_config=True)
+    tool = RunCommandTool(allowed_prefixes=(("pytest",), ("python",)))
+
+    result = await tool.execute({"command": "pytest", "args": ["tests", "-q"]}, context(workspace))
+
+    payload = json.loads(result.content)
+    assert payload["exit_code"] == 0
+    assert "1 passed" in payload["stdout"]
+    assert "PermissionError" not in payload["stdout"]
+    assert "PermissionError" not in payload["stderr"]
+
+
+async def test_python_m_pytest_uses_the_same_workspace_config_isolation(tmp_path: Path) -> None:
+    workspace = _nested_workspace(tmp_path, host_pytest_config=True)
+    tool = RunCommandTool(allowed_prefixes=(("pytest",), ("python",)))
+
+    result = await tool.execute(
+        {"command": "python", "args": ["-m", "pytest", "tests", "-q"]},
+        context(workspace),
+    )
+
+    payload = json.loads(result.content)
+    assert payload["exit_code"] == 0
+    assert "1 passed" in payload["stdout"]
+    assert "PermissionError" not in payload["stdout"]
+
+
+async def test_repository_pytest_config_is_not_shadowed(tmp_path: Path) -> None:
+    workspace = _nested_workspace(tmp_path, host_pytest_config=True)
+    (workspace / "tests" / "test_other.py").write_text(
+        "def test_other() -> None:\n    assert True\n", encoding="utf-8"
+    )
+    (workspace / "pytest.ini").write_text("[pytest]\naddopts = -k test_ok\n", encoding="utf-8")
+    tool = RunCommandTool(allowed_prefixes=(("pytest",),))
+
+    result = await tool.execute({"command": "pytest", "args": ["tests"]}, context(workspace))
+
+    payload = json.loads(result.content)
+    assert payload["exit_code"] == 0
+    # The repository's own pytest.ini selected only test_ok.
+    assert "1 passed" in payload["stdout"]
+    assert "1 deselected" in payload["stdout"]
 
 
 def test_default_tool_set_has_coarse_agent_tools() -> None:

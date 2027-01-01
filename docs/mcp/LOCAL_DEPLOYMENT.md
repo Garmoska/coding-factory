@@ -49,9 +49,22 @@ uv run python -m code_factory.mcp_server.stdio
 - Identity is the configured local user (`CODE_FACTORY_LOCAL_USER_ID`, default
   `local-user`); no remote OAuth flow is imposed.
 - Stdout is reserved for MCP protocol messages; logs go to stderr.
-- Configure Jira (see `JIRA_SETUP.md`) and GitHub (see `GITHUB_SETUP.md`) once
-  in the Web UI or through the same token store; the STDIO tool resolves those
-  credentials internally.
+- The STDIO tool resolves Jira/GitHub credentials from the local encrypted
+  token store. If the configured user is not connected (or reauthentication is
+  needed), `create_from_ticket` starts a browser OAuth connect itself: it
+  listens on the loopback redirect URI, opens the system browser, validates
+  the single-use state, exchanges the code, and stores the tokens in the same
+  store the Web UI uses, then retries the launch. Tokens and codes are never
+  logged or included in the tool result. The wait limit is
+  `CODE_FACTORY_MCP_CONNECT_TIMEOUT_SECONDS` (default 300 s);
+  `CODE_FACTORY_MCP_BROWSER_CONNECT_ENABLED=false` disables the automatic
+  browser connect.
+- Atlassian `mcp` mode (dynamic client registration) uses an ephemeral
+  loopback callback port if the configured port is busy. Atlassian `3lo` mode
+  and GitHub OAuth App mode use the pre-registered redirect URI
+  (`http://localhost:8000/...` by default), so stop a backend on that port
+  before connecting from MCP. Connecting through the Web UI remains available
+  in every mode.
 
 ### Optional local HTTP MCP (no OAuth)
 

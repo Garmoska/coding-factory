@@ -157,3 +157,34 @@ progress (`publishing_git`/`git_published`/`publishing_jira`) cancellation is
 refused and the call is allowed to finish so a push or Jira update is never
 abandoned half-way. The Execution stays `Cancelled` and cannot be resumed;
 retry creates a new Execution.
+
+## Atlassian authorization page rejects the redirect URI
+
+`The redirect_uri is not associated with this application` (or
+`redirect_uri is not registered for client`) means the `client_id` in the
+authorization URL was not registered for that exact `redirect_uri`. In
+Atlassian `mcp` mode the client is created by dynamic client registration
+(DCR), and Atlassian validates the redirect URI by exact match, including host,
+port, and path. Code Factory now persists the public DCR `client_id` per
+redirect URI under `var/storage/integrations/atlassian/oauth_clients.json` and
+reuses it, so a restarted MCP server or backend keeps using the client that
+owns the stored refresh token; a fresh client is registered only for a redirect
+URI that has not been registered before. If this error appears:
+
+1. Confirm the running MCP server was restarted after the upgrade (the
+   `mcp_stdio_started` log line shows the build).
+2. Keep the configured redirect URI stable
+   (`CODE_FACTORY_ATLASSIAN_REDIRECT_URI`, default
+   `http://localhost:8000/api/integrations/atlassian/callback`). The local
+   browser connect uses it first and only falls back to an ephemeral
+   `http://127.0.0.1:<port>/...` redirect in `mcp` mode when that port is busy.
+3. If your site restricts Rovo MCP domains, ensure the redirect host
+   (`localhost` / `127.0.0.1`) is allowlisted in the Atlassian admin console.
+4. A refresh token bound to a different DCR client fails with
+   `unauthorized_client` (`refresh_token is invalid`); Code Factory now treats
+   that as reauthentication required, deletes the stale tokens, and the MCP tool
+   starts the browser connect flow on the next call.
+
+Set `CODE_FACTORY_MCP_BROWSER_CONNECT_ENABLED=false` to disable the automatic
+browser connect and keep the previous `jira_not_connected`/`github_not_connected`
+errors.

@@ -165,7 +165,10 @@ class Settings(BaseSettings):
     agent_runtime_max_tool_rounds: int = 8
     # Hard bounds on tool calls in one agent invocation. They stop a model that
     # batches dozens of parallel searches/reads from exhausting time and tokens.
-    agent_runtime_max_tool_calls: int = 48
+    # 96 leaves room for an investigation pass plus the edit/test calls in a
+    # single invocation: an exploration-heavy ticket exhausted 48 calls before
+    # its first write (DIZ-3 run a1a2553b).
+    agent_runtime_max_tool_calls: int = 96
     agent_runtime_max_tool_calls_per_round: int = 8
     agent_workflow_max_review_attempts: int = 5
     agent_workflow_max_plan_revisions: int = 2
@@ -199,6 +202,11 @@ class Settings(BaseSettings):
     mcp_max_sessions: int = 1000
     mcp_dynamic_client_registration_enabled: bool = True
     mcp_tool_timeout_seconds: float = 3600.0
+    # Local browser OAuth connect wait limit for the STDIO/local MCP tool.
+    mcp_connect_timeout_seconds: float = 300.0
+    # Allow the local MCP transports to open the system browser when the
+    # configured user has no Jira/GitHub connection yet.
+    mcp_browser_connect_enabled: bool = True
 
     @field_validator("api_prefix")
     @classmethod
@@ -218,6 +226,7 @@ class Settings(BaseSettings):
         "configuration_request_timeout_seconds",
         "mcp_session_idle_timeout_seconds",
         "mcp_tool_timeout_seconds",
+        "mcp_connect_timeout_seconds",
     )
     @classmethod
     def _validate_positive_timeout(cls, value: float) -> float:

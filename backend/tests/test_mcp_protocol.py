@@ -28,12 +28,14 @@ class StubService:
         repository: object,
         progress=None,
         timeout_seconds=None,
+        connector=None,
     ) -> McpExecutionResult:
         self.calls.append(
             {
                 "principal": principal,
                 "ticket": ticket,
                 "repository": repository,
+                "connector": connector,
             }
         )
         if progress is not None:
@@ -104,6 +106,25 @@ async def test_tool_invocation_returns_structured_result_and_resolves_identity()
     assert raw.structured_content["ticket"] == "ABC-1"
     assert raw.structured_content["repository"] == "org/repo"
     assert service.calls[0]["principal"] == UserIdentity(user_key="alice", provider="local")
+
+
+async def test_tool_passes_browser_connector_when_configured() -> None:
+    connector = object()
+    stub = StubService()
+    server = build_mcp_server(
+        service=stub,  # type: ignore[arg-type]
+        resolve_principal=lambda _ctx: UserIdentity(user_key="alice", provider="local"),
+        browser_connector=connector,  # type: ignore[arg-type]
+    )
+
+    await server.call_tool("create_from_ticket", {"ticket": "ABC-1", "repository": "org/repo"})
+    assert stub.calls[0]["connector"] is connector
+
+    server_without, service = make_server()
+    await server_without.call_tool(
+        "create_from_ticket", {"ticket": "ABC-1", "repository": "org/repo"}
+    )
+    assert service.calls[0]["connector"] is None
 
 
 async def test_missing_required_input_is_rejected() -> None:

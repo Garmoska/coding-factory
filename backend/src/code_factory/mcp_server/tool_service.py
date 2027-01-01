@@ -21,6 +21,7 @@ from ..execution.launch_service import ExecutionLaunchService
 from ..execution.models import ExecutionRecord, ExecutionStatus
 from ..execution.service import ExecutionManager, ExecutionServiceError
 from ..identity.base import UserIdentity
+from .browser_connect import BrowserConnectError, IntegrationConnector
 from .models import (
     McpBranchInfo,
     McpCommitInfo,
@@ -35,6 +36,11 @@ ProgressCallback = Callable[[float, str], Awaitable[None]]
 
 IDENTIFIER_CHARS = r"[A-Za-z0-9._-]"
 ISSUE_KEY_PATTERN = r"^[A-Z][A-Z0-9_]{0,63}-\d{1,9}$"
+
+_PROVIDER_LABELS = {"atlassian": "Atlassian", "github": "GitHub"}
+_CONNECT_REASON_CODES = frozenset(
+    {"integration_not_connected", "integration_reauthentication_required"}
+)
 
 _PHASE_PROGRESS: dict[str, tuple[float, str]] = {
     "provisioning": (15, "Provisioning a fresh Workspace"),
@@ -150,6 +156,7 @@ class McpTicketService:
         repository: Any,
         progress: ProgressCallback | None = None,
         timeout_seconds: float | None = None,
+        connector: IntegrationConnector | None = None,
     ) -> McpExecutionResult:
         """Validate input and launch (or replay) one Ticket Execution."""
         with request_context():
@@ -159,6 +166,7 @@ class McpTicketService:
                 repository=repository,
                 progress=progress,
                 timeout_seconds=timeout_seconds,
+                connector=connector,
             )
 
     async def _create_from_ticket(
@@ -169,6 +177,7 @@ class McpTicketService:
         repository: Any,
         progress: ProgressCallback | None = None,
         timeout_seconds: float | None = None,
+        connector: IntegrationConnector | None = None,
     ) -> McpExecutionResult:
         started = time.monotonic()
         repo_text = repository if isinstance(repository, str) else str(repository)
@@ -242,19 +251,21 @@ class McpTicketService:
                     }
                 },
             )
-            launch_task = asyncio.create_task(
-                self._launch_service.launch(
-                    owner=principal,
-                    jira_issue_key=ticket_key,
-                    repository_owner=parsed_repo.owner,
-                    repository_name=parsed_repo.name,
-                )
-            )
             state: dict[str, Any] = {
                 "last_phase": None,
                 "progress_key": None,
                 "messages": [],
             }
+            launch_task = asyncio.create_task(
+                self._launch_with_connect(
+                    principal=principal,
+                    parsed_repo=parsed_repo,
+                    ticket_key=ticket_key,
+                    connector=connector,
+                    progress=progress,
+                    state=state,
+                )
+            )
             try:
                 record = await self._await_launch(
                     launch_task,
@@ -396,6 +407,109 @@ class McpTicketService:
                 ticket=ticket_key,
                 repository=full_repo,
                 messages=state["messages"],
+            )
+
+    @staticmethod
+    def _connect_provider_for(exc: ExecutionServiceError) -> str | None:
+        """Return the provider a rejected launch needs connected, if any."""
+        if exc.code in {"github_not_connected", "github_reauth_required"}:
+            return "github"
+        if exc.code == "jira_not_connected":
+            return "atlassian"
+        if exc.code in {"jira_status_unavailable", "jira_issue_text_unavailable"}:
+            details = exc.details if isinstance(exc.details, dict) else {}
+            if details.get("reason") in _CONNECT_REASON_CODES:
+                return "atlassian"
+        return None
+
+    async def _launch_with_connect(
+        self,
+        *,
+        principal: UserIdentity,
+        parsed_repo: ParsedRepository,
+        ticket_key: str,
+        connector: IntegrationConnector | None,
+        progress: ProgressCallback | None,
+        state: dict[str, Any],
+    ) -> ExecutionRecord:
+        """Launch once; if a connection is missing, connect in the browser and retry."""
+        attempted: set[str] = set()
+        while True:
+            try:
+                return await self._launch_service.launch(
+                    owner=principal,
+                    jira_issue_key=ticket_key,
+                    repository_owner=parsed_repo.owner,
+                    repository_name=parsed_repo.name,
+                )
+            except ExecutionServiceError as exc:
+                provider = self._connect_provider_for(exc)
+                if (
+                    connector is None
+                    or provider is None
+                    or provider in attempted
+                    or not connector.supports(provider)
+                ):
+                    raise
+                attempted.add(provider)
+                await self._connect_in_browser(
+                    connector,
+                    provider=provider,
+                    user_key=principal.user_key,
+                    progress=progress,
+                    state=state,
+                )
+
+    async def _connect_in_browser(
+        self,
+        connector: IntegrationConnector,
+        *,
+        provider: str,
+        user_key: str,
+        progress: ProgressCallback | None,
+        state: dict[str, Any],
+    ) -> None:
+        label = _PROVIDER_LABELS.get(provider, provider)
+        logger.info(
+            "mcp_auto_connect_started",
+            extra={"context": {"user_key": user_key, "provider": provider}},
+        )
+
+        async def report(percent: float, message: str) -> None:
+            await self._report(progress, percent, message, state)
+
+        try:
+            outcome = await connector.connect(provider, user_key=user_key, progress=report)
+        except BrowserConnectError as exc:
+            raise ExecutionServiceError(
+                exc.message,
+                code=exc.code,
+                status_code=409,
+                details=exc.details,
+            ) from exc
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - keep unexpected text off the wire
+            logger.warning(
+                "mcp_auto_connect_failed",
+                extra={
+                    "context": {
+                        "user_key": user_key,
+                        "provider": provider,
+                        "exception_type": type(exc).__name__,
+                    }
+                },
+            )
+            raise ExecutionServiceError(
+                f"{label} could not be connected in the browser.",
+                code="oauth_connect_failed",
+                status_code=409,
+            ) from exc
+        if not outcome.connected:
+            raise ExecutionServiceError(
+                f"{label} could not be connected in the browser.",
+                code="oauth_connect_failed",
+                status_code=409,
             )
 
     async def _await_launch(

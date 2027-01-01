@@ -45,7 +45,7 @@ from .identity.throttle import LoginThrottle
 from .identity.users import UserStore
 from .integrations.atlassian.adapter import AtlassianJiraAdapter
 from .integrations.atlassian.auth3lo import Atlassian3LOAuthService
-from .integrations.atlassian.oauth import AtlassianOAuthService
+from .integrations.atlassian.oauth import AtlassianOAuthService, OAuthClientRegistry
 from .integrations.atlassian.rest_adapter import JiraRestAdapter
 from .integrations.github.adapter import GitHubMcpAdapter
 from .integrations.github.app_adapter import GitHubAppAdapter
@@ -184,7 +184,11 @@ def create_app(
             refresh_coordinator=refresh_coordinator,
         )
     else:
-        atlassian_oauth = AtlassianOAuthService(settings, http_client=atlassian_http)
+        atlassian_oauth = AtlassianOAuthService(
+            settings,
+            http_client=atlassian_http,
+            client_registry=OAuthClientRegistry(storage),
+        )
         atlassian_adapter = AtlassianJiraAdapter(
             settings,
             atlassian_oauth,

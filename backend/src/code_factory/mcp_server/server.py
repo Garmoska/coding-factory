@@ -16,6 +16,7 @@ from mcp_types import INVALID_PARAMS, ToolAnnotations
 
 from ..build_info import build_version
 from ..identity.base import UserIdentity
+from .browser_connect import IntegrationConnector
 from .models import McpExecutionResult
 from .tool_service import McpTicketService
 
@@ -74,6 +75,7 @@ def build_mcp_server(
     auth: AuthSettings | None = None,
     token_verifier: TokenVerifier | None = None,
     auth_server_provider: OAuthAuthorizationServerProvider[Any, Any, Any] | None = None,
+    browser_connector: IntegrationConnector | None = None,
 ) -> MCPServer:
     """Create the Code Factory MCP server with the single business tool."""
     build = build_version()
@@ -143,11 +145,14 @@ def build_mcp_server(
             except Exception:  # noqa: BLE001 - progress is advisory
                 pass
 
-        return await service.create_from_ticket(
-            principal=principal,
-            ticket=ticket,
-            repository=repository,
-            progress=report_progress,
-        )
+        arguments: dict[str, Any] = {
+            "principal": principal,
+            "ticket": ticket,
+            "repository": repository,
+            "progress": report_progress,
+        }
+        if browser_connector is not None:
+            arguments["connector"] = browser_connector
+        return await service.create_from_ticket(**arguments)
 
     return server

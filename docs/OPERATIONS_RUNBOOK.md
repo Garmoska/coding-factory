@@ -59,13 +59,19 @@ Important defaults:
   `python;pytest;uv;pip` with `CODE_FACTORY_AGENT_RUNTIME_MAX_TOOL_ROUNDS=100`
   and `CODE_FACTORY_AGENT_TOOL_TIMEOUT_SECONDS=120` for a multi-file scaffold.
   Independently of the round limit, each agent invocation has a hard budget of
-  `CODE_FACTORY_AGENT_RUNTIME_MAX_TOOL_CALLS` (default 48) executed tool calls
+  `CODE_FACTORY_AGENT_RUNTIME_MAX_TOOL_CALLS` (default 96) executed tool calls
   and `CODE_FACTORY_AGENT_RUNTIME_MAX_TOOL_CALLS_PER_ROUND` (default 8) calls
   per model response, so a model cannot batch dozens of searches/reads in one
-  turn. After the total budget is exhausted, only `delete_file` cleanup calls
+  turn. When half of the tool-call budget is spent without a single file write,
+  the Runtime nudges the agent once to stop investigating and make the required
+  edits. After the total budget is exhausted, only `delete_file` cleanup calls
   are allowed so scratch files can still be removed. Invalid agent envelopes
   are retried with the gathered tool results kept in context instead of
-  restarting exploration. A Tester/E2E Tester that returns `tests_passed: false`
+  restarting exploration. When a workspace has no pytest configuration of its
+  own, `run_command` passes an empty `-c` config and the workspace as
+  `--rootdir`, so pytest's rootdir discovery never walks out of the sandbox
+  into the host checkout (a repository's own pytest configuration is used
+  untouched). A Tester/E2E Tester that returns `tests_passed: false`
   (including with envelope status `failed`) is routed back to the Developer
   through the Review-Fix cycle instead of aborting the Execution.
   Commands are executed with the backend virtualenv's `Scripts` (`bin` on POSIX)
@@ -266,8 +272,10 @@ semicolon-separated, case-insensitive). The rejections are
 `jira_status_not_launchable` (409, with the actual status), `jira_not_connected`
 (409), and `jira_status_unavailable` (503, when the status cannot be read —
 launches fail closed). The task text always comes from the Jira ticket: Runtime
-composes the issue summary, type/priority/status, and description (bounded); the
-request's optional summary is not used, and an issue with no text fails with
+composes the issue summary, type/priority/status, and description (bounded to
+16000 characters; a longer ticket is cut at a paragraph boundary and ends with
+an explicit truncation marker instead of a bare character slice); the request's
+optional summary is not used, and an issue with no text fails with
 `jira_issue_text_unavailable`. The global Worker admits one Execution at a time; a
 second launch is rejected with `worker_busy`/`duplicate_execution` and no queued
 record is created.

@@ -254,6 +254,18 @@ def test_long_task_summary_is_normalized_from_the_authoritative_value(
     assert normalized["task"] == expected
 
 
+def test_planner_may_echo_a_long_grounded_task_summary(registry: AgentRegistry) -> None:
+    long_summary = ("Grounding fact sentence. " * 200).strip()
+    assert len(long_summary) > 4000
+    expected = {**_TASK, "jira_issue_summary": long_summary}
+    plan = valid_plan()
+    plan["task"]["jira_issue_summary"] = long_summary
+
+    normalized = validate_plan(plan, expected_task=expected, registry=registry)
+
+    assert normalized["task"] == expected
+
+
 def test_at_least_one_agent_is_required(registry: AgentRegistry) -> None:
     plan = valid_plan()
     plan["agents"] = []

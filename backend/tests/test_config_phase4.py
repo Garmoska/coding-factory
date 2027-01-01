@@ -76,3 +76,7 @@ def test_agent_limits_must_be_positive() -> None:
 
 def test_planner_context_default() -> None:
     assert Settings(_env_file=None).planner_context_max_chars == 200_000
+
+
+def test_agent_tool_call_budget_default() -> None:
+    assert Settings(_env_file=None).agent_runtime_max_tool_calls == 96

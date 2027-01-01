@@ -6,13 +6,17 @@ the stable user key from the authenticated session, never from request input.
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
 from typing import Any, NoReturn
 
 from fastapi import APIRouter, Request
 from pydantic import BaseModel, Field
 
 from ...integrations.atlassian.oauth import PendingAuthorization as AtlassianPending
+from ...integrations.connect import (
+    complete_atlassian_authorization,
+    complete_github_authorization,
+    update_integration_metadata,
+)
 from ...integrations.errors import IntegrationError
 from ...integrations.github.oauth import PendingAuthorization as GitHubPending
 from ...integrations.oauth.pkce import states_match
@@ -41,12 +45,9 @@ class SelectSiteRequest(BaseModel):
 def _update_integration_metadata(
     request: Request, user_key: str, provider: str, fields: dict[str, Any]
 ) -> None:
-    users = getattr(request.app.state, "users", None)
-    if users is None:
-        return
-    user = users.get_by_id(user_key)
-    existing = dict(user.integrations.get(provider, {})) if user else {}
-    users.update_integration(user_key, provider, {**existing, **fields})
+    update_integration_metadata(
+        getattr(request.app.state, "users", None), user_key, provider, fields
+    )
 
 
 def _pending_dict(value: Any) -> dict[str, Any]:
@@ -132,27 +133,19 @@ async def atlassian_callback(
             code="oauth_code_missing",
             status_code=400,
         )
-    provider_key = getattr(oauth, "provider", "atlassian")
     try:
-        tokens = await oauth.exchange_code(code, pending)
-        request.app.state.tokens.set(provider_key, session.user_key, tokens)
+        await complete_atlassian_authorization(
+            settings=request.app.state.settings,
+            oauth=oauth,
+            tokens=request.app.state.tokens,
+            adapter=request.app.state.atlassian,
+            users=getattr(request.app.state, "users", None),
+            user_key=session.user_key,
+            pending=pending,
+            code=code,
+        )
     except IntegrationError as exc:
         _fail(exc)
-    _update_integration_metadata(
-        request,
-        session.user_key,
-        "atlassian",
-        {
-            "mode": request.app.state.settings.atlassian_auth_mode,
-            "last_connected_at": datetime.now(UTC).isoformat(),
-        },
-    )
-    adapter = request.app.state.atlassian
-    if hasattr(adapter, "after_connect"):
-        try:
-            await adapter.after_connect(session.user_key)
-        except IntegrationError as exc:
-            _fail(exc)
     request.app.state.sessions.mark_oauth_completed(session_id, "atlassian", pending.state)
     return {"provider": "atlassian", "status": "connected"}
 
@@ -334,32 +327,20 @@ async def github_callback(
             code="oauth_code_missing",
             status_code=400,
         )
-    provider_key = getattr(oauth, "provider", "github")
+    settings = request.app.state.settings
     try:
-        tokens = await oauth.exchange_code(code, pending)
-        user = await oauth.fetch_user(tokens.access_token)
-        request.app.state.tokens.set(provider_key, session.user_key, tokens)
+        user = await complete_github_authorization(
+            settings=settings,
+            oauth=oauth,
+            tokens=request.app.state.tokens,
+            adapter=request.app.state.github,
+            users=getattr(request.app.state, "users", None),
+            user_key=session.user_key,
+            pending=pending,
+            code=code,
+        )
     except IntegrationError as exc:
         _fail(exc)
-    settings = request.app.state.settings
-    _update_integration_metadata(
-        request,
-        session.user_key,
-        "github",
-        {
-            "mode": settings.github_effective_auth_mode,
-            "account": user.login,
-            "account_name": user.display_name,
-            "last_connected_at": datetime.now(UTC).isoformat(),
-        },
-    )
-    adapter = request.app.state.github
-    if hasattr(adapter, "on_connected"):
-        try:
-            await adapter.on_connected(session.user_key, user)
-        except IntegrationError:
-            # Authorization is stored; installation discovery can be retried.
-            pass
     request.app.state.sessions.mark_oauth_completed(session_id, "github", pending.state)
     return {"provider": "github", "status": "connected", "login": user.login}
 

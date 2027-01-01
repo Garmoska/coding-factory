@@ -12,7 +12,13 @@ from code_factory.execution.models import (
     ExecutionStatus,
     InvalidLaunchRequest,
 )
-from code_factory.execution.service import ExecutionServiceError
+from code_factory.execution.service import (
+    MAX_JIRA_TASK_TEXT_CHARS,
+    TASK_TEXT_TRUNCATION_MARKER,
+    ExecutionManager,
+    ExecutionServiceError,
+    JiraIssueDetails,
+)
 from code_factory.execution.store import ExecutionStoreError
 from code_factory.execution.worker_lock import WorkerLock
 from code_factory.integrations.errors import IntegrationNotConnected, UpstreamError
@@ -213,6 +219,56 @@ async def test_launch_uses_the_jira_ticket_text(tmp_path: Path) -> None:
     assert record.jira_issue_title == "Implement addition"
     assert details.calls == [("alice", "ABC-1")]
     assert harness.store.list_for_owner("alice") != []
+
+
+async def test_long_ticket_text_is_cut_at_a_paragraph_boundary_with_a_marker(
+    tmp_path: Path,
+) -> None:
+    sections = [f"## Section {index}\n" + "Grounding fact sentence. " * 40 for index in range(20)]
+    description = "\n\n".join(sections)
+    assert len(description) > MAX_JIRA_TASK_TEXT_CHARS
+    details = FakeJiraIssueDetails(
+        summary="Long grounded ticket",
+        description=description,
+        issue_type="Task",
+        priority="Medium",
+        status="In Progress",
+    )
+    harness = build_execution_harness(
+        tmp_path,
+        jira_issue_status=FakeJiraIssueStatus("In Progress"),
+        jira_issue_details=details,
+    )
+
+    record = await launch_execution_with_planning(harness)
+
+    text = record.jira_issue_summary
+    assert text is not None
+    assert len(text) <= MAX_JIRA_TASK_TEXT_CHARS
+    assert text.endswith(TASK_TEXT_TRUNCATION_MARKER)
+    body = text[: -len(TASK_TEXT_TRUNCATION_MARKER)]
+    # The cut lands on a section boundary, never mid-sentence.
+    assert body.endswith("Grounding fact sentence.")
+    assert "## Section 0" in body
+
+
+def test_task_text_without_paragraphs_is_cut_at_a_word_boundary() -> None:
+    details = JiraIssueDetails(
+        summary="Big ticket",
+        description="word " * (MAX_JIRA_TASK_TEXT_CHARS // 2),
+        issue_type="Task",
+        priority="Medium",
+        status="To Do",
+    )
+
+    text = ExecutionManager._compose_jira_task_text(details)
+
+    assert text is not None
+    assert len(text) <= MAX_JIRA_TASK_TEXT_CHARS
+    assert text.endswith(TASK_TEXT_TRUNCATION_MARKER)
+    body = text[: -len(TASK_TEXT_TRUNCATION_MARKER)]
+    assert body.endswith("word")
+    assert details.description.startswith(body.rsplit("\n\n", 1)[-1])
 
 
 async def test_launch_ignores_the_request_summary_and_uses_the_jira_ticket(

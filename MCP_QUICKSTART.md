@@ -69,9 +69,28 @@ Factory and consent to `mcp:tools`) → `/token` with PKCE → then send
 
 You still need the normal backend configuration in `backend/.env`: session
 secret, token-encryption key, LLM endpoint, and Jira/GitHub OAuth settings (see
-`backend/.env.example` and `docs/OPERATIONS_RUNBOOK.md`). The tool resolves
-Jira/GitHub credentials for the authenticated user, so those connections must
-be set up for that user first.
+`backend/.env.example` and `docs/OPERATIONS_RUNBOOK.md`).
+
+In local STDIO (and loopback HTTP) mode you do **not** need to start the
+backend or frontend just to connect Jira or GitHub. If the configured local
+user has no stored connection (or reauthentication is required),
+`create_from_ticket` opens the system browser for the normal OAuth consent,
+handles the loopback callback itself, stores the encrypted tokens in the same
+`var/storage` token store the Web UI uses, and then continues the launch. The
+wait limit is `CODE_FACTORY_MCP_CONNECT_TIMEOUT_SECONDS` (default 300 s); set
+`CODE_FACTORY_MCP_BROWSER_CONNECT_ENABLED=false` to disable the automatic
+browser connect. The listener accepts only a loopback `http://` redirect URI
+and validates the single-use state; codes and tokens are never logged or
+returned.
+
+Notes:
+- Atlassian `mcp` mode (the default, dynamic client registration) falls back
+  to an ephemeral loopback port when the configured callback port is busy.
+- Atlassian `3lo` mode and GitHub OAuth App mode have a pre-registered redirect
+  URI (`http://localhost:8000/...` by default), so that port must be free when
+  connecting from MCP (stop a running backend first).
+- Remote HTTP MCP with OAuth runs on a server, not the user's machine; connect
+  Jira/GitHub through the Web UI there.
 
 ## Further reading
 

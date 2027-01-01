@@ -85,12 +85,14 @@ class FakeLaunchService:
         record: ExecutionRecord | None = None,
         *,
         error: Exception | None = None,
+        responses: list[ExecutionRecord | Exception] | None = None,
         delay: float = 0.0,
         on_start: asyncio.Event | None = None,
         executions: FakeExecutions | None = None,
     ) -> None:
         self.record = record or make_record()
         self.error = error
+        self.responses = list(responses or [])
         self.delay = delay
         self.on_start = on_start
         self.executions = executions
@@ -98,6 +100,13 @@ class FakeLaunchService:
 
     async def launch(self, **kwargs: object) -> ExecutionRecord:
         self.calls.append(kwargs)
+        if self.responses:
+            outcome = self.responses.pop(0)
+            if isinstance(outcome, Exception):
+                raise outcome
+            if self.executions is not None:
+                self.executions.records.append(outcome)
+            return outcome
         if self.executions is not None and self.error is None:
             self.executions.records.append(self.record)
         if self.on_start is not None:
@@ -108,6 +117,39 @@ class FakeLaunchService:
         if self.error is not None:
             raise self.error
         return self.record
+
+
+class FakeConnector:
+    def __init__(
+        self,
+        supported: set[str],
+        *,
+        error: Exception | None = None,
+    ) -> None:
+        self.supported = set(supported)
+        self.error = error
+        self.calls: list[tuple[str, str]] = []
+
+    def supports(self, provider: str) -> bool:
+        return provider in self.supported
+
+    async def connect(
+        self,
+        provider: str,
+        *,
+        user_key: str,
+        progress=None,
+    ):
+        from code_factory.mcp_server.browser_connect import ConnectOutcome
+
+        self.calls.append((provider, user_key))
+        if progress is not None:
+            await progress(8, f"Opening the browser to connect {provider}")
+        if self.error is not None:
+            raise self.error
+        if progress is not None:
+            await progress(14, f"{provider} connected; continuing launch")
+        return ConnectOutcome(provider=provider, connected=True)
 
 
 def make_service(
@@ -360,6 +402,188 @@ async def test_cancellation_propagates_and_cancels_owned_execution() -> None:
         await task
 
     assert executions.cancelled == [("alice", record.execution_id)]
+
+
+def _connection_error(code: str, *, details: dict | None = None) -> ExecutionServiceError:
+    return ExecutionServiceError(
+        "Integration is not connected for this user.",
+        code=code,
+        status_code=409,
+        details=details,
+    )
+
+
+async def test_missing_jira_connection_triggers_browser_connect_and_retries_launch() -> None:
+    launched = make_record(status=ExecutionStatus.COMPLETED, phase="completed")
+    launch = FakeLaunchService(responses=[_connection_error("jira_not_connected"), launched])
+    connector = FakeConnector({"atlassian"})
+    service = make_service(launch)
+
+    result = await service.create_from_ticket(
+        principal=PRINCIPAL,
+        ticket="ABC-1",
+        repository="org/repo",
+        connector=connector,  # type: ignore[arg-type]
+    )
+
+    assert result.ok is True
+    assert result.execution_id == "exec-1"
+    assert len(launch.calls) == 2
+    assert connector.calls == [("atlassian", "alice")]
+    assert any("Opening the browser" in message for message in result.progress_messages)
+    assert any("connected; continuing launch" in message for message in result.progress_messages)
+
+
+async def test_both_missing_integrations_connect_in_launch_order_then_succeed() -> None:
+    candidate = make_record(status=ExecutionStatus.RUNNING, phase="plan_ready")
+    launch = FakeLaunchService(
+        responses=[
+            _connection_error("github_not_connected"),
+            _connection_error("jira_not_connected"),
+            candidate,
+        ]
+    )
+    connector = FakeConnector({"atlassian", "github"})
+    service = make_service(launch)
+
+    result = await service.create_from_ticket(
+        principal=PRINCIPAL,
+        ticket="ABC-1",
+        repository="org/repo",
+        connector=connector,  # type: ignore[arg-type]
+    )
+
+    assert result.ok is True
+    assert len(launch.calls) == 3
+    assert connector.calls == [("github", "alice"), ("atlassian", "alice")]
+
+
+async def test_github_reauth_and_jira_reauth_codes_trigger_connect() -> None:
+    candidate = make_record()
+    launch = FakeLaunchService(
+        responses=[
+            _connection_error("github_reauth_required"),
+            _connection_error(
+                "jira_status_unavailable",
+                details={"reason": "integration_reauthentication_required"},
+            ),
+            candidate,
+        ]
+    )
+    connector = FakeConnector({"atlassian", "github"})
+    service = make_service(launch)
+
+    result = await service.create_from_ticket(
+        principal=PRINCIPAL,
+        ticket="ABC-1",
+        repository="org/repo",
+        connector=connector,  # type: ignore[arg-type]
+    )
+
+    assert result.ok is True
+    assert connector.calls == [("github", "alice"), ("atlassian", "alice")]
+
+
+async def test_jira_status_failure_without_connection_reason_does_not_connect() -> None:
+    launch = FakeLaunchService(
+        responses=[
+            _connection_error(
+                "jira_status_unavailable",
+                details={"reason": "integration_permission_denied"},
+            )
+        ]
+    )
+    connector = FakeConnector({"atlassian", "github"})
+    service = make_service(launch)
+
+    result = await service.create_from_ticket(
+        principal=PRINCIPAL,
+        ticket="ABC-1",
+        repository="org/repo",
+        connector=connector,  # type: ignore[arg-type]
+    )
+
+    assert result.ok is False
+    assert result.error is not None
+    assert result.error.code == "jira_status_unavailable"
+    assert connector.calls == []
+
+
+async def test_connect_is_attempted_only_once_per_provider() -> None:
+    launch = FakeLaunchService(
+        responses=[
+            _connection_error("jira_not_connected"),
+            _connection_error("jira_not_connected"),
+        ]
+    )
+    connector = FakeConnector({"atlassian"})
+    service = make_service(launch)
+
+    result = await service.create_from_ticket(
+        principal=PRINCIPAL,
+        ticket="ABC-1",
+        repository="org/repo",
+        connector=connector,  # type: ignore[arg-type]
+    )
+
+    assert result.ok is False
+    assert result.error is not None
+    assert result.error.code == "jira_not_connected"
+    assert len(launch.calls) == 2
+    assert connector.calls == [("atlassian", "alice")]
+
+
+async def test_connect_failure_returns_structured_rejection_without_retrying_launch() -> None:
+    from code_factory.mcp_server.browser_connect import BrowserConnectError
+
+    launch = FakeLaunchService(responses=[_connection_error("jira_not_connected")])
+    connector = FakeConnector(
+        {"atlassian"},
+        error=BrowserConnectError(
+            "oauth_connect_timeout",
+            "Timed out waiting for Atlassian authorization in the browser.",
+        ),
+    )
+    service = make_service(launch)
+
+    result = await service.create_from_ticket(
+        principal=PRINCIPAL,
+        ticket="ABC-1",
+        repository="org/repo",
+        connector=connector,  # type: ignore[arg-type]
+    )
+
+    assert result.ok is False
+    assert result.status == "Rejected"
+    assert result.error is not None
+    assert result.error.code == "oauth_connect_timeout"
+    assert "Timed out" in result.error.message
+    assert len(launch.calls) == 1
+    assert any("Opening the browser" in message for message in result.progress_messages)
+
+
+async def test_unsupported_provider_or_absent_connector_keeps_original_rejection() -> None:
+    connector = FakeConnector({"atlassian"})
+    service = make_service(FakeLaunchService(responses=[_connection_error("github_not_connected")]))
+
+    result = await service.create_from_ticket(
+        principal=PRINCIPAL,
+        ticket="ABC-1",
+        repository="org/repo",
+        connector=connector,  # type: ignore[arg-type]
+    )
+
+    assert result.ok is False
+    assert result.error is not None
+    assert result.error.code == "github_not_connected"
+    assert connector.calls == []
+
+    plain = make_service(FakeLaunchService(responses=[_connection_error("jira_not_connected")]))
+    original = await plain.create_from_ticket(
+        principal=PRINCIPAL, ticket="ABC-1", repository="org/repo"
+    )
+    assert original.error is not None
+    assert original.error.code == "jira_not_connected"
 
 
 async def test_result_model_is_json_serializable() -> None:

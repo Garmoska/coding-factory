@@ -1242,7 +1242,12 @@ async def test_plan_revision_reuses_completed_analysis_reports(tmp_path: Path) -
 
 
 async def test_plan_revision_limit_reports_the_blocking_reason(tmp_path: Path) -> None:
-    reason = "CALC-6 has no requirement text in any supplied artifact."
+    reason = (
+        "CALC-6 has no requirement text in any supplied artifact. "
+        + "Missing drawing rule detail. " * 20
+        + "END-OF-REASON-MARKER"
+    )
+    assert len(reason) > 500
 
     def developer(agent_id: str, call: int, messages, tools) -> LlmResponse:
         return envelope(
@@ -1321,6 +1326,7 @@ async def test_plan_revision_limit_reports_the_blocking_reason(tmp_path: Path) -
     assert result.error is not None
     assert result.error["code"] == "plan_revision_limit"
     assert reason in result.error["message"]
+    assert "END-OF-REASON-MARKER" in result.error["message"]
 
 
 async def test_plan_revision_must_change_the_plan(tmp_path: Path) -> None:

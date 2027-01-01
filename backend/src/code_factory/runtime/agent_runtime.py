@@ -389,21 +389,25 @@ class AgentRuntime:
                                         "content": content,
                                     }
                                 )
-                            if (
-                                not nudged
-                                and not wrote_files
-                                and tool_rounds >= max(4, self._max_tool_rounds // 2)
-                            ):
+                            # The call budget, not the round budget, is the hard
+                            # bound in most deployments: when half of the
+                            # rounds or half of the calls are spent without a
+                            # single file write, the agent is exploring instead
+                            # of implementing and gets one explicit nudge.
+                            rounds_spent = tool_rounds >= max(4, self._max_tool_rounds // 2)
+                            calls_spent = tool_calls_used >= max(4, self._max_tool_calls // 2)
+                            if not nudged and not wrote_files and (rounds_spent or calls_spent):
                                 nudged = True
                                 messages.append(
                                     {
                                         "role": "user",
                                         "content": (
-                                            f"You have used {tool_rounds} of "
-                                            f"{self._max_tool_rounds} tool rounds without "
-                                            "writing any file. Stop investigating and make "
-                                            "the required edits now, then run the tests once "
-                                            "and return the JSON result."
+                                            f"You have used {tool_calls_used} of "
+                                            f"{self._max_tool_calls} tool calls "
+                                            f"({tool_rounds} tool rounds) without writing any "
+                                            "file. Stop investigating and make the required "
+                                            "edits now, then run the tests once and return "
+                                            "the JSON result."
                                         ),
                                     }
                                 )

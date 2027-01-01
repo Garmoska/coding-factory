@@ -260,6 +260,47 @@ async def test_repeated_calls_are_bounded_and_investigation_is_nudged(tmp_path: 
     assert "Stop investigating" in delivered
 
 
+async def test_investigation_is_nudged_at_half_the_tool_call_budget(tmp_path: Path) -> None:
+    echo = EchoTool()
+    calls: list[list[dict[str, Any]]] = []
+
+    def handler(messages, tools, tool_choice, call_number):
+        calls.append(messages)
+        if call_number <= 4:
+            return LlmResponse(
+                content=None,
+                tool_calls=[
+                    LlmToolCall(
+                        id=f"call-{call_number}",
+                        name="echo",
+                        arguments={"text": f"probe-{call_number}"},
+                    )
+                ],
+            )
+        return envelope("TESTER_AGENT")
+
+    # A round budget high enough that the round-based nudge can never fire:
+    # the call budget is the binding limit, so the nudge must follow it.
+    runtime, _provider, _storage, repo, _ = setup_runtime(
+        tmp_path,
+        handler,
+        tool=echo,
+        max_tool_rounds=200,
+        max_tool_calls=8,
+    )
+    result = await runtime.run(request(make_agent(tools=("echo",)), repo))
+
+    assert result.envelope.status == "completed"
+    assert len(echo.calls) == 4
+    nudges = [
+        message["content"]
+        for message in calls[4]
+        if message.get("role") == "user" and "Stop investigating" in message["content"]
+    ]
+    assert len(nudges) == 1
+    assert "4 of 8 tool calls" in nudges[0]
+
+
 async def test_disallowed_tool_is_not_executed_and_error_is_fed_back(tmp_path: Path) -> None:
     echo = EchoTool()
     calls: list[list[dict[str, Any]]] = []

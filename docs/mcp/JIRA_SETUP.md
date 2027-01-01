@@ -38,6 +38,12 @@ CODE_FACTORY_ATLASSIAN_3LO_SCOPES=read:jira-work write:jira-work offline_access
   compared in constant time at callback.
 - Code exchange: JSON POST to `https://auth.atlassian.com/oauth/token` with the
   client credentials.
+- **DCR client reuse**: Atlassian binds refresh tokens to the dynamically
+  registered OAuth client. The public DCR `client_id` is persisted per exact
+  redirect URI (`var/storage/integrations/atlassian/oauth_clients.json`, no
+  secret stored) so a restarted backend or MCP server keeps refreshing with
+  the client that authorized the tokens. A refresh rejected with
+  `unauthorized_client` is treated as reauthentication required.
 - **Rotating refresh tokens**: Atlassian may invalidate the previous refresh
   token on every refresh. Code Factory serializes refresh per
   `(provider, user)` with an in-process async lock plus a cross-process lock
@@ -82,7 +88,21 @@ own bearer token:
   404 not found, 429 rate limited, 5xx/unreachable unavailable; response bodies
   are never exposed.
 
-## 5. Testing without live credentials
+## 5. Connecting from the local MCP server
+
+In local STDIO MCP mode the Web UI/backend is not required to connect Jira:
+when `create_from_ticket` finds no Atlassian connection (or reauthentication
+is required, for example after `invalid_grant`), the MCP server binds the
+configured loopback callback URI, opens the system browser, validates the
+OAuth state, exchanges the code, and persists the encrypted tokens in the
+shared token store before retrying the launch. In `mcp` mode without a fixed
+`atlassian_client_id`, dynamic client registration is used and an ephemeral
+loopback port is chosen when the configured callback port is busy; in `3lo`
+mode the pre-registered redirect URI must be free. The wait limit is
+`CODE_FACTORY_MCP_CONNECT_TIMEOUT_SECONDS` (default 300 s). Remote HTTP MCP
+deployments still connect through the Web UI.
+
+## 6. Testing without live credentials
 
 All tests use `httpx.MockTransport` to simulate Atlassian token, accessible
 resource, and Jira REST endpoints (see `tests/test_jira_3lo.py`). Live

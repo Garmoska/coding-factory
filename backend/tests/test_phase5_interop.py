@@ -60,6 +60,7 @@ def _local_http_app(
         secret_key="phase5-local-secret",
         token_encryption_key=TokenCipher.generate_key(),
         llm_capability_check_enabled=False,
+        mcp_browser_connect_enabled=False,
     )
     app = create_app(
         settings,
@@ -84,6 +85,7 @@ def _stdio_env(tmp_path: Path, **overrides: str) -> dict[str, str]:
         "CODE_FACTORY_SECRET_KEY": "stdio-phase5-secret-canary",
         "CODE_FACTORY_TOKEN_ENCRYPTION_KEY": TokenCipher.generate_key(),
         "CODE_FACTORY_LLM_CAPABILITY_CHECK_ENABLED": "false",
+        "CODE_FACTORY_MCP_BROWSER_CONNECT_ENABLED": "false",
     }
     env.update(overrides)
     return env

@@ -2,14 +2,20 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 import httpx
 import pytest
 
 from code_factory.core.config import Settings
-from code_factory.integrations.atlassian.oauth import AtlassianOAuthService
-from code_factory.integrations.errors import UpstreamError
+from code_factory.integrations.atlassian.oauth import (
+    AtlassianOAuthService,
+    OAuthClientRegistry,
+)
+from code_factory.integrations.errors import IntegrationReauthenticationRequired, UpstreamError
+from code_factory.storage.filesystem import JsonFileStorage
 
 
 def make_settings(**overrides: object) -> Settings:
@@ -186,6 +192,166 @@ async def test_token_error_is_sanitized() -> None:
         await service.exchange_code("auth-code", pending)
     assert "invalid_grant" in str(caught.value)
     assert "access-token" not in str(caught.value)
+
+
+def persistent_client_handler(
+    register_calls: list[dict[str, object]],
+    refresh_client_ids: list[str],
+    *,
+    refresh_error: dict[str, object] | None = None,
+):
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and str(request.url) == "https://mcp.atlassian.com/v2/mcp":
+            return httpx.Response(
+                401,
+                headers={
+                    "WWW-Authenticate": (
+                        'Bearer resource_metadata="https://mcp.atlassian.com/'
+                        '.well-known/oauth-protected-resource/v2/mcp"'
+                    )
+                },
+            )
+        if request.url.path == "/.well-known/oauth-protected-resource/v2/mcp":
+            return httpx.Response(
+                200,
+                json={
+                    "resource": "https://mcp.atlassian.com/v2/mcp",
+                    "authorization_servers": ["https://mcp.atlassian.com"],
+                },
+            )
+        if request.url.path == "/.well-known/oauth-authorization-server":
+            return httpx.Response(
+                200,
+                json={
+                    "issuer": "https://mcp.atlassian.com",
+                    "authorization_endpoint": "https://mcp.atlassian.com/v1/authorize",
+                    "token_endpoint": "https://mcp.atlassian.com/v1/token",
+                    "registration_endpoint": "https://mcp.atlassian.com/v1/register",
+                },
+            )
+        if request.url.path == "/v1/register":
+            payload = json.loads(request.content.decode("utf-8"))
+            register_calls.append(payload)
+            return httpx.Response(201, json={"client_id": f"dcr-client-{len(register_calls)}"})
+        if request.url.path == "/v1/token":
+            form = parse_qs(request.content.decode("utf-8"))
+            if form.get("grant_type") == ["refresh_token"]:
+                refresh_client_ids.append(form["client_id"][0])
+                if refresh_error is not None:
+                    return httpx.Response(403, json=refresh_error)
+                return httpx.Response(
+                    200,
+                    json={
+                        "access_token": "refreshed-access",
+                        "refresh_token": "refresh-token",
+                        "expires_in": 3600,
+                        "token_type": "Bearer",
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "access_token": "access-token",
+                    "refresh_token": "refresh-token",
+                    "expires_in": 3600,
+                    "token_type": "Bearer",
+                },
+            )
+        return httpx.Response(404)
+
+    return handler
+
+
+async def test_dcr_client_is_persisted_and_reused_for_refresh_after_restart(
+    tmp_path: Path,
+) -> None:
+    storage = JsonFileStorage(tmp_path)
+    register_calls: list[dict[str, object]] = []
+    refresh_client_ids: list[str] = []
+    handler = persistent_client_handler(register_calls, refresh_client_ids)
+    settings = make_settings()
+
+    first = AtlassianOAuthService(
+        settings,
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        client_registry=OAuthClientRegistry(storage),
+    )
+    pending = first.new_pending()
+    await first.build_authorization_url(pending)
+    tokens = await first.exchange_code("auth-code", pending)
+    assert len(register_calls) == 1
+
+    restarted = AtlassianOAuthService(
+        settings,
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        client_registry=OAuthClientRegistry(storage),
+    )
+    refreshed = await restarted.refresh(tokens)
+
+    assert refreshed.access_token == "refreshed-access"
+    assert len(register_calls) == 1
+    assert refresh_client_ids == ["dcr-client-1"]
+    stored = storage.read_json(OAuthClientRegistry.storage_key)
+    assert stored["clients"][pending.redirect_uri] == "dcr-client-1"
+
+
+async def test_dcr_client_registry_keys_clients_by_exact_redirect_uri(tmp_path: Path) -> None:
+    storage = JsonFileStorage(tmp_path)
+    register_calls: list[dict[str, object]] = []
+    refresh_client_ids: list[str] = []
+    handler = persistent_client_handler(register_calls, refresh_client_ids)
+    first_redirect = "http://127.0.0.1:55111/api/integrations/atlassian/callback"
+    second_redirect = "http://127.0.0.1:55222/api/integrations/atlassian/callback"
+
+    service = AtlassianOAuthService(
+        make_settings(),
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        client_registry=OAuthClientRegistry(storage),
+    )
+    first_url = await service.build_authorization_url(
+        service.new_pending(redirect_uri=first_redirect)
+    )
+    restarted = AtlassianOAuthService(
+        make_settings(),
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        client_registry=OAuthClientRegistry(storage),
+    )
+    second_url = await restarted.build_authorization_url(
+        restarted.new_pending(redirect_uri=second_redirect)
+    )
+    third_url = await restarted.build_authorization_url(
+        restarted.new_pending(redirect_uri=first_redirect)
+    )
+
+    assert "client_id=dcr-client-1" in first_url
+    assert "client_id=dcr-client-2" in second_url
+    assert "client_id=dcr-client-1" in third_url
+    assert len(register_calls) == 2
+    assert register_calls[0]["redirect_uris"] == [first_redirect]
+    assert register_calls[1]["redirect_uris"] == [second_redirect]
+
+
+async def test_refresh_unauthorized_client_requires_reauthentication() -> None:
+    register_calls: list[dict[str, object]] = []
+    refresh_client_ids: list[str] = []
+    handler = persistent_client_handler(
+        register_calls,
+        refresh_client_ids,
+        refresh_error={
+            "error": "unauthorized_client",
+            "error_description": "refresh_token is invalid",
+        },
+    )
+    service = AtlassianOAuthService(
+        make_settings(),
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+    pending = service.new_pending()
+    await service.build_authorization_url(pending)
+    tokens = await service.exchange_code("auth-code", pending)
+
+    with pytest.raises(IntegrationReauthenticationRequired):
+        await service.refresh(tokens)
 
 
 async def test_issuer_mismatch_is_rejected_except_atlassian_workers_dev() -> None:

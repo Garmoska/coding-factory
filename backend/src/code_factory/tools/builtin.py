@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import configparser
 import json
 import os
 import posixpath
@@ -13,6 +14,7 @@ import sys
 import tempfile
 import threading
 import time
+import tomllib
 from pathlib import Path
 from typing import Any
 
@@ -434,6 +436,121 @@ class DeleteFileTool:
         return ToolResult(content=_json({"path": relative, "deleted": True}))
 
 
+_PYTEST_CONFIG_NAMES = (
+    "pytest.toml",
+    ".pytest.toml",
+    "pytest.ini",
+    ".pytest.ini",
+    "pyproject.toml",
+    "tox.ini",
+    "setup.cfg",
+)
+_PYTEST_DEDICATED_CONFIG_NAMES = frozenset(
+    {"pytest.toml", ".pytest.toml", "pytest.ini", ".pytest.ini"}
+)
+
+
+def _pytest_arguments(command: str, args: list[str]) -> list[str] | None:
+    """Return the pytest arguments when argv runs pytest, otherwise None."""
+    name = Path(command).stem.casefold()
+    if name == "pytest":
+        return list(args)
+    if name.startswith("python") and len(args) >= 2 and args[:2] == ["-m", "pytest"]:
+        return list(args[2:])
+    return None
+
+
+def _has_pytest_config_option(pytest_args: list[str]) -> bool:
+    return any(
+        arg in {"-c", "--config-file"}
+        or arg.startswith("--config-file=")
+        or (arg.startswith("-c") and not arg.startswith("--"))
+        for arg in pytest_args
+    )
+
+
+def _pytest_config_is_effective(path: Path) -> bool:
+    """Whether pytest would stop at this config file during discovery."""
+    if path.name.casefold() in _PYTEST_DEDICATED_CONFIG_NAMES:
+        return True
+    try:
+        if path.name.casefold() == "pyproject.toml":
+            document = tomllib.loads(path.read_text(encoding="utf-8"))
+            tool = document.get("tool")
+            table = tool.get("pytest") if isinstance(tool, dict) else None
+            if not isinstance(table, dict):
+                return False
+            return "ini_options" in table or any(key != "ini_options" for key in table)
+        parser = configparser.RawConfigParser(strict=False)
+        parser.read(path, encoding="utf-8")
+        sections = {section.casefold() for section in parser.sections()}
+        return "pytest" in sections or "tool:pytest" in sections
+    except (OSError, ValueError, configparser.Error):
+        # A workspace config pytest cannot parse is reported by pytest itself;
+        # never shadow it with the injected empty config.
+        return True
+
+
+def _workspace_has_pytest_config(workspace: Path, pytest_args: list[str]) -> bool:
+    """Whether pytest finds an effective config file inside the workspace.
+
+    Mirrors pytest's discovery walk from each path argument up to the workspace
+    root, so a repository's own configuration is never shadowed.
+    """
+    workspace = workspace.resolve()
+    starts = [workspace]
+    for arg in pytest_args:
+        if not arg or arg.startswith("-"):
+            continue
+        candidate = (workspace / arg).resolve()
+        try:
+            candidate.relative_to(workspace)
+        except ValueError:
+            continue
+        if candidate.is_dir():
+            starts.append(candidate)
+        elif candidate.is_file():
+            starts.append(candidate.parent)
+    for start in starts:
+        current = start
+        while True:
+            for name in _PYTEST_CONFIG_NAMES:
+                path = current / name
+                if path.is_file() and _pytest_config_is_effective(path):
+                    return True
+            if current == workspace:
+                break
+            current = current.parent
+    return False
+
+
+def _sandbox_command_argv(
+    executable: str, command: str, args: list[str], sandbox: CommandSandbox
+) -> list[str]:
+    """Build argv while keeping pytest config discovery inside the workspace.
+
+    pytest walks from its path arguments up through every parent directory
+    until it finds a config file. A workspace nested below the Code Factory
+    checkout therefore reaches the backend's pyproject.toml, which the command
+    sandbox denies (PermissionError during rootdir detection). When the
+    workspace has no pytest configuration of its own, pass an empty config
+    and the workspace as rootdir so discovery never leaves the workspace.
+    """
+    base = [executable, *args]
+    pytest_args = _pytest_arguments(command, args)
+    if pytest_args is None or _has_pytest_config_option(pytest_args):
+        return base
+    workspace = sandbox.workspace
+    if _workspace_has_pytest_config(workspace, pytest_args):
+        return base
+    isolation = ["-c", str(sandbox.pytest_config_path)]
+    if not any(arg == "--rootdir" or arg.startswith("--rootdir=") for arg in pytest_args):
+        isolation += ["--rootdir", str(workspace)]
+    if Path(command).stem.casefold() == "pytest":
+        return [executable, *isolation, *args]
+    return [executable, *args[:2], *isolation, *args[2:]]
+
+
 class RunCommandTool:
     """Run an allowlisted argv prefix without a shell.
 
@@ -590,7 +707,7 @@ class RunCommandTool:
         )
         try:
             process = subprocess.Popen(
-                [executable, *args],
+                _sandbox_command_argv(executable, command, args, sandbox),
                 cwd=str(sandbox.workspace),
                 env=sandbox.environment,
                 stdin=subprocess.DEVNULL,

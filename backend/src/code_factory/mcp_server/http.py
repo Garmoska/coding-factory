@@ -12,6 +12,7 @@ from fastapi import FastAPI
 
 from ..core.config import Settings
 from ..identity.users import UserStore
+from .browser_connect import LocalBrowserConnector
 from .principals import local_principal_resolver
 from .server import build_mcp_server
 from .tool_service import McpTicketService
@@ -61,9 +62,15 @@ def install_mcp_http(
         return install_oauth_mcp_http(app, settings=settings, service=service, users=users)
 
     # Local non-production mode: no remote OAuth; loopback-restricted transport.
+    connector = (
+        LocalBrowserConnector(settings=settings, app_state=app.state)
+        if settings.mcp_browser_connect_enabled
+        else None
+    )
     server = build_mcp_server(
         service=service,
         resolve_principal=local_principal_resolver(settings, users),
+        browser_connector=connector,
     )
     mcp_starlette = server.streamable_http_app(
         streamable_http_path=settings.mcp_http_path,

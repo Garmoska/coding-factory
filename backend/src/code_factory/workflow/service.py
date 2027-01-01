@@ -1122,9 +1122,12 @@ class AgentWorkflowService:
             )
         if revisions >= self._max_plan_revisions:
             message = "The agent requested more plan revisions than the Runtime allows."
+            # The escalation reason is already bounded by parse_escalation
+            # (MAX_REASON_CHARS); keep it whole so the failure explanation and
+            # Jira comment carry the agent's actual request.
             reason = escalation.reason.strip()
             if reason:
-                message = f"{message} Last request: {reason[:500]}"
+                message = f"{message} Last request: {reason}"
             raise WorkflowError(message, code="plan_revision_limit")
         previous = state.plan_record
         try:

@@ -15,6 +15,12 @@ from ..tools.base import ToolExecutionError
 
 _SANDBOX_POLICY_ENV = "CODE_FACTORY_COMMAND_SANDBOX_POLICY"
 _HOOK_SOURCE = Path(__file__).with_name("sandbox_sitecustomize.py")
+# Empty pytest config passed via ``-c`` when a workspace has no pytest config
+# of its own. pytest otherwise walks parent directories until it finds one, and
+# a workspace nested below the Code Factory checkout reaches the backend's
+# pyproject.toml, which the sandbox denies.
+_PYTEST_FALLBACK_CONFIG_NAME = "pytest-default.ini"
+_PYTEST_FALLBACK_CONFIG_CONTENT = "[pytest]\n"
 
 
 @dataclass
@@ -23,6 +29,7 @@ class CommandSandbox:
 
     workspace: Path
     environment: dict[str, str]
+    pytest_config_path: Path
     _temp_root: Path | None = None
 
     def cleanup(self) -> None:
@@ -75,11 +82,14 @@ def prepare_command_sandbox(
     hook_root = temp_root / ".hook"
     sandbox_temp = temp_root / "tmp"
     sandbox_workspace = temp_root / "repo"
+    # Lives in the readable sandbox temp root, not beside the protected hook.
+    pytest_config_path = sandbox_temp / _PYTEST_FALLBACK_CONFIG_NAME
     try:
         hook_root.mkdir()
         sandbox_temp.mkdir()
         hook_source = _HOOK_SOURCE.read_text(encoding="utf-8")
         (hook_root / "sitecustomize.py").write_text(hook_source, encoding="utf-8")
+        pytest_config_path.write_text(_PYTEST_FALLBACK_CONFIG_CONTENT, encoding="utf-8")
         if _may_edit_production(agent_id):
             mode = "developer"
             execution_workspace = workspace
@@ -111,5 +121,6 @@ def prepare_command_sandbox(
     return CommandSandbox(
         workspace=execution_workspace,
         environment=sandbox_environment,
+        pytest_config_path=pytest_config_path,
         _temp_root=temp_root,
     )

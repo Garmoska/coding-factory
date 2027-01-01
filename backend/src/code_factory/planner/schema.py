@@ -69,10 +69,12 @@ EXECUTION_PLAN_SCHEMA: dict[str, Any] = {
                 "jira_issue_key": {"type": "string", "minLength": 1, "maxLength": 80},
                 # The Runtime may compose this from the Jira summary and
                 # description; the plan is normalized to the authoritative
-                # value, so the Planner may shorten its echo.
+                # value, so the Planner may shorten its echo. The bound leaves
+                # headroom over the Runtime task-text budget (16000) so an
+                # exact copy of a long grounded ticket is never rejected.
                 "jira_issue_summary": {
                     "type": ["string", "null"],
-                    "maxLength": 4000,
+                    "maxLength": 20000,
                 },
                 "repository": {"type": "string", "minLength": 1, "maxLength": 201},
                 "task_branch": {"type": "string", "minLength": 1, "maxLength": 255},

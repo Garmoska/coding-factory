@@ -77,7 +77,10 @@ language, framework, conventions, and commands from the Workspace and the
    Agent invocations are bounded by tool-round, total tool-call, and per-response
    tool-call limits (`CODE_FACTORY_AGENT_RUNTIME_MAX_TOOL_ROUNDS`,
    `CODE_FACTORY_AGENT_RUNTIME_MAX_TOOL_CALLS`,
-   `CODE_FACTORY_AGENT_RUNTIME_MAX_TOOL_CALLS_PER_ROUND`). When a response fails
+   `CODE_FACTORY_AGENT_RUNTIME_MAX_TOOL_CALLS_PER_ROUND`). When half of the
+   tool-call budget is spent without a single file write, the agent is nudged
+   once to stop investigating, make the required edits, run the tests, and
+   return the envelope. When a response fails
    envelope validation, the retry keeps the tool results already gathered and
    asks for the JSON envelope instead of re-investigating from scratch.
 5. After the initial sequence, if a Reviewer is planned, the Review-Fix cycle

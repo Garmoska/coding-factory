@@ -21,6 +21,7 @@ async def run_stdio(settings: Settings | None = None) -> None:
     """Build the local Code Factory services and serve MCP over STDIO."""
     # Import lazily so the module can be discovered without side effects.
     from ..main import create_app
+    from .browser_connect import LocalBrowserConnector
     from .principals import local_principal_resolver
     from .server import build_mcp_server
 
@@ -32,9 +33,15 @@ async def run_stdio(settings: Settings | None = None) -> None:
         "mcp_stdio_started",
         extra={"context": {"transport": "stdio", "build": build_version()}},
     )
+    connector = (
+        LocalBrowserConnector(settings=active_settings, app_state=app.state)
+        if active_settings.mcp_browser_connect_enabled
+        else None
+    )
     server = build_mcp_server(
         service=app.state.mcp_service,
         resolve_principal=local_principal_resolver(active_settings, app.state.users),
+        browser_connector=connector,
     )
     async with app.router.lifespan_context(app):
         await server.run_stdio_async()
