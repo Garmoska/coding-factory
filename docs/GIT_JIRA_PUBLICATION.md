@@ -51,6 +51,17 @@ Configuration/requirements failures keep Execution `Failed`. When Jira is
 available, Runtime comments the explanation and attempts an On Hold transition.
 The Blocked state is never used.
 
+### Failed agent workflow path
+
+Other failed agent-workflow attempts (for example `agent_retry_exhausted`,
+`review_attempts_exhausted`, or a failed quality gate) also keep Execution
+`Failed` and post a **comment-only** Jira report: failure code, bounded
+explanation, diagnostics/blocking findings, and the Execution ID so the attempt
+can be found in History. No Jira transition is attempted for this mode. If the
+comment fails, the publication record is retryable through
+`POST /api/executions/{id}/publication/jira/retry` without rerunning the
+workflow. Cancellations and Git-publication failures do not post Jira comments.
+
 ## Git commands and commit exclusions
 
 ```text
@@ -179,5 +190,6 @@ origin. The Execution public view carries compact `git_publication` and
 | Jira outage after Push | `Completed` | published | failed/pending, retryable |
 | Jira transition unavailable | `Completed` | published | succeeded, transition unavailable |
 | Configuration/requirements blocker | `Failed` | none | comment + On Hold if available |
+| Other agent-workflow failure | `Failed` | none | comment-only report with Execution ID and diagnostics (retryable) |
 | Cancellation before Push | `Cancelled` | no push | none |
 | Cancellation after Push | status unchanged by publication | published | not rolled back |

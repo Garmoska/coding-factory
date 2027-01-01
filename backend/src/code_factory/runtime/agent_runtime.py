@@ -30,6 +30,8 @@ logger = logging.getLogger(__name__)
 
 MAX_ATTEMPTS = 5
 RETRY_DELAYS_SECONDS = (2, 4, 8, 16)
+CLEANUP_TOOL_NAMES = frozenset({"delete_file"})
+MAX_CLEANUP_CALLS_AFTER_BUDGET = 4
 
 
 class AgentRuntimeError(Exception):
@@ -87,7 +89,7 @@ class AgentRuntime:
         store: AgentRunStore,
         assembler: ContextAssembler,
         max_tool_rounds: int = 8,
-        max_tool_calls: int = 32,
+        max_tool_calls: int = 48,
         max_tool_calls_per_round: int = 8,
         now: Callable[[], datetime],
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
@@ -180,6 +182,7 @@ class AgentRuntime:
         messages = list(base_messages)
         tool_rounds = 0
         tool_calls_used = 0
+        cleanup_calls_after_budget = 0
         repeated_calls: dict[tuple[str, str], int] = {}
         wrote_files = False
         nudged = False
@@ -194,7 +197,9 @@ class AgentRuntime:
                                 "Your previous response could not be accepted: "
                                 f"{last_error['message']} Return exactly one JSON object "
                                 "matching the Runtime contract. Do not repeat completed "
-                                "tool calls; use the results already in this conversation."
+                                "tool calls; use the results already in this conversation. "
+                                "Once the tool budget is exhausted, only delete_file cleanup "
+                                "calls are allowed before the final JSON."
                             ),
                         }
                     )
@@ -228,15 +233,23 @@ class AgentRuntime:
                             model = response.model
 
                         if response.tool_calls:
-                            if tool_rounds >= self._max_tool_rounds:
+                            only_cleanup = all(
+                                call.name in CLEANUP_TOOL_NAMES for call in response.tool_calls
+                            )
+                            cleanup_available = (
+                                only_cleanup
+                                and cleanup_calls_after_budget < MAX_CLEANUP_CALLS_AFTER_BUDGET
+                            )
+                            if tool_rounds >= self._max_tool_rounds and not cleanup_available:
                                 raise AgentOutputError(
                                     "The agent exceeded the bounded tool-call loop."
                                 )
-                            if tool_calls_used >= self._max_tool_calls:
+                            if tool_calls_used >= self._max_tool_calls and not cleanup_available:
                                 raise AgentOutputError(
                                     "The agent exceeded the bounded tool-call budget."
                                 )
-                            tool_rounds += 1
+                            if tool_rounds < self._max_tool_rounds:
+                                tool_rounds += 1
                             calls = self._normalize_tool_calls(response, attempt, tool_rounds)
                             messages.append(self._assistant_message(response, calls))
                             round_calls = 0
@@ -248,11 +261,24 @@ class AgentRuntime:
                                         retryable=False,
                                         attempts=attempt,
                                     )
+                                budget_exhausted = tool_calls_used >= self._max_tool_calls
+                                is_cleanup = call.name in CLEANUP_TOOL_NAMES
                                 if (
-                                    round_calls >= self._max_tool_calls_per_round
-                                    or tool_calls_used >= self._max_tool_calls
+                                    budget_exhausted
+                                    and is_cleanup
+                                    and cleanup_calls_after_budget < MAX_CLEANUP_CALLS_AFTER_BUDGET
                                 ):
-                                    exhausted = tool_calls_used >= self._max_tool_calls
+                                    cleanup_calls_after_budget += 1
+                                elif (
+                                    round_calls >= self._max_tool_calls_per_round
+                                    or budget_exhausted
+                                ):
+                                    cleanup_done = (
+                                        budget_exhausted
+                                        and is_cleanup
+                                        and cleanup_calls_after_budget
+                                        >= MAX_CLEANUP_CALLS_AFTER_BUDGET
+                                    )
                                     messages.append(
                                         {
                                             "role": "tool",
@@ -261,14 +287,20 @@ class AgentRuntime:
                                                 {
                                                     "error": (
                                                         "tool_budget_exhausted"
-                                                        if exhausted
+                                                        if budget_exhausted
                                                         else "tool_batch_limit_exceeded"
                                                     ),
                                                     "message": (
-                                                        "The tool-call budget is exhausted. "
-                                                        "Stop calling tools and return the "
+                                                        "The tool-call budget and cleanup "
+                                                        "allowance are exhausted. Return the "
                                                         "final JSON object now."
-                                                        if exhausted
+                                                        if cleanup_done
+                                                        else "The tool-call budget is "
+                                                        "exhausted. You may only call "
+                                                        "delete_file to clean up files you "
+                                                        "created, then return the final JSON "
+                                                        "object."
+                                                        if budget_exhausted
                                                         else "Only "
                                                         f"{self._max_tool_calls_per_round} "
                                                         "tool calls are allowed per response. "
@@ -281,8 +313,9 @@ class AgentRuntime:
                                         }
                                     )
                                     continue
-                                round_calls += 1
-                                tool_calls_used += 1
+                                else:
+                                    round_calls += 1
+                                    tool_calls_used += 1
                                 signature = (
                                     call.name,
                                     json.dumps(call.arguments, sort_keys=True, ensure_ascii=False),

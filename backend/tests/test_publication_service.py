@@ -226,6 +226,71 @@ async def test_configuration_failure_posts_on_hold(tmp_path: Path) -> None:
     assert record.git_publication is None
 
 
+async def test_workflow_failure_posts_comment_only_failure_report(tmp_path: Path) -> None:
+    git = FakeGitRunner()
+    jira = FakeJiraAdapter(transitions=[ON_HOLD])
+    manager_harness = harness(
+        tmp_path,
+        git=git,
+        jira=jira,
+        workflow=FakeAgentWorkflow(
+            status="failed",
+            error={
+                "code": "review_attempts_exhausted",
+                "message": "The Reviewer rejected the implementation after 5 attempts.",
+            },
+            blocking_findings=[
+                {
+                    "severity": "high",
+                    "location": "src/app.py",
+                    "issue": "The value is wrong.",
+                    "correction": "Fix it.",
+                }
+            ],
+            review_rounds=5,
+        ),
+    )
+
+    with pytest.raises(ExecutionServiceError) as error:
+        await launch_execution_with_planning(manager_harness)
+
+    execution_id = error.value.details["execution_id"]
+    assert len(jira.comments) == 1
+    comment = jira.comments[0][2]
+    assert "Code Factory attempt failed." in comment
+    assert "review_attempts_exhausted" in comment
+    assert "The Reviewer rejected the implementation after 5 attempts." in comment
+    assert execution_id in comment
+    assert "The value is wrong." in comment
+    assert jira.list_calls == []
+    assert jira.transition_calls == []
+    record = manager_harness.manager.get_for_user("alice", execution_id)
+    assert record.status is ExecutionStatus.FAILED
+    assert record.jira_publication is not None
+    assert record.jira_publication["status"] == "succeeded"
+    assert record.jira_publication["mode"] == "comment_only"
+
+
+async def test_cancelled_workflow_posts_no_jira_comment(tmp_path: Path) -> None:
+    git = FakeGitRunner()
+    jira = FakeJiraAdapter(transitions=[ON_HOLD])
+    manager_harness = harness(
+        tmp_path,
+        git=git,
+        jira=jira,
+        workflow=FakeAgentWorkflow(status="cancelled"),
+    )
+
+    with pytest.raises(ExecutionServiceError) as error:
+        await launch_execution_with_planning(manager_harness)
+
+    execution_id = error.value.details["execution_id"]
+    assert jira.comments == []
+    record = manager_harness.manager.get_for_user("alice", execution_id)
+    assert record.status is ExecutionStatus.CANCELLED
+    assert record.jira_publication is None
+
+
 async def test_blocked_comment_uses_the_issue_title_not_the_description(tmp_path: Path) -> None:
     git = FakeGitRunner()
     jira = FakeJiraAdapter(transitions=[ON_HOLD])

@@ -9,6 +9,8 @@ import pytest
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.shared.exceptions import MCPError
 
+from code_factory import __version__
+from code_factory.build_info import build_version
 from code_factory.identity.base import UserIdentity
 from code_factory.mcp_server.models import McpExecutionResult
 from code_factory.mcp_server.server import StrictToolArgumentsMiddleware, build_mcp_server
@@ -55,11 +57,31 @@ def make_server(service: StubService | None = None):
     return server, service
 
 
+def test_build_version_identifies_the_running_code() -> None:
+    build = build_version()
+    assert build.startswith(__version__)
+    assert build == build_version()
+
+
+def test_git_output_decodes_utf8_even_when_locale_is_cp1252(monkeypatch) -> None:
+    from code_factory import build_info
+
+    class Completed:
+        returncode = 0
+        stdout = b"diff --git \x81\xd1\x82 utf8"
+
+    monkeypatch.setattr(build_info.subprocess, "run", lambda *args, **kwargs: Completed())
+    decoded = build_info._git_output(["diff"])
+    assert decoded is not None
+    assert decoded.startswith("diff --git")
+
+
 async def test_tool_discovery_exposes_exactly_one_tool_with_two_inputs() -> None:
     server, _ = make_server()
     tools = await server.list_tools()
 
     assert [tool.name for tool in tools] == ["create_from_ticket"]
+    assert f"Build {build_version()}." in (tools[0].description or "")
     schema = tools[0].input_schema
     assert set(schema["properties"]) == {"ticket", "repository"}
     assert set(schema["required"]) == {"ticket", "repository"}

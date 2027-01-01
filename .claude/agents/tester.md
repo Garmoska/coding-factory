@@ -38,8 +38,16 @@ regressions.
   results. Do not repeat identical calls; if a command fails, use the error to
   adjust it instead of retrying the same invocation.
 - Use `delete_file` to remove any temporary test file you created and no longer
-  need. Never leave scratch, probe, mutation, or empty placeholder files in the
-  repository; never simulate deletion with a placeholder.
+  need. Delete it immediately after the probe finishes, before continuing the
+  analysis; never leave scratch, probe, mutation, or empty placeholder files in
+  the repository and never simulate deletion with a placeholder. Prefer
+  `run_command` with an inline interpreter snippet over creating a file at all.
+- When an acceptance criterion cannot be met because of a product defect, that
+  is still a completed verification: return envelope status `completed` with
+  `tests_passed: false` and the concrete `defects`. Use status `failed` only
+  when you could not perform the verification at all (for example an internal
+  error); never use status `failed` to report a failing product check, because
+  Runtime routes `tests_passed: false` back to the Developer for repair.
 - Do not write tests that assert the repository's test-file inventory, test
   module names, or test counts; tests must verify product behavior, not the
   shape of the test suite. Use `run_command` for one-off probes instead of
@@ -100,4 +108,6 @@ Return a test report in `report_markdown`. In `structured_result` include:
 ```
 
 Use `tests_passed: false` when any required test fails, even if the agent run
-itself completed successfully.
+itself completed successfully. In that case the envelope `status` must still be
+`completed`; put the failure explanation, expected versus actual behavior, and
+the recommended correction in `defects`.

@@ -52,6 +52,7 @@ JIRA_ATTEMPTS = 3
 JIRA_DELAYS_SECONDS: tuple[float, ...] = (2.0, 4.0)
 MODE_REVIEW = "review"
 MODE_ON_HOLD = "on_hold"
+MODE_COMMENT_ONLY = "comment_only"
 RETRY_ACTION = "retry_jira_publication"
 _MAX_MESSAGE_CHARS = 800
 MAX_COMMENT_LENGTH = 32767
@@ -145,7 +146,7 @@ class JiraPublisher:
         comment_body: str,
     ) -> JiraPublicationRecord:
         """Post the comment and attempt the mode's transition, idempotently."""
-        if mode not in {MODE_REVIEW, MODE_ON_HOLD}:
+        if mode not in {MODE_REVIEW, MODE_ON_HOLD, MODE_COMMENT_ONLY}:
             raise ValueError(f"Unsupported Jira publication mode: {mode!r}.")
         if not comment_body.strip():
             raise ValueError("A Jira comment body is required.")
@@ -207,6 +208,9 @@ class JiraPublisher:
                     outcome=AttemptOutcome.SUCCEEDED,
                     started=started,
                 )
+
+            if record.mode == MODE_COMMENT_ONLY:
+                return self._finish_succeeded(record)
 
             transition_error, transition_retryable = await self._apply_transition(
                 record, owner_key=owner_key, attempt=attempt, started=started
@@ -474,6 +478,7 @@ __all__ = [
     "JIRA_DELAYS_SECONDS",
     "JiraPublicationError",
     "JiraPublisher",
+    "MODE_COMMENT_ONLY",
     "MODE_ON_HOLD",
     "MODE_REVIEW",
     "RETRY_ACTION",

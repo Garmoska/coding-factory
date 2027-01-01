@@ -8,6 +8,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
 from ... import __version__
+from ...build_info import build_version
 
 router = APIRouter(tags=["health"])
 
@@ -20,6 +21,7 @@ def health(request: Request) -> dict[str, str]:
         "status": "ok",
         "service": "code-factory-backend",
         "version": __version__,
+        "build": build_version(),
         "environment": settings.app_env,
     }
 

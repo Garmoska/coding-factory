@@ -14,7 +14,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.shared.exceptions import MCPError
 from mcp_types import INVALID_PARAMS, ToolAnnotations
 
-from .. import __version__
+from ..build_info import build_version
 from ..identity.base import UserIdentity
 from .models import McpExecutionResult
 from .tool_service import McpTicketService
@@ -76,18 +76,21 @@ def build_mcp_server(
     auth_server_provider: OAuthAuthorizationServerProvider[Any, Any, Any] | None = None,
 ) -> MCPServer:
     """Create the Code Factory MCP server with the single business tool."""
+    build = build_version()
     server = MCPServer(
         name="code-factory",
-        title="Code Factory",
+        title=f"Code Factory ({build})",
         description=(
-            "Launch Code Factory Ticket Executions from a Jira ticket and GitHub repository."
+            "Launch Code Factory Ticket Executions from a Jira ticket and GitHub repository. "
+            f"Build {build}."
         ),
         instructions=(
             "Use create_from_ticket with a Jira issue key (PROJECT-123) and a GitHub "
             "repository (owner/name). Credentials and user identity are resolved by "
-            "Code Factory; do not pass tokens, user IDs, or configuration."
+            "Code Factory; do not pass tokens, user IDs, or configuration. "
+            f"Server build: {build}."
         ),
-        version=__version__,
+        version=build,
         auth=auth,
         token_verifier=token_verifier,
         auth_server_provider=auth_server_provider,
@@ -100,7 +103,8 @@ def build_mcp_server(
         description=(
             "Create and run a Code Factory Ticket Execution for a Jira ticket in a "
             "GitHub repository. Identity and per-user Jira/GitHub credentials are "
-            "resolved internally. Returns a structured Execution result."
+            "resolved internally. Returns a structured Execution result. "
+            f"Build {build}."
         ),
         annotations=ToolAnnotations(
             read_only_hint=False,

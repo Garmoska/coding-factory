@@ -1488,6 +1488,85 @@ async def test_mandatory_test_failure_returns_to_developer_then_passes(
     assert "The new test fails." in user_content
 
 
+async def test_failed_tester_envelope_with_defects_is_routed_to_developer(
+    tmp_path: Path,
+) -> None:
+    def tester(agent_id: str, call: int, messages, tools) -> LlmResponse:
+        if call == 1:
+            return envelope(
+                agent_id,
+                status="failed",
+                errors=["Acceptance criterion unmet: launcher exits 1."],
+                structured={
+                    "role": "tester",
+                    "tests_passed": False,
+                    "retest_scope": ["launcher"],
+                    "commands": [{"command": "cmd /c run_game.bat --diagnostics", "passed": False}],
+                    "defects": [
+                        {
+                            "severity": "critical",
+                            "location": "run_game.bat",
+                            "issue": "The interpreter probe captures no output.",
+                            "why": "The launcher exits 1 instead of 0.",
+                            "correction": "Fix the quoted probe command and rerun.",
+                        }
+                    ],
+                },
+            )
+        return envelope(agent_id)
+
+    handler = RoleHandler({TESTER_AGENT_ID: tester})
+    (
+        service,
+        context,
+        _provider,
+        _storage,
+        _workflow_store,
+        _run_store,
+        registry,
+        _repo,
+        _,
+    ) = build_workflow(tmp_path, handler=handler)
+    plan_payload = _full_plan(context)
+    developer = next(
+        agent for agent in plan_payload["agents"] if agent["agent_id"] == DEVELOPER_AGENT_ID
+    )
+    developer["quality_gates"] = [
+        {
+            "id": "launcher_contract_implemented",
+            "description": "The launcher follows the contract.",
+            "blocking": True,
+        }
+    ]
+    plan_tester = next(
+        agent for agent in plan_payload["agents"] if agent["agent_id"] == TESTER_AGENT_ID
+    )
+    plan_tester["quality_gates"] = [
+        {
+            "id": "cmd_execution_evidence",
+            "description": "Real command execution evidence is recorded.",
+            "blocking": True,
+        }
+    ]
+    plan = _plan_record(registry, context, plan_payload)
+
+    result = await service.run(context, plan=plan)
+
+    assert result.status == "completed"
+    assert handler.counts[DEVELOPER_AGENT_ID] == 2
+    assert handler.counts[TESTER_AGENT_ID] == 2
+    assert handler.counts[REVIEWER_AGENT_ID] == 2
+    tester_stages = [stage for stage in result.stages if stage.agent_id == TESTER_AGENT_ID]
+    assert [stage.status for stage in tester_stages] == ["completed", "completed"]
+    assert [stage.tests_passed for stage in tester_stages] == [False, True]
+    fix_call = next(
+        call
+        for call in handler.calls
+        if call["agent_id"] == DEVELOPER_AGENT_ID and call["call"] == 2
+    )
+    assert "The interpreter probe captures no output." in fix_call["messages"][1]["content"]
+
+
 async def test_mandatory_test_failure_without_reviewer_repairs_and_completes(
     tmp_path: Path,
 ) -> None:

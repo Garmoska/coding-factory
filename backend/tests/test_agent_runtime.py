@@ -101,6 +101,7 @@ def setup_runtime(
     handler,
     *,
     tool: Any | None = None,
+    tools: list[Any] | None = None,
     tool_timeout_seconds: float = 1.0,
     max_chars: int = 10000,
     sleeps: list[float] | None = None,
@@ -121,6 +122,8 @@ def setup_runtime(
     )
     if tool is not None:
         registry.register(tool)
+    for extra_tool in tools or []:
+        registry.register(extra_tool)
     provider = FakeLlmProvider(handler)
     store = JsonAgentRunStore(storage, redactor=redactor)
     delays = sleeps if sleeps is not None else []
@@ -428,6 +431,52 @@ async def test_total_tool_call_budget_stops_runaway_exploration(tmp_path: Path) 
     assert caught.value.code == "agent_retry_exhausted"
     assert len(echo.calls) == 2
     assert len(provider.calls) >= 1
+
+
+async def test_delete_file_cleanup_is_allowed_after_tool_budget_is_exhausted(
+    tmp_path: Path,
+) -> None:
+    echo = EchoTool()
+    cleanup = EchoTool()
+    cleanup.spec = ToolSpec(
+        name="delete_file",
+        description="Delete.",
+        input_schema={
+            "type": "object",
+            "properties": {"text": {"type": "string"}},
+            "required": ["text"],
+            "additionalProperties": False,
+        },
+    )
+    calls: list[list[dict[str, Any]]] = []
+
+    def handler(messages, tools, tool_choice, call_number):
+        calls.append(messages)
+        if call_number == 1:
+            return LlmResponse(
+                content=None,
+                tool_calls=[LlmToolCall(id="call-1", name="echo", arguments={"text": "work"})],
+            )
+        if call_number == 2:
+            return LlmResponse(
+                content=None,
+                tool_calls=[
+                    LlmToolCall(id="call-2", name="delete_file", arguments={"text": "tmp.py"})
+                ],
+            )
+        return envelope("TESTER_AGENT")
+
+    runtime, _, _, repo, _ = setup_runtime(
+        tmp_path,
+        handler,
+        tools=[echo, cleanup],
+        max_tool_calls=1,
+    )
+    result = await runtime.run(request(make_agent(tools=("echo", "delete_file")), repo))
+
+    assert result.envelope.status == "completed"
+    assert echo.calls == [{"text": "work"}]
+    assert cleanup.calls == [{"text": "tmp.py"}]
 
 
 async def test_usage_counters_survive_redaction_while_secrets_do_not(tmp_path: Path) -> None:

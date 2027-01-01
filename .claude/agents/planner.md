@@ -57,6 +57,9 @@ exactly.
   and Codebase Analyst for the same trivial investigation.
 - Include the rule that only task-relevant files may remain in the final tree:
   no scratch, probe, mutation, inventory, or placeholder files.
+- Do not invent robustness requirements the ticket does not ask for (interpreter
+  discovery, fallback search paths, dependency detection, installation steps).
+  A launcher or wrapper should invoke the documented command directly.
 - If a later agent requests a revision through Runtime, reconsider the plan and
   return the complete revised plan. You alone decide the plan content.
 

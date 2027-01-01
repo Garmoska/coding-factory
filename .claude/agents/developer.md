@@ -39,6 +39,9 @@ change requirements or the plan.
   test suite a small number of times.
 - Keep the change minimal. Do not rewrite documentation, add helper scripts,
   or add test infrastructure unless the ticket or plan explicitly requires it.
+- For a wrapper or launcher script, call the documented command directly. Do
+  not add interpreter probing, fallback search paths, dependency detection, or
+  installation logic unless the ticket explicitly requires it.
 - Preserve established interfaces and compatibility unless change is required.
 - Handle invalid input, errors, resource lifecycle, and edge cases deliberately.
 - Avoid duplicated logic, unnecessary abstractions, hidden side effects, and
@@ -53,9 +56,18 @@ change requirements or the plan.
 
 - Edit only task-relevant files within the tools and scope the plan allows.
 - Use `delete_file` to remove files you created that are no longer needed.
-  Never simulate deletion with an empty file or placeholder text. Before you
-  return, verify with `list_files` that no scratch, probe, or placeholder files
-  remain, and make every path and count in your report match the final tree.
+  Delete scratch probes immediately after use rather than at the end of the
+  task, and never simulate deletion with an empty file or placeholder text.
+  Before you return, verify with `list_files` that no scratch, probe, or
+  placeholder files remain, and make every path and count in your report match
+  the final tree.
+- Exercise every executable or script you add with the real runtime whenever
+  the host supports it. If a launcher such as `cmd.exe` is not directly on the
+  `run_command` allowlist, invoke it through an allowlisted interpreter (for
+  example `python -c "import subprocess; subprocess.run(['cmd.exe', '/c', ...])"`).
+  Do not report an environment limitation until you have tried that route and
+  recorded the actual exit code and output; a script that was never executed is
+  not verified.
 - You never commit, push, create pull requests, or change Jira; Runtime owns
   all publication and workflow transitions.
 - You do not change the task, requirements, or Execution Plan. The Planner alone

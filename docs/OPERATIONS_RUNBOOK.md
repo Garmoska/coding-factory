@@ -59,11 +59,15 @@ Important defaults:
   `python;pytest;uv;pip` with `CODE_FACTORY_AGENT_RUNTIME_MAX_TOOL_ROUNDS=100`
   and `CODE_FACTORY_AGENT_TOOL_TIMEOUT_SECONDS=120` for a multi-file scaffold.
   Independently of the round limit, each agent invocation has a hard budget of
-  `CODE_FACTORY_AGENT_RUNTIME_MAX_TOOL_CALLS` (default 32) executed tool calls
+  `CODE_FACTORY_AGENT_RUNTIME_MAX_TOOL_CALLS` (default 48) executed tool calls
   and `CODE_FACTORY_AGENT_RUNTIME_MAX_TOOL_CALLS_PER_ROUND` (default 8) calls
   per model response, so a model cannot batch dozens of searches/reads in one
-  turn. Invalid agent envelopes are retried with the gathered tool results kept
-  in context instead of restarting exploration.
+  turn. After the total budget is exhausted, only `delete_file` cleanup calls
+  are allowed so scratch files can still be removed. Invalid agent envelopes
+  are retried with the gathered tool results kept in context instead of
+  restarting exploration. A Tester/E2E Tester that returns `tests_passed: false`
+  (including with envelope status `failed`) is routed back to the Developer
+  through the Review-Fix cycle instead of aborting the Execution.
   Commands are executed with the backend virtualenv's `Scripts` (`bin` on POSIX)
   prepended to `PATH`, so `pytest` and friends resolve even when the server was
   started through a launcher rather than an activated shell.

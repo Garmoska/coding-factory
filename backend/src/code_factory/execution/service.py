@@ -1026,35 +1026,70 @@ class ExecutionManager:
         record: ExecutionRecord,
         result: WorkflowResult,
     ) -> None:
-        """Comment and attempt On Hold for requirement/configuration blockers."""
+        """Publish the Jira outcome for a non-completed workflow.
+
+        Requirement/configuration blockers comment and attempt On Hold.
+        Other failed attempts post a comment-only failure report (with the
+        Execution id and diagnostics) so the ticket explains what went wrong.
+        Cancellations do not comment.
+        """
         error = result.error or {}
         code = str(error.get("code", ""))
         self._notify_configuration_failure(record, error)
-        if self._publication is None or not self._blocked_publication_applies(code):
+        if self._publication is None:
+            return
+        if self._blocked_publication_applies(code):
+            blocked = True
+        elif result.status == "failed":
+            blocked = False
+        else:
             return
         current = self._store.get(record.execution_id) or record
         context = self._publication_context(current, None)
+        diagnostics = self._workflow_diagnostics(result)
+        error_code = code or "agent_workflow_failed"
+        error_message = str(error.get("message", ""))
         try:
-            jira_record = await self._publication.publish_jira_blocked(
-                context=context,
-                error_code=code or "agent_workflow_failed",
-                error_message=str(error.get("message", "")),
-                diagnostics=self._workflow_diagnostics(result),
-            )
+            if blocked:
+                jira_record = await self._publication.publish_jira_blocked(
+                    context=context,
+                    error_code=error_code,
+                    error_message=error_message,
+                    diagnostics=diagnostics,
+                )
+            else:
+                jira_record = await self._publication.publish_jira_failure(
+                    context=context,
+                    error_code=error_code,
+                    error_message=error_message,
+                    diagnostics=diagnostics,
+                )
         except Exception:
             logger.exception(
-                "jira_blocked_publication_error",
-                extra={"context": {"execution_id": record.execution_id}},
+                "jira_failure_publication_error",
+                extra={
+                    "context": {
+                        "execution_id": record.execution_id,
+                        "mode": "on_hold" if blocked else "comment_only",
+                    }
+                },
             )
             try:
-                fallback = self._publication.record_blocked_failure(
-                    context=context,
-                    error_code=code or "agent_workflow_failed",
-                    error_message=str(error.get("message", "")),
-                )
+                if blocked:
+                    fallback = self._publication.record_blocked_failure(
+                        context=context,
+                        error_code=error_code,
+                        error_message=error_message,
+                    )
+                else:
+                    fallback = self._publication.record_failure(
+                        context=context,
+                        error_code=error_code,
+                        error_message=error_message,
+                    )
             except Exception:
                 logger.exception(
-                    "jira_blocked_publication_record_error",
+                    "jira_failure_publication_record_error",
                     extra={"context": {"execution_id": record.execution_id}},
                 )
                 return

@@ -12,6 +12,7 @@ from code_factory.integrations.errors import (
 )
 from code_factory.integrations.mcp.tools import McpToolSelectionError, TransitionOption
 from code_factory.publication.jira_publisher import (
+    MODE_COMMENT_ONLY,
     MODE_ON_HOLD,
     MODE_REVIEW,
     RETRY_ACTION,
@@ -87,6 +88,20 @@ async def test_on_hold_mode_selects_on_hold_transition(tmp_path: Path) -> None:
     assert record.status is JiraPublicationStatus.SUCCEEDED
     assert record.transition_name == "Set On Hold -> On Hold"
     assert adapter.transition_calls[0][2] == "41"
+
+
+async def test_comment_only_mode_posts_comment_without_any_transition(tmp_path: Path) -> None:
+    adapter = FakeJiraAdapter(transitions=[REVIEW, ON_HOLD])
+    publisher, _ = build(adapter, tmp_path)
+
+    record = await publish(publisher, mode=MODE_COMMENT_ONLY)
+
+    assert record.status is JiraPublicationStatus.SUCCEEDED
+    assert record.comment_posted is True
+    assert record.transition_status == "not_requested"
+    assert len(adapter.comments) == 1
+    assert adapter.list_calls == []
+    assert adapter.transition_calls == []
 
 
 async def test_blocked_destination_is_never_selected(tmp_path: Path) -> None:

@@ -11,6 +11,7 @@ import asyncio
 import logging
 import sys
 
+from ..build_info import build_version
 from ..core.config import Settings, load_settings
 
 logger = logging.getLogger(__name__)
@@ -27,7 +28,10 @@ async def run_stdio(settings: Settings | None = None) -> None:
     # ``create_app`` configures logging (stderr + JSON file) before any event is
     # emitted; HTTP MCP is not installed because this process is STDIO-only.
     app = create_app(active_settings, serve_mcp_http=False)
-    logger.info("mcp_stdio_started", extra={"context": {"transport": "stdio"}})
+    logger.info(
+        "mcp_stdio_started",
+        extra={"context": {"transport": "stdio", "build": build_version()}},
+    )
     server = build_mcp_server(
         service=app.state.mcp_service,
         resolve_principal=local_principal_resolver(active_settings, app.state.users),

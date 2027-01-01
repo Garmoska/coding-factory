@@ -14,6 +14,7 @@ def test_health_reports_liveness(client: TestClient) -> None:
     body = response.json()
     assert body["status"] == "ok"
     assert body["service"] == "code-factory-backend"
+    assert body["build"]
     assert body["environment"] == "test"
 
 

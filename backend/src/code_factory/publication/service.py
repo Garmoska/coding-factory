@@ -15,8 +15,8 @@ from typing import Any, Protocol
 from ..execution.models import utc_now
 from ..tools.redaction import SecretRedactor
 from .git_publisher import GitPublisher, build_commit_message
-from .jira_publisher import MODE_ON_HOLD, MODE_REVIEW, JiraPublisher
-from .messages import build_blocked_comment, build_success_comment
+from .jira_publisher import MODE_COMMENT_ONLY, MODE_ON_HOLD, MODE_REVIEW, JiraPublisher
+from .messages import build_blocked_comment, build_failure_comment, build_success_comment
 from .models import GitPublicationRecord, JiraPublicationRecord, JiraPublicationStatus
 from .store import PublicationStore
 
@@ -162,6 +162,48 @@ class PublicationService:
             comment_body=self._redact(comment),
         )
 
+    async def publish_jira_failure(
+        self,
+        *,
+        context: ExecutionPublicationContext,
+        error_code: str,
+        error_message: str,
+        diagnostics: list[str] | tuple[str, ...] = (),
+    ) -> JiraPublicationRecord:
+        """Post a failure comment without attempting any Jira transition."""
+        comment = build_failure_comment(
+            issue_key=context.jira_issue_key,
+            issue_summary=context.jira_issue_summary,
+            execution_id=context.execution_id,
+            branch=context.branch,
+            base_commit_sha=context.base_commit_sha,
+            error_code=error_code,
+            error_message=error_message,
+            diagnostics=diagnostics,
+        )
+        return await self._jira_publisher.publish(
+            execution_id=context.execution_id,
+            owner_key=context.owner_key,
+            issue_key=context.jira_issue_key,
+            mode=MODE_COMMENT_ONLY,
+            comment_body=self._redact(comment),
+        )
+
+    def record_failure(
+        self,
+        *,
+        context: ExecutionPublicationContext,
+        error_code: str,
+        error_message: str,
+    ) -> JiraPublicationRecord:
+        """Persist a failed comment-only publication attempt for safe retry."""
+        return self._record_publication_failure(
+            context=context,
+            error_code=error_code,
+            error_message=error_message,
+            mode=MODE_COMMENT_ONLY,
+        )
+
     def record_blocked_failure(
         self,
         *,
@@ -174,18 +216,33 @@ class PublicationService:
         Used when the Jira publisher raises unexpectedly, so the operator can
         see that the failure comment was not posted and retry publication.
         """
+        return self._record_publication_failure(
+            context=context,
+            error_code=error_code,
+            error_message=error_message,
+            mode=MODE_ON_HOLD,
+        )
+
+    def _record_publication_failure(
+        self,
+        *,
+        context: ExecutionPublicationContext,
+        error_code: str,
+        error_message: str,
+        mode: str,
+    ) -> JiraPublicationRecord:
         now = utc_now()
         existing = self._store.get_jira(context.execution_id)
         record = existing or JiraPublicationRecord(
             execution_id=context.execution_id,
             owner_key=context.owner_key,
             issue_key=context.jira_issue_key,
-            mode=MODE_ON_HOLD,
+            mode=mode,
             status=JiraPublicationStatus.FAILED,
             created_at=now,
             updated_at=now,
         )
-        record.mode = MODE_ON_HOLD
+        record.mode = mode
         record.issue_key = context.jira_issue_key
         record.status = JiraPublicationStatus.FAILED
         record.error = {

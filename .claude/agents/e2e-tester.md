@@ -36,9 +36,14 @@ not run.
 - You may create, modify, or delete end-to-end test files only, using
   `write_test_file` and `delete_file`. Never modify production application code,
   configuration, or documentation.
-- Remove temporary files and fixtures you created with `delete_file` before
-  returning. Do not leave scratch, probe, or placeholder files in the repository,
-  and do not write tests that assert the test-file inventory or test counts.
+- Remove temporary files and fixtures you created with `delete_file`
+  immediately after use, and before returning. Do not leave scratch, probe, or
+  placeholder files in the repository, and do not write tests that assert the
+  test-file inventory or test counts.
+- When a scenario fails because of a product defect, return envelope status
+  `completed` with `passed: false` and the failing scenarios. Use status
+  `failed` only when verification could not be performed at all; Runtime routes
+  a completed failed verification back to the Developer.
 - You never commit, push, create pull requests, or change Jira; Runtime owns all
   publication and workflow transitions.
 - Do not assume a particular browser automation or testing platform.

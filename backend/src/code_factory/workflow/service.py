@@ -741,7 +741,11 @@ class AgentWorkflowService:
         report = self._redactor.redact_text(envelope.report_markdown)
         errors = tuple(self._redactor.redact_text(str(item)) for item in envelope.errors)
         structured = dict(self._redactor.redact(dict(envelope.structured_result)))
-        if envelope.status == "failed":
+        agent_role = definition.agent_id.casefold()
+        verification_reported_failure = (
+            agent_role == TESTER_AGENT_ID.casefold() and structured.get("tests_passed") is False
+        ) or (agent_role == E2E_TESTER_AGENT_ID.casefold() and structured.get("passed") is False)
+        if envelope.status == "failed" and not verification_reported_failure:
             return WorkflowStage(
                 agent_id=definition.agent_id,
                 order=int(plan_agent["order"]),
@@ -797,7 +801,7 @@ class AgentWorkflowService:
             agent_id=definition.agent_id,
             order=int(plan_agent["order"]),
             run_id=result.record.run_id,
-            status=envelope.status,
+            status=("completed" if verification_reported_failure else envelope.status),
             summary=summary,
             report_markdown=report,
             structured_result=structured,
@@ -1237,13 +1241,13 @@ class AgentWorkflowService:
         plan_record: PlanRecord,
         current: dict[str, WorkflowStage],
     ) -> list[dict[str, Any]] | None:
-        """Return blocking test findings when mandatory tests are the only failure."""
-        failed = self._failed_gates(plan_record, current)
-        if not failed or any(
-            self._gate_category(gate) not in {"test", "e2e"} for _, gate in failed
-        ):
-            return None
+        """Return blocking test findings when mandatory tests are the only failure.
 
+        A completed Tester/E2E Tester that reports ``tests_passed: false`` is
+        always routed to the Developer through the Review-Fix cycle, regardless
+        of how the plan named or categorized its quality gates.
+        """
+        _ = plan_record
         tester = current.get(TESTER_AGENT_ID.casefold())
         if tester is not None and tester.status == "completed" and tester.tests_passed is False:
             try:

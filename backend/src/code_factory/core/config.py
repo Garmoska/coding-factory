@@ -165,7 +165,7 @@ class Settings(BaseSettings):
     agent_runtime_max_tool_rounds: int = 8
     # Hard bounds on tool calls in one agent invocation. They stop a model that
     # batches dozens of parallel searches/reads from exhausting time and tokens.
-    agent_runtime_max_tool_calls: int = 32
+    agent_runtime_max_tool_calls: int = 48
     agent_runtime_max_tool_calls_per_round: int = 8
     agent_workflow_max_review_attempts: int = 5
     agent_workflow_max_plan_revisions: int = 2
