@@ -152,8 +152,9 @@ Configuration uses the `CODE_FACTORY_` environment-variable prefix; see
   Role IDs are `ANALYST_AGENT`, `CODEBASE_ANALYST_AGENT`, `DEVELOPER_AGENT`,
   `TESTER_AGENT`, `REVIEWER_AGENT`, and `E2E_TESTER_AGENT`.
 - **Role policy:** `agents/roles.py` pins each role's allowed tools. Reviewer is
-  read-only; Tester/E2E Tester may only use `write_test_file`; unknown roles are
-  rejected by the workflow; plan tool narrowing is honored by constructing the
+  read-only; Tester/E2E Tester may only use `write_test_file` and `delete_file`
+  on test paths; unknown roles are rejected by the workflow; plan tool
+  narrowing is honored by constructing the
   run-specific `AgentDefinition`.
 - **Workflow:** `workflow/service.py` sequences the plan, resolves declared
   inputs from runtime artifacts or earlier outputs, validates the envelope and

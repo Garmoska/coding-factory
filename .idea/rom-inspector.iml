@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<module external.system.id="pyproject.toml" type="PYTHON_MODULE" version="4">
+  <component name="NewModuleRootManager">
+    <content url="file://$MODULE_DIR$/backend/var/workspaces/3477cdab157537bd83c95a3c0b0e4883dbbfa65cefd31ab328c5a302fbf4a8bf/6c31989f-94aa-44f6-90a6-6b546689497b/repo">
+      <sourceFolder url="file://$MODULE_DIR$/backend/var/workspaces/3477cdab157537bd83c95a3c0b0e4883dbbfa65cefd31ab328c5a302fbf4a8bf/6c31989f-94aa-44f6-90a6-6b546689497b/repo/src" isTestSource="false" />
+    </content>
+    <orderEntry type="sourceFolder" forTests="false" />
+  </component>
+</module>

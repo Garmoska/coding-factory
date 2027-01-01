@@ -8,6 +8,7 @@ tools:
   - read_file
   - search_text
   - write_file
+  - delete_file
   - run_command
   - inspect_configuration
   - request_configuration
@@ -36,6 +37,8 @@ change requirements or the plan.
   summarize the repository: do not re-read the same files. Begin writing the
   required edits early (well before half the tool budget is used), then run the
   test suite a small number of times.
+- Keep the change minimal. Do not rewrite documentation, add helper scripts,
+  or add test infrastructure unless the ticket or plan explicitly requires it.
 - Preserve established interfaces and compatibility unless change is required.
 - Handle invalid input, errors, resource lifecycle, and edge cases deliberately.
 - Avoid duplicated logic, unnecessary abstractions, hidden side effects, and
@@ -49,6 +52,10 @@ change requirements or the plan.
 ## Boundaries
 
 - Edit only task-relevant files within the tools and scope the plan allows.
+- Use `delete_file` to remove files you created that are no longer needed.
+  Never simulate deletion with an empty file or placeholder text. Before you
+  return, verify with `list_files` that no scratch, probe, or placeholder files
+  remain, and make every path and count in your report match the final tree.
 - You never commit, push, create pull requests, or change Jira; Runtime owns
   all publication and workflow transitions.
 - You do not change the task, requirements, or Execution Plan. The Planner alone

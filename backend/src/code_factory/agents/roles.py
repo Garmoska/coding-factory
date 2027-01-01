@@ -27,11 +27,14 @@ READ_ONLY_TOOL_NAMES: frozenset[str] = (
 )
 SOURCE_WRITE_TOOL_NAMES: frozenset[str] = frozenset({"write_file"})
 TEST_WRITE_TOOL_NAMES: frozenset[str] = frozenset({"write_test_file"})
+SOURCE_DELETE_TOOL_NAMES: frozenset[str] = frozenset({"delete_file"})
+TEST_DELETE_TOOL_NAMES: frozenset[str] = frozenset({"delete_file"})
 COMMAND_TOOL_NAMES: frozenset[str] = frozenset({"run_command"})
 
 WRITE_OR_COMMAND_TOOL_NAMES: frozenset[str] = (
     SOURCE_WRITE_TOOL_NAMES
     | TEST_WRITE_TOOL_NAMES
+    | SOURCE_DELETE_TOOL_NAMES
     | COMMAND_TOOL_NAMES
     | CONFIGURATION_REQUEST_TOOL_NAMES
 )
@@ -65,6 +68,7 @@ ROLE_POLICIES: dict[str, RolePolicy] = {
         allowed_tool_names=(
             READ_ONLY_TOOL_NAMES
             | SOURCE_WRITE_TOOL_NAMES
+            | SOURCE_DELETE_TOOL_NAMES
             | COMMAND_TOOL_NAMES
             | CONFIGURATION_REQUEST_TOOL_NAMES
         ),
@@ -77,6 +81,7 @@ ROLE_POLICIES: dict[str, RolePolicy] = {
         allowed_tool_names=(
             READ_ONLY_TOOL_NAMES
             | TEST_WRITE_TOOL_NAMES
+            | TEST_DELETE_TOOL_NAMES
             | COMMAND_TOOL_NAMES
             | CONFIGURATION_REQUEST_TOOL_NAMES
         ),
@@ -93,6 +98,7 @@ ROLE_POLICIES: dict[str, RolePolicy] = {
         allowed_tool_names=(
             READ_ONLY_TOOL_NAMES
             | TEST_WRITE_TOOL_NAMES
+            | TEST_DELETE_TOOL_NAMES
             | COMMAND_TOOL_NAMES
             | CONFIGURATION_REQUEST_TOOL_NAMES
         ),
@@ -187,6 +193,8 @@ __all__ = [
     "EXECUTABLE_ROLE_IDS",
     "READ_ONLY_TOOL_NAMES",
     "REVIEWER_AGENT_ID",
+    "SOURCE_DELETE_TOOL_NAMES",
+    "TEST_DELETE_TOOL_NAMES",
     "ROLE_ORDER_CONSTRAINTS",
     "ROLE_POLICIES",
     "RolePolicy",

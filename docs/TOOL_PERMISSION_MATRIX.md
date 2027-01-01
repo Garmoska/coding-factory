@@ -13,6 +13,7 @@ agent-visible schema.
 | `read_file` | Read UTF-8 text | Workspace-confined; `.git` and secret files denied; size-capped; truncated output. |
 | `search_text` | Literal substring search | Workspace-confined; skips binary/large files; result-capped. |
 | `write_file` | Create/replace UTF-8 file | Workspace-confined; `.git` and secret files denied; size-capped; atomic replace. |
+| `delete_file` | Delete one file | Workspace-confined; `.git` and secret files denied; Tester/E2E Tester may delete only conventional test files. |
 | `run_command` | Run an approved argv prefix | No shell; empty allowlist by default; cwd is the Workspace; minimal environment with no application secrets; timeout, output cap, cancellation. |
 | `inspect_configuration` | Inspect a config file/template | Workspace-confined; secret files are allowed for metadata only; values of secret keys/files are never returned. |
 | `request_configuration` | Request user-supplied values | Developer/Tester/E2E only; blocks until an authorized user submits; Backend writes values; result contains parameter names/status only. |
@@ -55,7 +56,9 @@ performs a System Operation.
    returning an invitation to invent configuration.
 
 Phase 7 defines the concrete per-role allowlists for Analyst, Codebase Analyst,
-Developer, Tester, Reviewer, and E2E Tester. Phase 8 adds
+Developer, Tester, Reviewer, and E2E Tester; Developer, Tester, and E2E Tester
+may also delete files they created with `delete_file` (test-only for the two
+test roles) so no scratch or placeholder files remain in the tree. Phase 8 adds
 `inspect_configuration` to every role and `request_configuration` to Developer,
 Tester, and E2E Tester. The Phase 4 matrix defines the available coarse tools and
 the non-negotiable boundary.

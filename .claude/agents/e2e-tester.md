@@ -8,6 +8,7 @@ tools:
   - read_file
   - search_text
   - write_test_file
+  - delete_file
   - run_command
   - inspect_configuration
   - request_configuration
@@ -32,8 +33,12 @@ not run.
 
 ## Boundaries
 
-- You may create or modify end-to-end test files only, using `write_test_file`.
-  Never modify production application code, configuration, or documentation.
+- You may create, modify, or delete end-to-end test files only, using
+  `write_test_file` and `delete_file`. Never modify production application code,
+  configuration, or documentation.
+- Remove temporary files and fixtures you created with `delete_file` before
+  returning. Do not leave scratch, probe, or placeholder files in the repository,
+  and do not write tests that assert the test-file inventory or test counts.
 - You never commit, push, create pull requests, or change Jira; Runtime owns all
   publication and workflow transitions.
 - Do not assume a particular browser automation or testing platform.

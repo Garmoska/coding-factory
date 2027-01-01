@@ -64,7 +64,11 @@ class AgentRunRecord:
             attempts=int(raw.get("attempts", 1)),
             envelope=raw.get("envelope"),
             error=raw.get("error"),
-            usage={str(key): int(value) for key, value in (raw.get("usage") or {}).items()},
+            usage={
+                str(key): value
+                for key, value in (raw.get("usage") or {}).items()
+                if isinstance(value, int) and not isinstance(value, bool)
+            },
             model=raw.get("model"),
             schema_version=int(raw.get("schema_version", 1)),
         )

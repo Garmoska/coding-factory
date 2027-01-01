@@ -37,21 +37,49 @@ class AgentOutputEnvelope(BaseModel):
 
 
 def parse_agent_envelope(content: str | None, *, expected_agent_id: str) -> AgentOutputEnvelope:
-    """Parse exactly one JSON object; fenced JSON is accepted."""
+    """Parse exactly one JSON object; fenced JSON and prose-wrapped JSON are accepted."""
     if content is None or not content.strip():
         raise AgentOutputError("The agent returned no structured output.")
     text = content.strip()
     fenced = _JSON_FENCE.match(text)
     if fenced:
         text = fenced.group(1).strip()
-    if not text.startswith("{"):
+    if text.startswith("{"):
+        try:
+            payload = json.loads(text)
+        except json.JSONDecodeError:
+            payload = None
+        if isinstance(payload, dict):
+            return _validate_payload(payload, expected_agent_id=expected_agent_id)
+    elif "{" not in text:
         raise AgentOutputError("The agent output is not a JSON object.")
-    try:
-        payload = json.loads(text)
-    except json.JSONDecodeError as exc:
-        raise AgentOutputError("The agent output is not valid JSON.") from exc
-    if not isinstance(payload, dict):
-        raise AgentOutputError("The agent output is not a JSON object.")
+
+    # Models sometimes wrap the envelope in a short explanation. Scan for a
+    # JSON object and accept the first one that validates against the contract.
+    decoder = json.JSONDecoder()
+    first_error: AgentOutputError | None = None
+    for index, character in enumerate(text):
+        if character != "{":
+            continue
+        try:
+            payload, _ = decoder.raw_decode(text, index)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(payload, dict):
+            continue
+        try:
+            return _validate_payload(payload, expected_agent_id=expected_agent_id)
+        except AgentOutputError as exc:
+            if first_error is None:
+                first_error = exc
+    if first_error is not None:
+        raise first_error
+    if text.startswith("{"):
+        raise AgentOutputError("The agent output is not valid JSON.")
+    raise AgentOutputError("The agent output is not a JSON object.")
+
+
+def _validate_payload(payload: dict[str, Any], *, expected_agent_id: str) -> AgentOutputEnvelope:
     try:
         envelope = AgentOutputEnvelope.model_validate(payload)
     except ValidationError as exc:

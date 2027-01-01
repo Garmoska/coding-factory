@@ -50,6 +50,13 @@ exactly.
   Review-Fix findings back for correction.
 - Keep the plan minimal and sufficient. Do not add agents merely to mirror a
   generic checklist; select the roles the ticket actually needs.
+- Keep the change scope as small as the ticket allows. Do not plan README
+  rewrites, helper scripts, or new test suites unless the ticket explicitly
+  requires them or they are necessary to verify an acceptance criterion.
+- Prefer one analysis role when the ticket is small; do not plan both Analyst
+  and Codebase Analyst for the same trivial investigation.
+- Include the rule that only task-relevant files may remain in the final tree:
+  no scratch, probe, mutation, inventory, or placeholder files.
 - If a later agent requests a revision through Runtime, reconsider the plan and
   return the complete revised plan. You alone decide the plan content.
 

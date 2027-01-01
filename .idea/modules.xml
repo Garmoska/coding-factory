@@ -4,6 +4,7 @@
     <modules>
       <module fileurl="file://$PROJECT_DIR$/.idea/code-factory-backend.iml" filepath="$PROJECT_DIR$/.idea/code-factory-backend.iml" />
       <module fileurl="file://$PROJECT_DIR$/.idea/coding-factory.iml" filepath="$PROJECT_DIR$/.idea/coding-factory.iml" />
+      <module fileurl="file://$PROJECT_DIR$/.idea/rom-inspector.iml" filepath="$PROJECT_DIR$/.idea/rom-inspector.iml" />
     </modules>
   </component>
 </project>

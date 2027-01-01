@@ -55,6 +55,7 @@ _EXPECTED_TOOLS: dict[str, set[str]] = {
         "read_file",
         "search_text",
         "write_file",
+        "delete_file",
         "run_command",
         "inspect_configuration",
         "request_configuration",
@@ -64,6 +65,7 @@ _EXPECTED_TOOLS: dict[str, set[str]] = {
         "read_file",
         "search_text",
         "write_test_file",
+        "delete_file",
         "run_command",
         "inspect_configuration",
         "request_configuration",
@@ -79,6 +81,7 @@ _EXPECTED_TOOLS: dict[str, set[str]] = {
         "read_file",
         "search_text",
         "write_test_file",
+        "delete_file",
         "run_command",
         "inspect_configuration",
         "request_configuration",
@@ -181,6 +184,8 @@ def test_role_policy_rejects_boundary_violations() -> None:
 
     with pytest.raises(RolePolicyError):
         validate_role_definition(definition(TESTER_AGENT_ID, ("read_file", "write_file")))
+    with pytest.raises(RolePolicyError):
+        validate_role_definition(definition(REVIEWER_AGENT_ID, ("read_file", "delete_file")))
 
     tester = definition(TESTER_AGENT_ID, ("read_file", "write_test_file"))
     assert validate_role_definition(tester).may_edit_test_code is True

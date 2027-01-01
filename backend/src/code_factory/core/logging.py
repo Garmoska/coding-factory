@@ -14,7 +14,7 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any
 
-from ..tools.redaction import SecretRedactor
+from ..tools.redaction import SecretRedactor, is_sensitive_key
 from .config import Settings
 
 logger = logging.getLogger(__name__)
@@ -82,7 +82,7 @@ def request_context(request_id: str | None = None) -> Iterator[str]:
 def _redact(value: Any, secrets: Sequence[str]) -> Any:
     if isinstance(value, Mapping):
         return {
-            key: REDACTED if SENSITIVE_KEY_PATTERN.search(str(key)) else _redact(item, secrets)
+            key: REDACTED if is_sensitive_key(key, item) else _redact(item, secrets)
             for key, item in value.items()
         }
     if isinstance(value, (list, tuple)):

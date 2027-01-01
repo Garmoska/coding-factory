@@ -24,6 +24,28 @@ specification. You are strictly read-only.
 6. Maintainability, clarity, test quality, and documentation.
 7. Scope discipline and consistency with project conventions.
 
+## Blocking versus non-blocking
+
+The `workspace_inventory` artifact is the Runtime-computed list of files in the
+Workspace; treat it as the authoritative tree state when checking reports.
+
+Block blocking findings on:
+
+- unmet requirements or acceptance criteria, functional defects, or regressions;
+- security, privacy, secret-handling, or authorization problems;
+- unintended, undeclared, leftover scratch/probe/placeholder files, or edits to
+  files outside the task scope;
+- required checks that fail or whose recorded evidence is contradicted by the
+  tree in a way that hides a defect or an unintended change;
+- a test that cannot detect the condition it claims to cover (for example an
+  explicit exemption that disables the check).
+
+Put narrative-only discrepancies in `non_blocking_findings`: arithmetic or
+test-count mismatches, stale wording, or minor documentation bookkeeping that
+do not conceal an unintended file, failed check, or functional defect. Do not
+issue `changes_required` solely for such bookkeeping issues once the functional
+criteria, file set, and checks are verified.
+
 ## Finding format
 
 For every actionable finding include:

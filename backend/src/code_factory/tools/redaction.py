@@ -42,6 +42,23 @@ _ASSIGNMENT_PATTERN = re.compile(
 _BEARER_PATTERN = re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{8,}")
 
 
+def is_sensitive_key(key: Any, value: Any = None) -> bool:
+    """Return whether a mapping key should have its value redacted.
+
+    Integer counters whose names end in ``_tokens`` are LLM usage metrics
+    (``prompt_tokens``, ``completion_tokens``, ...), not credentials. They are
+    excluded so usage accounting survives persistence and logging.
+    """
+    text = str(key)
+    if (
+        isinstance(value, int)
+        and not isinstance(value, bool)
+        and text.casefold().endswith("_tokens")
+    ):
+        return False
+    return bool(SENSITIVE_KEY_PATTERN.search(text))
+
+
 def _redact_auth(match: re.Match[str]) -> str:
     prefix = match.group("prefix")
     if match.group("double") is not None:
@@ -103,7 +120,7 @@ class SecretRedactor:
     def redact(self, value: Any) -> Any:
         if isinstance(value, Mapping):
             return {
-                key: (REDACTED if SENSITIVE_KEY_PATTERN.search(str(key)) else self.redact(item))
+                key: (REDACTED if is_sensitive_key(key, item) else self.redact(item))
                 for key, item in value.items()
             }
         if isinstance(value, (list, tuple)):

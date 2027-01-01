@@ -284,6 +284,8 @@ def create_app(
             redactor=redactor,
         ),
         max_tool_rounds=settings.agent_runtime_max_tool_rounds,
+        max_tool_calls=settings.agent_runtime_max_tool_calls,
+        max_tool_calls_per_round=settings.agent_runtime_max_tool_calls_per_round,
         now=utc_now,
     )
     plan_store = JsonPlanStore(storage, redactor=redactor)

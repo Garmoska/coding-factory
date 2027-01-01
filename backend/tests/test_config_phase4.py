@@ -65,6 +65,10 @@ def test_agent_limits_must_be_positive() -> None:
     with pytest.raises(ValidationError):
         Settings(_env_file=None, agent_runtime_max_tool_rounds=0)
     with pytest.raises(ValidationError):
+        Settings(_env_file=None, agent_runtime_max_tool_calls=0)
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, agent_runtime_max_tool_calls_per_round=0)
+    with pytest.raises(ValidationError):
         Settings(_env_file=None, llm_readiness_refresh_seconds=0)
     with pytest.raises(ValidationError):
         Settings(_env_file=None, planner_context_max_chars=0)

@@ -771,6 +771,8 @@ async def test_context_is_explicit_minimal_and_redacted(tmp_path: Path) -> None:
     developer_user = developer_call["messages"][1]["content"]
     assert "## ARTIFACT: spec" in developer_user
     assert "## ARTIFACT: repository_profile" in developer_user
+    assert "## ARTIFACT: workspace_inventory" in developer_user
+    assert "src/app.py" in developer_user
     assert '"requirements"' not in developer_user
     assert _SECRET not in developer_user
 

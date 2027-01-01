@@ -87,17 +87,25 @@ class AgentRuntime:
         store: AgentRunStore,
         assembler: ContextAssembler,
         max_tool_rounds: int = 8,
+        max_tool_calls: int = 32,
+        max_tool_calls_per_round: int = 8,
         now: Callable[[], datetime],
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         run_id_factory: Callable[[], str] | None = None,
     ) -> None:
         if max_tool_rounds <= 0:
             raise ValueError("max_tool_rounds must be positive.")
+        if max_tool_calls <= 0:
+            raise ValueError("max_tool_calls must be positive.")
+        if max_tool_calls_per_round <= 0:
+            raise ValueError("max_tool_calls_per_round must be positive.")
         self._provider = provider
         self._tools = tools
         self._store = store
         self._assembler = assembler
         self._max_tool_rounds = max_tool_rounds
+        self._max_tool_calls = max_tool_calls
+        self._max_tool_calls_per_round = max_tool_calls_per_round
         self._now = now
         self._sleep = sleep
         self._new_run_id = run_id_factory or (lambda: uuid.uuid4().hex)
@@ -168,25 +176,28 @@ class AgentRuntime:
                 retryable=False,
             )
 
+        last_error_kind: str | None = None
+        messages = list(base_messages)
+        tool_rounds = 0
+        tool_calls_used = 0
+        repeated_calls: dict[tuple[str, str], int] = {}
+        wrote_files = False
+        nudged = False
         try:
             for attempt in range(1, request.max_attempts + 1):
                 attempts = attempt
-                messages = list(base_messages)
-                if attempt > 1 and last_error is not None:
+                if attempt > 1 and last_error is not None and last_error_kind == "output":
                     messages.append(
                         {
                             "role": "user",
                             "content": (
                                 "Your previous response could not be accepted: "
                                 f"{last_error['message']} Return exactly one JSON object "
-                                "matching the Runtime contract."
+                                "matching the Runtime contract. Do not repeat completed "
+                                "tool calls; use the results already in this conversation."
                             ),
                         }
                     )
-                tool_rounds = 0
-                repeated_calls: dict[tuple[str, str], int] = {}
-                wrote_files = False
-                nudged = False
                 try:
                     while True:
                         if context.is_cancelled:
@@ -221,9 +232,14 @@ class AgentRuntime:
                                 raise AgentOutputError(
                                     "The agent exceeded the bounded tool-call loop."
                                 )
+                            if tool_calls_used >= self._max_tool_calls:
+                                raise AgentOutputError(
+                                    "The agent exceeded the bounded tool-call budget."
+                                )
                             tool_rounds += 1
                             calls = self._normalize_tool_calls(response, attempt, tool_rounds)
                             messages.append(self._assistant_message(response, calls))
+                            round_calls = 0
                             for call_id, call in calls:
                                 if context.is_cancelled:
                                     raise AgentRuntimeError(
@@ -232,6 +248,41 @@ class AgentRuntime:
                                         retryable=False,
                                         attempts=attempt,
                                     )
+                                if (
+                                    round_calls >= self._max_tool_calls_per_round
+                                    or tool_calls_used >= self._max_tool_calls
+                                ):
+                                    exhausted = tool_calls_used >= self._max_tool_calls
+                                    messages.append(
+                                        {
+                                            "role": "tool",
+                                            "tool_call_id": call_id,
+                                            "content": json.dumps(
+                                                {
+                                                    "error": (
+                                                        "tool_budget_exhausted"
+                                                        if exhausted
+                                                        else "tool_batch_limit_exceeded"
+                                                    ),
+                                                    "message": (
+                                                        "The tool-call budget is exhausted. "
+                                                        "Stop calling tools and return the "
+                                                        "final JSON object now."
+                                                        if exhausted
+                                                        else "Only "
+                                                        f"{self._max_tool_calls_per_round} "
+                                                        "tool calls are allowed per response. "
+                                                        "Use the results already returned and "
+                                                        "proceed."
+                                                    ),
+                                                },
+                                                sort_keys=True,
+                                            ),
+                                        }
+                                    )
+                                    continue
+                                round_calls += 1
+                                tool_calls_used += 1
                                 signature = (
                                     call.name,
                                     json.dumps(call.arguments, sort_keys=True, ensure_ascii=False),
@@ -266,8 +317,14 @@ class AgentRuntime:
                                         allowed_names=agent.tools,
                                     )
                                     content = result.content
-                                    if call.name in {"write_file", "write_test_file"} and not (
-                                        result.is_error
+                                    if (
+                                        call.name
+                                        in {
+                                            "write_file",
+                                            "write_test_file",
+                                            "delete_file",
+                                        }
+                                        and not result.is_error
                                     ):
                                         wrote_files = True
                                 except ToolCancelled as exc:
@@ -370,6 +427,7 @@ class AgentRuntime:
                     raise
                 except AgentOutputError as exc:
                     last_error = {"code": exc.code, "message": exc.message}
+                    last_error_kind = "output"
                 except LlmNotConfigured as exc:
                     return self._fail(
                         request,
@@ -392,6 +450,7 @@ class AgentRuntime:
                     )
                 except LlmError as exc:
                     last_error = {"code": exc.code, "message": exc.message}
+                    last_error_kind = "llm"
                 except Exception:
                     logger.exception(
                         "agent_runtime_error",

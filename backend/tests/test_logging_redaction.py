@@ -109,3 +109,27 @@ def test_short_spaced_escaped_and_quoted_authorization_values_are_redacted() -> 
         redactor.redact_text('{"Authorization": "Basic dXNlcjpzeW50aGV0aWMtc2VjcmV0"}')
     )
     assert parsed == {"Authorization": REDACTED}
+
+
+def test_usage_token_counters_are_preserved_while_secret_keys_are_redacted() -> None:
+    context = {
+        "usage": {
+            "prompt_tokens": 120,
+            "completion_tokens": 30,
+            "total_tokens": 150,
+            "prompt_cache_hit_tokens": 80,
+            "prompt_cache_miss_tokens": 40,
+        },
+        "access_token": "secret-access-token",
+        "token": "plain-token",
+    }
+    payload = _format("usage", context)
+
+    assert payload["context"]["usage"] == context["usage"]
+    assert payload["context"]["access_token"] == REDACTED
+    assert payload["context"]["token"] == REDACTED
+
+    redacted = SecretRedactor().redact(context)
+    assert redacted["usage"] == context["usage"]
+    assert redacted["access_token"] == REDACTED
+    assert redacted["token"] == REDACTED

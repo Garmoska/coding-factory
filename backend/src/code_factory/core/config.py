@@ -163,6 +163,10 @@ class Settings(BaseSettings):
     # while staying inside the configured model's context window.
     agent_context_max_chars: int = 200000
     agent_runtime_max_tool_rounds: int = 8
+    # Hard bounds on tool calls in one agent invocation. They stop a model that
+    # batches dozens of parallel searches/reads from exhausting time and tokens.
+    agent_runtime_max_tool_calls: int = 32
+    agent_runtime_max_tool_calls_per_round: int = 8
     agent_workflow_max_review_attempts: int = 5
     agent_workflow_max_plan_revisions: int = 2
     planner_context_max_chars: int = 200000
@@ -307,6 +311,8 @@ class Settings(BaseSettings):
         "agent_tool_max_result_chars",
         "agent_context_max_chars",
         "agent_runtime_max_tool_rounds",
+        "agent_runtime_max_tool_calls",
+        "agent_runtime_max_tool_calls_per_round",
         "planner_context_max_chars",
         "configuration_max_value_chars",
         "configuration_max_fields",

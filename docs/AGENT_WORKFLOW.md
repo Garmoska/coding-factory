@@ -12,10 +12,10 @@ decides whether the configured quality gates have passed.
 | `ANALYST_AGENT` | `.claude/agents/analyst.md` | Problem/outcome framing, defect RCA, evidence vs assumptions, requirements, acceptance criteria, open questions | read tools + `inspect_configuration` |
 | `CODEBASE_ANALYST_AGENT` | `.claude/agents/codebase-analyst.md` | Repository/subsystem map, behavior tracing, conventions, tests, uncertainty | read tools + `inspect_configuration` |
 | `PLANNER_AGENT` | `.claude/agents/planner.md` | Phase 6 Planner; not an execution role | none |
-| `DEVELOPER_AGENT` | `.claude/agents/developer.md` | Smallest coherent change, project conventions, TDD, local checks, complete-diff review | read tools + `inspect_configuration`, `request_configuration`, `write_file`, `run_command` |
-| `TESTER_AGENT` | `.claude/agents/tester.md` | Acceptance-derived tests, test levels, deterministic fixtures, regression scope, defect reporting | read tools + `inspect_configuration`, `request_configuration`, `write_test_file`, `run_command` |
+| `DEVELOPER_AGENT` | `.claude/agents/developer.md` | Smallest coherent change, project conventions, TDD, local checks, complete-diff review | read tools + `inspect_configuration`, `request_configuration`, `write_file`, `delete_file`, `run_command` |
+| `TESTER_AGENT` | `.claude/agents/tester.md` | Acceptance-derived tests, test levels, deterministic fixtures, regression scope, defect reporting | read tools + `inspect_configuration`, `request_configuration`, `write_test_file`, `delete_file`, `run_command` |
 | `REVIEWER_AGENT` | `.claude/agents/reviewer.md` | Priority checklist, severity/location/impact/correction, approved or changes_required verdict | read tools + `inspect_configuration` only |
-| `E2E_TESTER_AGENT` | `.claude/agents/e2e-tester.md` | Conditional complete-workflow scenarios, prerequisites, expected results, cleanup | read tools + `inspect_configuration`, `request_configuration`, `write_test_file`, `run_command` |
+| `E2E_TESTER_AGENT` | `.claude/agents/e2e-tester.md` | Conditional complete-workflow scenarios, prerequisites, expected results, cleanup | read tools + `inspect_configuration`, `request_configuration`, `write_test_file`, `delete_file`, `run_command` |
 
 ## Configuration requests
 
@@ -50,7 +50,11 @@ language, framework, conventions, and commands from the Workspace and the
 - **Tester may edit tests only.** The Tester and E2E Tester receive
   `write_test_file`, which accepts only conventional test directories or test
   filenames. They never receive `write_file`; production application code,
-  configuration, documentation, and repository tooling are denied.
+  configuration, documentation, and repository tooling are denied. They also
+  receive `delete_file`, restricted to the same test-only paths, so temporary
+  or scratch test files can be removed instead of left as placeholders.
+- **Developer may remove files it created** with `delete_file` within the
+  Workspace (`.git` and secret-bearing files are always denied).
 - **Developer may edit task-relevant files** within the plan's effective tools.
 - **Analyst and Codebase Analyst are read-only.**
 - No role receives a System Operation. Git commit/push, Jira transitions,
@@ -66,8 +70,16 @@ language, framework, conventions, and commands from the Workspace and the
 3. Runtime invokes the planned agents sequentially in ascending plan order.
 4. Each agent receives only the task, its plan step (including plan stop
    conditions), the repository profile, its declared inputs, and any explicit
-   review-fix reports. Full conversation history, tool transcripts, and private
-   reasoning are never passed.
+   review-fix reports. Developer, Tester, E2E Tester, and Reviewer also receive
+   a Runtime-computed `workspace_inventory` artifact listing the actual tree so
+   reports are checked against reality. Full conversation history, tool
+   transcripts, and private reasoning are never passed.
+   Agent invocations are bounded by tool-round, total tool-call, and per-response
+   tool-call limits (`CODE_FACTORY_AGENT_RUNTIME_MAX_TOOL_ROUNDS`,
+   `CODE_FACTORY_AGENT_RUNTIME_MAX_TOOL_CALLS`,
+   `CODE_FACTORY_AGENT_RUNTIME_MAX_TOOL_CALLS_PER_ROUND`). When a response fails
+   envelope validation, the retry keeps the tool results already gathered and
+   asks for the JSON envelope instead of re-investigating from scratch.
 5. After the initial sequence, if a Reviewer is planned, the Review-Fix cycle
    runs. Otherwise Runtime evaluates the blocking quality gates directly.
 6. A completed mandatory test that reports a failure is routed back to the

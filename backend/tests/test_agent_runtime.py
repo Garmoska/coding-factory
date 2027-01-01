@@ -104,6 +104,9 @@ def setup_runtime(
     tool_timeout_seconds: float = 1.0,
     max_chars: int = 10000,
     sleeps: list[float] | None = None,
+    max_tool_rounds: int = 8,
+    max_tool_calls: int = 32,
+    max_tool_calls_per_round: int = 8,
 ):
     root = tmp_path / "workspaces"
     repo = root / "alice" / str(uuid.uuid4()) / "repo"
@@ -130,6 +133,9 @@ def setup_runtime(
         tools=registry,
         store=store,
         assembler=ContextAssembler(max_chars=max_chars, redactor=redactor),
+        max_tool_rounds=max_tool_rounds,
+        max_tool_calls=max_tool_calls,
+        max_tool_calls_per_round=max_tool_calls_per_round,
         now=utc_now,
         sleep=fake_sleep,
     )
@@ -307,6 +313,151 @@ async def test_malformed_output_retries_with_2_and_4_second_delays(tmp_path: Pat
     assert delays == [2, 4]
     assert len(provider.calls) == 3
     assert storage.read_json(storage.list_keys()[0])["attempts"] == 3
+
+
+async def test_malformed_output_retry_preserves_tool_results_without_repeating_calls(
+    tmp_path: Path,
+) -> None:
+    echo = EchoTool()
+    calls: list[list[dict[str, Any]]] = []
+
+    def handler(messages, tools, tool_choice, call_number):
+        calls.append(messages)
+        if call_number == 1:
+            return LlmResponse(
+                content=None,
+                tool_calls=[LlmToolCall(id="call-1", name="echo", arguments={"text": "hello"})],
+            )
+        if call_number in {2, 3}:
+            return LlmResponse(content="I finished the work.")
+        return envelope("TESTER_AGENT")
+
+    runtime, provider, storage, repo, delays = setup_runtime(tmp_path, handler, tool=echo)
+    result = await runtime.run(request(make_agent(tools=("echo",)), repo))
+
+    assert result.envelope.status == "completed"
+    assert result.record.attempts == 3
+    assert delays == [2, 4]
+    assert echo.calls == [{"text": "hello"}]
+    retry_messages = calls[3]
+    assert any(
+        message.get("role") == "tool" and message["content"] == "hello"
+        for message in retry_messages
+    )
+    assert "Your previous response could not be accepted" in retry_messages[-1]["content"]
+
+
+async def test_malformed_output_exhaustion_does_not_repeat_tool_exploration(
+    tmp_path: Path,
+) -> None:
+    echo = EchoTool()
+
+    def handler(messages, tools, tool_choice, call_number):
+        if call_number == 1:
+            return LlmResponse(
+                content=None,
+                tool_calls=[LlmToolCall(id="call-1", name="echo", arguments={"text": "hello"})],
+            )
+        return LlmResponse(content="not json")
+
+    runtime, provider, _, repo, delays = setup_runtime(tmp_path, handler, tool=echo)
+    with pytest.raises(AgentRuntimeError) as caught:
+        await runtime.run(request(make_agent(tools=("echo",)), repo))
+
+    assert caught.value.code == "agent_retry_exhausted"
+    assert caught.value.attempts == 5
+    assert len(provider.calls) == 6
+    assert echo.calls == [{"text": "hello"}]
+    assert delays == [2, 4, 8, 16]
+
+
+async def test_envelope_wrapped_in_prose_is_accepted(tmp_path: Path) -> None:
+    payload = json.loads(envelope("TESTER_AGENT").content or "{}")
+    runtime, provider, _, repo, _ = setup_runtime(
+        tmp_path,
+        lambda *_: LlmResponse(content=f"Here is the final result:\n{json.dumps(payload)}"),
+    )
+    result = await runtime.run(request(make_agent(), repo))
+
+    assert result.envelope.status == "completed"
+    assert len(provider.calls) == 1
+
+
+async def test_parallel_tool_calls_are_capped_per_round(tmp_path: Path) -> None:
+    echo = EchoTool()
+    calls: list[list[dict[str, Any]]] = []
+
+    def handler(messages, tools, tool_choice, call_number):
+        calls.append(messages)
+        if call_number == 1:
+            return LlmResponse(
+                content=None,
+                tool_calls=[
+                    LlmToolCall(id=f"call-{index}", name="echo", arguments={"text": f"x{index}"})
+                    for index in range(5)
+                ],
+            )
+        return envelope("TESTER_AGENT")
+
+    runtime, _, _, repo, _ = setup_runtime(tmp_path, handler, tool=echo, max_tool_calls_per_round=2)
+    result = await runtime.run(request(make_agent(tools=("echo",)), repo))
+
+    assert result.envelope.status == "completed"
+    assert echo.calls == [{"text": "x0"}, {"text": "x1"}]
+    delivered = calls[1]
+    tool_messages = [message for message in delivered if message.get("role") == "tool"]
+    assert len(tool_messages) == 5
+    assert "tool_batch_limit_exceeded" in tool_messages[-1]["content"]
+
+
+async def test_total_tool_call_budget_stops_runaway_exploration(tmp_path: Path) -> None:
+    echo = EchoTool()
+
+    def handler(messages, tools, tool_choice, call_number):
+        return LlmResponse(
+            content=None,
+            tool_calls=[
+                LlmToolCall(id=f"call-{call_number}", name="echo", arguments={"text": "same"})
+            ],
+        )
+
+    runtime, provider, _, repo, _ = setup_runtime(tmp_path, handler, tool=echo, max_tool_calls=3)
+    with pytest.raises(AgentRuntimeError) as caught:
+        await runtime.run(request(make_agent(tools=("echo",)), repo))
+
+    assert caught.value.code == "agent_retry_exhausted"
+    assert len(echo.calls) == 2
+    assert len(provider.calls) >= 1
+
+
+async def test_usage_counters_survive_redaction_while_secrets_do_not(tmp_path: Path) -> None:
+    base = envelope("TESTER_AGENT", structured_result={"api_key": "sk-hidden-value"})
+
+    def handler(messages, tools, tool_choice, call_number):
+        return LlmResponse(
+            content=base.content,
+            model="deepseek-flash",
+            usage={
+                "prompt_tokens": 120,
+                "completion_tokens": 30,
+                "total_tokens": 150,
+                "prompt_cache_hit_tokens": 80,
+                "prompt_cache_miss_tokens": 40,
+            },
+        )
+
+    runtime, _, storage, repo, _ = setup_runtime(tmp_path, handler)
+    await runtime.run(request(make_agent(), repo))
+
+    raw = storage.read_json(storage.list_keys()[0])
+    assert raw["usage"] == {
+        "prompt_tokens": 120,
+        "completion_tokens": 30,
+        "total_tokens": 150,
+        "prompt_cache_hit_tokens": 80,
+        "prompt_cache_miss_tokens": 40,
+    }
+    assert raw["envelope"]["structured_result"]["api_key"] == "***REDACTED***"
 
 
 async def test_retry_exhaustion_persists_failure_and_stops_at_five(tmp_path: Path) -> None:

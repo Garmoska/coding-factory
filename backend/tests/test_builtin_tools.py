@@ -20,6 +20,7 @@ from code_factory.tools.base import (
     ToolTimeoutError,
 )
 from code_factory.tools.builtin import (
+    DeleteFileTool,
     ListFilesTool,
     ReadFileTool,
     RunCommandTool,
@@ -307,6 +308,38 @@ async def test_write_test_file_allows_only_test_code(repo: Path) -> None:
             )
 
 
+async def test_delete_file_respects_workspace_and_test_role_boundaries(repo: Path) -> None:
+    tool = DeleteFileTool()
+    target = repo / "tests" / "test_temp.py"
+    target.parent.mkdir()
+    target.write_text("test code\n", encoding="utf-8")
+    result = await tool.execute(
+        {"path": "tests/test_temp.py"}, context(repo, agent_id="TESTER_AGENT")
+    )
+    assert '"deleted": true' in result.content
+    assert not target.exists()
+
+    (repo / "src" / "temp.py").write_text("value = 1\n", encoding="utf-8")
+    with pytest.raises(ToolExecutionError):
+        await tool.execute({"path": "src/temp.py"}, context(repo, agent_id="TESTER_AGENT"))
+    with pytest.raises(ToolExecutionError):
+        await tool.execute({"path": "src/temp.py"}, context(repo, agent_id="E2E_TESTER_AGENT"))
+    assert (repo / "src" / "temp.py").is_file()
+
+    developer = await tool.execute({"path": "src/temp.py"}, context(repo))
+    assert '"deleted": true' in developer.content
+    assert not (repo / "src" / "temp.py").exists()
+
+    with pytest.raises(ToolExecutionError):
+        await tool.execute({"path": "src/temp.py"}, context(repo))
+    with pytest.raises(ToolExecutionError):
+        await tool.execute({"path": ".env"}, context(repo))
+    with pytest.raises(ToolExecutionError):
+        await tool.execute({"path": ".git/config"}, context(repo))
+    with pytest.raises(ToolExecutionError):
+        await tool.execute({"path": "../outside.txt"}, context(repo))
+
+
 async def test_test_roles_cannot_modify_production_files_or_read_backend_data(
     repo: Path, tmp_path: Path
 ) -> None:
@@ -363,6 +396,7 @@ def test_default_tool_set_has_coarse_agent_tools() -> None:
         "search_text",
         "write_file",
         "write_test_file",
+        "delete_file",
         "run_command",
         "inspect_configuration",
         "request_configuration",

@@ -30,6 +30,7 @@ from ..agents.roles import (
     RolePolicyError,
     validate_role_tools,
 )
+from ..configuration.secrets import is_secret_file
 from ..execution.cancellation import CancellationController
 from ..execution.models import utc_now
 from ..planner.store import PlanRecord
@@ -41,6 +42,7 @@ from ..runtime.agent_runtime import (
 )
 from ..runtime.context import ContextArtifact
 from ..tools.base import ToolContext
+from ..tools.builtin import IGNORED_DIRECTORIES
 from ..tools.redaction import SecretRedactor
 from .contracts import (
     AgentContractError,
@@ -841,6 +843,20 @@ class AgentWorkflowService:
                 "runtime",
             ),
         ]
+        role_id = str(plan_agent.get("agent_id") or "").casefold()
+        if role_id in {
+            DEVELOPER_AGENT_ID.casefold(),
+            TESTER_AGENT_ID.casefold(),
+            E2E_TESTER_AGENT_ID.casefold(),
+            REVIEWER_AGENT_ID.casefold(),
+        }:
+            artifacts.append(
+                ContextArtifact(
+                    "workspace_inventory",
+                    self._workspace_inventory(context),
+                    "runtime",
+                )
+            )
         if review_round is not None:
             artifacts.append(
                 ContextArtifact(
@@ -960,6 +976,61 @@ class AgentWorkflowService:
         if include_e2e and e2e is not None:
             artifacts.append(ContextArtifact("latest_e2e_report", e2e.report_markdown, "report"))
         return artifacts
+
+    @staticmethod
+    def _workspace_inventory(context: WorkflowContext) -> str:
+        """Return a truthful, compact inventory of the Workspace tree.
+
+        Small directories are listed file by file; very large asset directories
+        are summarized so the artifact stays small. Secret-bearing files and
+        ignored directories are excluded.
+        """
+        workspace = context.workspace_path
+        top_level_files: list[str] = []
+        grouped: dict[str, list[str]] = {}
+        total = 0
+        try:
+            for path in sorted(workspace.rglob("*")):
+                try:
+                    relative = path.relative_to(workspace)
+                except ValueError:
+                    continue
+                if any(part in IGNORED_DIRECTORIES for part in relative.parts):
+                    continue
+                if path.is_symlink() or not path.is_file():
+                    continue
+                if is_secret_file(path.name):
+                    continue
+                total += 1
+                posix = relative.as_posix()
+                if len(relative.parts) == 1:
+                    top_level_files.append(posix)
+                else:
+                    grouped.setdefault(relative.parts[0], []).append(posix)
+        except OSError:
+            return json.dumps(
+                {"file_count": total, "files": [], "note": "Workspace inventory unavailable."},
+                ensure_ascii=False,
+                sort_keys=True,
+            )
+        files = list(top_level_files)
+        summarized: list[str] = []
+        for directory in sorted(grouped):
+            entries = grouped[directory]
+            if len(entries) > 50:
+                summarized.append(f"{directory}/ ({len(entries)} files; use list_files to inspect)")
+            else:
+                files.extend(entries)
+        return json.dumps(
+            {
+                "file_count": total,
+                "files": sorted(files),
+                "summarized_directories": summarized,
+                "note": "Runtime-computed Workspace tree state.",
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+        )
 
     def _profile(self, context: WorkflowContext) -> str:
         path = context.workspace_path / PROFILE_FILENAME

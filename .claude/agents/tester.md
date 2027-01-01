@@ -8,6 +8,7 @@ tools:
   - read_file
   - search_text
   - write_test_file
+  - delete_file
   - run_command
   - inspect_configuration
   - request_configuration
@@ -36,9 +37,19 @@ regressions.
 - Spend tool rounds on execution evidence: run the suite and report the actual
   results. Do not repeat identical calls; if a command fails, use the error to
   adjust it instead of retrying the same invocation.
-- You may create or modify test files only, using `write_test_file`. Never modify
-  production application code, configuration, documentation, or repository
-  tooling.
+- Use `delete_file` to remove any temporary test file you created and no longer
+  need. Never leave scratch, probe, mutation, or empty placeholder files in the
+  repository; never simulate deletion with a placeholder.
+- Do not write tests that assert the repository's test-file inventory, test
+  module names, or test counts; tests must verify product behavior, not the
+  shape of the test suite. Use `run_command` for one-off probes instead of
+  creating the test files.
+- Before you return, verify the final tree with `list_files` and re-run the
+  checks after your last edit so every reported path and test count matches the
+  actual repository state.
+- You may create, modify, or delete test files only, using `write_test_file`
+  and `delete_file`. Never modify production application code, configuration,
+  documentation, or repository tooling.
 - If production code must change to make a test pass, report the defect; do not
   edit it. Runtime routes the finding to the Developer.
 - You never commit, push, create pull requests, or change Jira; Runtime owns all

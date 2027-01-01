@@ -62,6 +62,7 @@ _MAX_SEARCH_FILE_BYTES = 512_000
 _TEST_DIRECTORY_NAMES = frozenset(
     {"test", "tests", "__tests__", "spec", "specs", "e2e", "integration_tests"}
 )
+_TEST_WRITE_AGENT_IDS = frozenset({"tester_agent", "e2e_tester_agent"})
 _TEST_FILE_PATTERNS = (
     re.compile(r"^test_.+\.py$", re.IGNORECASE),
     re.compile(r"^.+_test\.py$", re.IGNORECASE),
@@ -390,6 +391,49 @@ class WriteTestFileTool(WriteFileTool):
         return super()._execute(arguments, context)
 
 
+class DeleteFileTool:
+    spec = ToolSpec(
+        name="delete_file",
+        description=(
+            "Delete one file inside the Workspace. Test-authoring roles may delete "
+            "only conventional test files; secret-bearing paths and the .git "
+            "directory are denied. Use this instead of leaving empty placeholders."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "minLength": 1, "maxLength": 500},
+            },
+            "required": ["path"],
+            "additionalProperties": False,
+        },
+    )
+
+    async def execute(self, arguments: dict[str, Any], context: ToolContext) -> ToolResult:
+        return await asyncio.to_thread(self._execute, arguments, context)
+
+    def _execute(self, arguments: dict[str, Any], context: ToolContext) -> ToolResult:
+        guard = _WorkspaceGuard(context)
+        path = guard.resolve(arguments["path"])
+        relative = path.relative_to(guard._base).as_posix()
+        if context.agent_id.casefold() in _TEST_WRITE_AGENT_IDS and not is_test_path(relative):
+            raise ToolExecutionError(
+                "Test agents may only delete test files; "
+                "production application files cannot be deleted."
+            )
+        if not path.exists():
+            raise ToolExecutionError("The requested file does not exist.")
+        if path.is_dir():
+            raise ToolExecutionError("Directories cannot be deleted; specify a file.")
+        if not path.is_file():
+            raise ToolExecutionError("The requested path is not a file.")
+        try:
+            path.unlink()
+        except OSError as exc:
+            raise ToolExecutionError("The file could not be deleted.") from exc
+        return ToolResult(content=_json({"path": relative, "deleted": True}))
+
+
 class RunCommandTool:
     """Run an allowlisted argv prefix without a shell.
 
@@ -715,6 +759,7 @@ def default_agent_tools(
         SearchTextTool(),
         WriteFileTool(),
         WriteTestFileTool(),
+        DeleteFileTool(),
         RunCommandTool(
             allowed_prefixes=allowed_command_prefixes,
             timeout_seconds=command_timeout_seconds,
