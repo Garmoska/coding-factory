@@ -42,6 +42,8 @@ def _strip_extended_prefix(path: Path) -> Path:
 _WRITE_LOCK = threading.RLock()
 _REPLACE_RETRIES = 10
 _REPLACE_RETRY_DELAY_SECONDS = 0.01
+_WRITE_ATTEMPTS = 3
+_WRITE_RETRY_DELAY_SECONDS = 0.05
 
 
 class JsonFileStorage(StorageBackend):
@@ -85,31 +87,49 @@ class JsonFileStorage(StorageBackend):
     def write_json(self, key: str, value: Any) -> None:
         path = self._path(key)
         with _WRITE_LOCK:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            descriptor, temporary_name = tempfile.mkstemp(
-                dir=path.parent,
-                prefix=f".{path.name}.",
-                suffix=".tmp",
-            )
-            temporary_path = Path(temporary_name)
-            try:
-                with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-                    json.dump(value, handle, ensure_ascii=False, indent=2, sort_keys=True)
-                    handle.flush()
-                    os.fsync(handle.fileno())
-                for attempt in range(_REPLACE_RETRIES):
-                    try:
-                        os.replace(temporary_path, path)
+            last_error: OSError | None = None
+            for attempt in range(_WRITE_ATTEMPTS):
+                try:
+                    self._write_once(path, value)
+                    return
+                except OSError as exc:
+                    # Transient OS errors (antivirus, indexer, replacement race)
+                    # must not lose a durable state transition; retry the whole
+                    # atomic write with a small bounded delay.
+                    last_error = exc
+                    if attempt == _WRITE_ATTEMPTS - 1:
                         break
-                    except PermissionError:
-                        # Windows can transiently deny replacing a file that
-                        # another process/handle is reading or replacing.
-                        if attempt == _REPLACE_RETRIES - 1:
-                            raise
-                        time.sleep(_REPLACE_RETRY_DELAY_SECONDS)
-            except Exception:
-                temporary_path.unlink(missing_ok=True)
-                raise
+                    time.sleep(_WRITE_RETRY_DELAY_SECONDS * (attempt + 1))
+            assert last_error is not None
+            raise last_error
+
+    @staticmethod
+    def _write_once(path: Path, value: Any) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        descriptor, temporary_name = tempfile.mkstemp(
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+        )
+        temporary_path = Path(temporary_name)
+        try:
+            with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+                json.dump(value, handle, ensure_ascii=False, indent=2, sort_keys=True)
+                handle.flush()
+                os.fsync(handle.fileno())
+            for attempt in range(_REPLACE_RETRIES):
+                try:
+                    os.replace(temporary_path, path)
+                    break
+                except PermissionError:
+                    # Windows can transiently deny replacing a file that
+                    # another process/handle is reading or replacing.
+                    if attempt == _REPLACE_RETRIES - 1:
+                        raise
+                    time.sleep(_REPLACE_RETRY_DELAY_SECONDS)
+        except Exception:
+            temporary_path.unlink(missing_ok=True)
+            raise
 
     def delete(self, key: str) -> None:
         path = self._path(key)

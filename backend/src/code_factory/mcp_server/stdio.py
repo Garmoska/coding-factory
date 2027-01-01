@@ -1,8 +1,8 @@
 """Local MCP STDIO entry point.
 
 Run with ``python -m code_factory.mcp_server.stdio``. Standard output is
-reserved for MCP protocol messages; logging goes to stderr and no secret is
-ever written to stdout.
+reserved for MCP protocol messages; logging goes to stderr and the configured
+JSON log file, and no secret is ever written to stdout.
 """
 
 from __future__ import annotations
@@ -13,6 +13,8 @@ import sys
 
 from ..core.config import Settings, load_settings
 
+logger = logging.getLogger(__name__)
+
 
 async def run_stdio(settings: Settings | None = None) -> None:
     """Build the local Code Factory services and serve MCP over STDIO."""
@@ -22,17 +24,20 @@ async def run_stdio(settings: Settings | None = None) -> None:
     from .server import build_mcp_server
 
     active_settings = settings or load_settings()
-    app = create_app(active_settings)
+    # ``create_app`` configures logging (stderr + JSON file) before any event is
+    # emitted; HTTP MCP is not installed because this process is STDIO-only.
+    app = create_app(active_settings, serve_mcp_http=False)
+    logger.info("mcp_stdio_started", extra={"context": {"transport": "stdio"}})
     server = build_mcp_server(
         service=app.state.mcp_service,
         resolve_principal=local_principal_resolver(active_settings, app.state.users),
     )
     async with app.router.lifespan_context(app):
         await server.run_stdio_async()
+    logger.info("mcp_stdio_stopped", extra={"context": {"transport": "stdio"}})
 
 
 def main() -> int:
-    logging.getLogger(__name__).info("mcp_stdio_starting")
     try:
         asyncio.run(run_stdio())
     except KeyboardInterrupt:  # pragma: no cover

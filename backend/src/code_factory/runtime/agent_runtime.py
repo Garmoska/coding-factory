@@ -12,6 +12,7 @@ from datetime import datetime
 from typing import Any
 
 from ..agents.definition import AgentDefinition
+from ..execution.cancellation import WaitCancelled, await_cancellable
 from ..integrations.llm.base import (
     LlmAuthenticationError,
     LlmError,
@@ -124,6 +125,16 @@ class AgentRuntime:
         usage: dict[str, int] = {}
         model: str | None = None
         last_error: dict[str, str] | None = None
+        logger.info(
+            "agent_run_started",
+            extra={
+                "context": {
+                    "execution_id": context.execution_id,
+                    "agent_id": agent.agent_id,
+                    "max_attempts": request.max_attempts,
+                }
+            },
+        )
 
         if context.agent_id.casefold() != agent.agent_id.casefold():
             return self._fail(
@@ -157,218 +168,266 @@ class AgentRuntime:
                 retryable=False,
             )
 
-        for attempt in range(1, request.max_attempts + 1):
-            attempts = attempt
-            messages = list(base_messages)
-            if attempt > 1 and last_error is not None:
-                messages.append(
-                    {
-                        "role": "user",
-                        "content": (
-                            "Your previous response could not be accepted: "
-                            f"{last_error['message']} Return exactly one JSON object "
-                            "matching the Runtime contract."
-                        ),
-                    }
-                )
-            tool_rounds = 0
-            repeated_calls: dict[tuple[str, str], int] = {}
-            wrote_files = False
-            nudged = False
-            try:
-                while True:
-                    if context.is_cancelled:
-                        raise AgentRuntimeError(
-                            "The Execution was cancelled.",
-                            code="cancelled",
-                            retryable=False,
-                            attempts=attempt,
-                        )
-                    response = await self._provider.complete(
-                        messages,
-                        tools=tool_schemas or None,
-                        tool_choice="auto" if tool_schemas else None,
+        try:
+            for attempt in range(1, request.max_attempts + 1):
+                attempts = attempt
+                messages = list(base_messages)
+                if attempt > 1 and last_error is not None:
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                "Your previous response could not be accepted: "
+                                f"{last_error['message']} Return exactly one JSON object "
+                                "matching the Runtime contract."
+                            ),
+                        }
                     )
-                    self._merge_usage(usage, response)
-                    if response.model:
-                        model = response.model
-
-                    if response.tool_calls:
-                        if tool_rounds >= self._max_tool_rounds:
-                            raise AgentOutputError("The agent exceeded the bounded tool-call loop.")
-                        tool_rounds += 1
-                        calls = self._normalize_tool_calls(response, attempt, tool_rounds)
-                        messages.append(self._assistant_message(response, calls))
-                        for call_id, call in calls:
-                            if context.is_cancelled:
-                                raise AgentRuntimeError(
-                                    "The Execution was cancelled.",
-                                    code="cancelled",
-                                    retryable=False,
-                                    attempts=attempt,
-                                )
-                            signature = (
-                                call.name,
-                                json.dumps(call.arguments, sort_keys=True, ensure_ascii=False),
+                tool_rounds = 0
+                repeated_calls: dict[tuple[str, str], int] = {}
+                wrote_files = False
+                nudged = False
+                try:
+                    while True:
+                        if context.is_cancelled:
+                            raise AgentRuntimeError(
+                                "The Execution was cancelled.",
+                                code="cancelled",
+                                retryable=False,
+                                attempts=attempt,
                             )
-                            repeated_calls[signature] = repeated_calls.get(signature, 0) + 1
-                            if repeated_calls[signature] > 2:
+                        try:
+                            response = await await_cancellable(
+                                self._provider.complete(
+                                    messages,
+                                    tools=tool_schemas or None,
+                                    tool_choice="auto" if tool_schemas else None,
+                                ),
+                                getattr(context, "cancellation", None),
+                            )
+                        except WaitCancelled as exc:
+                            raise AgentRuntimeError(
+                                "The Execution was cancelled.",
+                                code="cancelled",
+                                retryable=False,
+                                attempts=attempt,
+                            ) from exc
+                        self._merge_usage(usage, response)
+                        if response.model:
+                            model = response.model
+
+                        if response.tool_calls:
+                            if tool_rounds >= self._max_tool_rounds:
+                                raise AgentOutputError(
+                                    "The agent exceeded the bounded tool-call loop."
+                                )
+                            tool_rounds += 1
+                            calls = self._normalize_tool_calls(response, attempt, tool_rounds)
+                            messages.append(self._assistant_message(response, calls))
+                            for call_id, call in calls:
+                                if context.is_cancelled:
+                                    raise AgentRuntimeError(
+                                        "The Execution was cancelled.",
+                                        code="cancelled",
+                                        retryable=False,
+                                        attempts=attempt,
+                                    )
+                                signature = (
+                                    call.name,
+                                    json.dumps(call.arguments, sort_keys=True, ensure_ascii=False),
+                                )
+                                repeated_calls[signature] = repeated_calls.get(signature, 0) + 1
+                                if repeated_calls[signature] > 2:
+                                    messages.append(
+                                        {
+                                            "role": "tool",
+                                            "tool_call_id": call_id,
+                                            "content": json.dumps(
+                                                {
+                                                    "error": "repeated_tool_call",
+                                                    "message": (
+                                                        "You already made this exact call; "
+                                                        "its result is above. Do not repeat "
+                                                        "it. Proceed with the task or report "
+                                                        "a blocker."
+                                                    ),
+                                                },
+                                                sort_keys=True,
+                                            ),
+                                        }
+                                    )
+                                    continue
+                                try:
+                                    result = await self._tools.execute(
+                                        agent_id=agent.agent_id,
+                                        tool_name=call.name,
+                                        arguments=call.arguments,
+                                        context=context,
+                                        allowed_names=agent.tools,
+                                    )
+                                    content = result.content
+                                    if call.name in {"write_file", "write_test_file"} and not (
+                                        result.is_error
+                                    ):
+                                        wrote_files = True
+                                except ToolCancelled as exc:
+                                    # A cancelled tool always means the Execution
+                                    # was cancelled; keep one cancellation code
+                                    # so the workflow records ``cancelled``.
+                                    raise AgentRuntimeError(
+                                        exc.message,
+                                        code="cancelled",
+                                        retryable=False,
+                                        attempts=attempt,
+                                    ) from exc
+                                except ToolFatalError as exc:
+                                    raise AgentRuntimeError(
+                                        exc.message,
+                                        code=exc.code,
+                                        retryable=False,
+                                        attempts=attempt,
+                                    ) from exc
+                                except ToolError as exc:
+                                    content = json.dumps(
+                                        {"error": exc.code, "message": exc.message},
+                                        sort_keys=True,
+                                    )
                                 messages.append(
                                     {
                                         "role": "tool",
                                         "tool_call_id": call_id,
-                                        "content": json.dumps(
-                                            {
-                                                "error": "repeated_tool_call",
-                                                "message": (
-                                                    "You already made this exact call; "
-                                                    "its result is above. Do not repeat "
-                                                    "it. Proceed with the task or report "
-                                                    "a blocker."
-                                                ),
-                                            },
-                                            sort_keys=True,
+                                        "content": content,
+                                    }
+                                )
+                            if (
+                                not nudged
+                                and not wrote_files
+                                and tool_rounds >= max(4, self._max_tool_rounds // 2)
+                            ):
+                                nudged = True
+                                messages.append(
+                                    {
+                                        "role": "user",
+                                        "content": (
+                                            f"You have used {tool_rounds} of "
+                                            f"{self._max_tool_rounds} tool rounds without "
+                                            "writing any file. Stop investigating and make "
+                                            "the required edits now, then run the tests once "
+                                            "and return the JSON result."
                                         ),
                                     }
                                 )
-                                continue
-                            try:
-                                result = await self._tools.execute(
-                                    agent_id=agent.agent_id,
-                                    tool_name=call.name,
-                                    arguments=call.arguments,
-                                    context=context,
-                                    allowed_names=agent.tools,
-                                )
-                                content = result.content
-                                if call.name in {"write_file", "write_test_file"} and not (
-                                    result.is_error
-                                ):
-                                    wrote_files = True
-                            except ToolCancelled as exc:
-                                raise AgentRuntimeError(
-                                    exc.message,
-                                    code=exc.code,
-                                    retryable=False,
-                                    attempts=attempt,
-                                ) from exc
-                            except ToolFatalError as exc:
-                                raise AgentRuntimeError(
-                                    exc.message,
-                                    code=exc.code,
-                                    retryable=False,
-                                    attempts=attempt,
-                                ) from exc
-                            except ToolError as exc:
-                                content = json.dumps(
-                                    {"error": exc.code, "message": exc.message},
-                                    sort_keys=True,
-                                )
-                            messages.append(
-                                {
-                                    "role": "tool",
-                                    "tool_call_id": call_id,
-                                    "content": content,
-                                }
-                            )
-                        if (
-                            not nudged
-                            and not wrote_files
-                            and tool_rounds >= max(4, self._max_tool_rounds // 2)
-                        ):
-                            nudged = True
-                            messages.append(
-                                {
-                                    "role": "user",
-                                    "content": (
-                                        f"You have used {tool_rounds} of "
-                                        f"{self._max_tool_rounds} tool rounds without "
-                                        "writing any file. Stop investigating and make "
-                                        "the required edits now, then run the tests once "
-                                        "and return the JSON result."
+                            continue
+
+                        envelope = parse_agent_envelope(
+                            response.content, expected_agent_id=agent.agent_id
+                        )
+                        record = AgentRunRecord(
+                            run_id=self._new_run_id(),
+                            execution_id=context.execution_id,
+                            owner_key=context.owner_key,
+                            agent_id=agent.agent_id,
+                            status="completed",
+                            started_at=started,
+                            finished_at=self._now(),
+                            attempts=attempts,
+                            envelope=envelope.model_dump(mode="json"),
+                            usage=dict(usage),
+                            model=model or agent.model,
+                        )
+                        self._store.save(record)
+                        logger.info(
+                            "agent_run_finished",
+                            extra={
+                                "context": {
+                                    "execution_id": record.execution_id,
+                                    "agent_id": record.agent_id,
+                                    "run_id": record.run_id,
+                                    "status": "completed",
+                                    "attempts": record.attempts,
+                                    "model": record.model,
+                                    "duration_ms": max(
+                                        0,
+                                        int(
+                                            (record.finished_at - record.started_at).total_seconds()
+                                            * 1000
+                                        ),
                                     ),
                                 }
-                            )
-                        continue
+                            },
+                        )
+                        return AgentRunResult(record=record, envelope=envelope)
 
-                    envelope = parse_agent_envelope(
-                        response.content, expected_agent_id=agent.agent_id
+                except AgentRuntimeError as exc:
+                    self._persist_failure(
+                        request,
+                        started,
+                        attempts,
+                        {"code": exc.code, "message": exc.message},
+                        usage,
+                        model,
                     )
-                    record = AgentRunRecord(
-                        run_id=self._new_run_id(),
-                        execution_id=context.execution_id,
-                        owner_key=context.owner_key,
-                        agent_id=agent.agent_id,
-                        status="completed",
-                        started_at=started,
-                        finished_at=self._now(),
-                        attempts=attempts,
-                        envelope=envelope.model_dump(mode="json"),
-                        usage=dict(usage),
-                        model=model or agent.model,
+                    raise
+                except AgentOutputError as exc:
+                    last_error = {"code": exc.code, "message": exc.message}
+                except LlmNotConfigured as exc:
+                    return self._fail(
+                        request,
+                        started,
+                        attempts,
+                        {"code": exc.code, "message": exc.message},
+                        retryable=False,
+                        usage=usage,
+                        model=model,
                     )
-                    self._store.save(record)
-                    return AgentRunResult(record=record, envelope=envelope)
+                except LlmAuthenticationError as exc:
+                    return self._fail(
+                        request,
+                        started,
+                        attempts,
+                        {"code": exc.code, "message": exc.message},
+                        retryable=False,
+                        usage=usage,
+                        model=model,
+                    )
+                except LlmError as exc:
+                    last_error = {"code": exc.code, "message": exc.message}
+                except Exception:
+                    logger.exception(
+                        "agent_runtime_error",
+                        extra={
+                            "context": {
+                                "execution_id": context.execution_id,
+                                "agent_id": agent.agent_id,
+                            }
+                        },
+                    )
+                    return self._fail(
+                        request,
+                        started,
+                        attempts,
+                        {
+                            "code": "agent_runtime_error",
+                            "message": "The Runtime encountered an unexpected error.",
+                        },
+                        retryable=False,
+                        usage=usage,
+                        model=model,
+                    )
 
-            except AgentRuntimeError as exc:
-                self._persist_failure(
-                    request,
-                    started,
-                    attempts,
-                    {"code": exc.code, "message": exc.message},
-                    usage,
-                    model,
-                )
-                raise
-            except AgentOutputError as exc:
-                last_error = {"code": exc.code, "message": exc.message}
-            except LlmNotConfigured as exc:
-                return self._fail(
-                    request,
-                    started,
-                    attempts,
-                    {"code": exc.code, "message": exc.message},
-                    retryable=False,
-                    usage=usage,
-                    model=model,
-                )
-            except LlmAuthenticationError as exc:
-                return self._fail(
-                    request,
-                    started,
-                    attempts,
-                    {"code": exc.code, "message": exc.message},
-                    retryable=False,
-                    usage=usage,
-                    model=model,
-                )
-            except LlmError as exc:
-                last_error = {"code": exc.code, "message": exc.message}
-            except Exception:
-                logger.exception(
-                    "agent_runtime_error",
-                    extra={
-                        "context": {
-                            "execution_id": context.execution_id,
-                            "agent_id": agent.agent_id,
-                        }
-                    },
-                )
-                return self._fail(
-                    request,
-                    started,
-                    attempts,
-                    {
-                        "code": "agent_runtime_error",
-                        "message": "The Runtime encountered an unexpected error.",
-                    },
-                    retryable=False,
-                    usage=usage,
-                    model=model,
-                )
+                if attempt < request.max_attempts:
+                    await self._sleep(request.retry_delays[attempt - 1])
 
-            if attempt < request.max_attempts:
-                await self._sleep(request.retry_delays[attempt - 1])
+        except asyncio.CancelledError:
+            self._persist_failure(
+                request,
+                started,
+                attempts,
+                {"code": "cancelled", "message": "The Execution was cancelled."},
+                usage,
+                model,
+            )
+            raise
 
         error = last_error or {
             "code": "agent_retry_exhausted",
@@ -429,6 +488,24 @@ class AgentRuntime:
             error={"code": error.get("code"), "message": error.get("message")},
             usage=dict(usage),
             model=model or request.agent.model,
+        )
+        logger.info(
+            "agent_run_finished",
+            extra={
+                "context": {
+                    "execution_id": record.execution_id,
+                    "agent_id": record.agent_id,
+                    "run_id": record.run_id,
+                    "status": "failed",
+                    "attempts": record.attempts,
+                    "model": record.model,
+                    "duration_ms": max(
+                        0,
+                        int((record.finished_at - record.started_at).total_seconds() * 1000),
+                    ),
+                    "error_code": error.get("code"),
+                }
+            },
         )
         try:
             self._store.save(record)

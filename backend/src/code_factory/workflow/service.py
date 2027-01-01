@@ -8,6 +8,7 @@ push, and never change requirements or the plan.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import uuid
@@ -200,6 +201,54 @@ class AgentWorkflowService:
     def get(self, *, user_key: str, execution_id: str) -> WorkflowRecord | None:
         return self._store.get(user_key=user_key, execution_id=execution_id)
 
+    def finalize_incomplete(
+        self,
+        *,
+        user_key: str,
+        execution_id: str,
+        status: str,
+        code: str,
+        message: str,
+    ) -> bool:
+        """Finalize a workflow record left ``running`` by a crash or hard stop.
+
+        The Execution record is authoritative: when it is already terminal (or
+        is being marked Interrupted during recovery) a lingering ``running``
+        workflow record must not stay in progress forever.
+        """
+        record = self._store.get(user_key=user_key, execution_id=execution_id)
+        if record is None or record.status != "running":
+            return False
+        finished_at = self._now()
+        record.status = status
+        record.finished_at = finished_at
+        record.error = {"code": code, "message": message}
+        for stage in record.stages:
+            if stage.status == "running":
+                stage.status = "failed"
+                stage.errors = list(stage.errors) + [code]
+                if not stage.summary:
+                    stage.summary = self._redactor.redact_text(message[:2000])
+        try:
+            self._store.save(record)
+        except WorkflowStoreError:
+            logger.exception(
+                "workflow_result_persist_failed",
+                extra={"context": {"execution_id": execution_id}},
+            )
+            return False
+        logger.info(
+            "workflow_finalized_incomplete",
+            extra={
+                "context": {
+                    "execution_id": execution_id,
+                    "status": status,
+                    "error_code": code,
+                }
+            },
+        )
+        return True
+
     async def run(
         self,
         context: WorkflowContext,
@@ -213,9 +262,31 @@ class AgentWorkflowService:
         state = _RunState(plan_record=plan, workflow_id=workflow_id, started_at=started_at)
         status = "completed"
         error: dict[str, Any] | None = None
+        logger.info(
+            "workflow_started",
+            extra={
+                "context": {
+                    "execution_id": context.execution_id,
+                    "workflow_id": workflow_id,
+                    "plan_id": plan.plan_id,
+                    "plan_revision": plan.revision,
+                    "agents": len(plan.plan.get("agents", []))
+                    if isinstance(plan.plan, dict)
+                    else 0,
+                }
+            },
+        )
         self._persist_progress(context, state)
+        cancellation: asyncio.CancelledError | None = None
         try:
             await self._execute(context, state, request_revision)
+        except asyncio.CancelledError as exc:
+            # A hard cancellation (for example an MCP client stopping the tool
+            # call) must still finalize the durable workflow record instead of
+            # leaving it ``running`` forever.
+            cancellation = exc
+            status = "cancelled"
+            error = {"code": "cancelled", "message": "The Execution was cancelled."}
         except WorkflowCancelled:
             status = "cancelled"
             error = {"code": "cancelled", "message": "The Execution was cancelled."}
@@ -277,6 +348,27 @@ class AgentWorkflowService:
                     error=error,
                 )
 
+        logger.info(
+            "workflow_finished",
+            extra={
+                "context": {
+                    "execution_id": context.execution_id,
+                    "workflow_id": workflow_id,
+                    "status": status,
+                    "stages": len(state.stages),
+                    "review_rounds": state.review_rounds,
+                    "duration_ms": max(
+                        0,
+                        int((record.finished_at - started_at).total_seconds() * 1000)
+                        if record.finished_at is not None
+                        else 0,
+                    ),
+                    "error_code": (error or {}).get("code"),
+                }
+            },
+        )
+        if cancellation is not None:
+            raise cancellation
         return WorkflowResult(
             status=status,
             workflow_id=workflow_id,
@@ -515,6 +607,19 @@ class AgentWorkflowService:
     ) -> WorkflowStage:
         plan_record = state.plan_record
         state.active_stage = self._active_stage(plan_agent, plan_record, review_round)
+        started_at = self._now()
+        logger.info(
+            "workflow_stage_started",
+            extra={
+                "context": {
+                    "execution_id": context.execution_id,
+                    "agent_id": str(plan_agent.get("agent_id", "")),
+                    "order": plan_agent.get("order"),
+                    "review_round": review_round,
+                    "plan_revision": plan_record.revision,
+                }
+            },
+        )
         self._persist_progress(context, state)
         stage = await self._run_stage_once(
             context,
@@ -551,6 +656,23 @@ class AgentWorkflowService:
         state.active_stage = None
         state.stages.append(stage)
         self._persist_progress(context, state)
+        logger.info(
+            "workflow_stage_completed",
+            extra={
+                "context": {
+                    "execution_id": context.execution_id,
+                    "agent_id": stage.agent_id,
+                    "order": stage.order,
+                    "run_id": stage.run_id,
+                    "status": stage.status,
+                    "review_verdict": stage.review_verdict,
+                    "tests_passed": stage.tests_passed,
+                    "review_round": review_round,
+                    "duration_ms": max(0, int((self._now() - started_at).total_seconds() * 1000)),
+                    "errors": list(stage.errors[:5]),
+                }
+            },
+        )
         return stage
 
     async def _run_stage_once(
@@ -608,7 +730,7 @@ class AgentWorkflowService:
         try:
             result = await self._runtime.run(request)
         except AgentRuntimeError as exc:
-            if exc.code == "cancelled":
+            if exc.code in {"cancelled", "tool_cancelled"}:
                 raise WorkflowCancelled() from exc
             return self._failed_stage(plan_agent, plan_record, exc.code, exc.message)
 

@@ -573,3 +573,123 @@ def test_shutdown_releases_lock_and_restart_marks_interrupted(tmp_path: Path) ->
 
     harness.manager.recover()
     assert harness.store.get(record.execution_id).status is ExecutionStatus.INTERRUPTED
+
+
+def _stale_workflow_record(execution_id, *, running_stage: bool = True):
+    from datetime import UTC, datetime
+
+    from code_factory.workflow.store import WorkflowRecord, WorkflowStageRecord
+
+    started = datetime(2026, 1, 1, tzinfo=UTC)
+    stages = [
+        WorkflowStageRecord(
+            agent_id="ANALYST_AGENT",
+            order=1,
+            run_id="run-1",
+            status="completed",
+            summary="Done.",
+            report_markdown="## Report",
+            structured_result={},
+            plan_revision=1,
+        )
+    ]
+    if running_stage:
+        stages.append(
+            WorkflowStageRecord(
+                agent_id="DEVELOPER_AGENT",
+                order=2,
+                run_id=None,
+                status="running",
+                summary="",
+                report_markdown="",
+                structured_result={},
+                plan_revision=1,
+            )
+        )
+    return WorkflowRecord(
+        workflow_id=uuid.uuid4().hex,
+        execution_id=execution_id,
+        owner_key="alice",
+        plan_id="plan-1",
+        plan_revision=1,
+        status="running",
+        started_at=started,
+        finished_at=None,
+        review_rounds=0,
+        stages=stages,
+    )
+
+
+def test_recovery_finalizes_workflow_records_left_running(tmp_path: Path) -> None:
+    from code_factory.storage.filesystem import JsonFileStorage
+    from code_factory.workflow.store import JsonWorkflowStore
+    from tests.test_workflow_service import RoleHandler, build_workflow
+
+    workflow_service, context, *_rest = build_workflow(tmp_path, handler=RoleHandler())
+    harness = build_execution_harness(tmp_path, agent_workflow=workflow_service)
+    workflow_store = JsonWorkflowStore(JsonFileStorage(tmp_path / "storage"))
+
+    interrupted_record = make_execution_record(execution_id=context.execution_id)
+    harness.store.create(interrupted_record)
+    workflow_store.save(_stale_workflow_record(context.execution_id))
+
+    cancelled_id = str(uuid.uuid4())
+    cancelled_record = make_execution_record(
+        execution_id=cancelled_id, status=ExecutionStatus.CANCELLED
+    )
+    cancelled_record.error = {"code": "cancelled", "message": "Cancelled by the user."}
+    harness.store.create(cancelled_record)
+    workflow_store.save(_stale_workflow_record(cancelled_id))
+
+    harness.manager.recover()
+
+    assert harness.store.get(context.execution_id).status is ExecutionStatus.INTERRUPTED
+    interrupted_workflow = workflow_store.get(user_key="alice", execution_id=context.execution_id)
+    assert interrupted_workflow is not None
+    assert interrupted_workflow.status == "failed"
+    assert interrupted_workflow.finished_at is not None
+    assert interrupted_workflow.error is not None
+    assert interrupted_workflow.error["code"] == "execution_interrupted"
+    assert interrupted_workflow.stages[1].status == "failed"
+    assert "execution_interrupted" in interrupted_workflow.stages[1].errors
+
+    cancelled_workflow = workflow_store.get(user_key="alice", execution_id=cancelled_id)
+    assert cancelled_workflow is not None
+    assert cancelled_workflow.status == "cancelled"
+    assert cancelled_workflow.finished_at is not None
+    assert cancelled_workflow.error is not None
+    assert cancelled_workflow.error["code"] == "cancelled"
+
+
+def test_worker_unavailable_recovers_when_lock_is_released(tmp_path: Path) -> None:
+    harness = build_execution_harness(tmp_path)
+    running = make_execution_record()
+    harness.store.create(running)
+    blocker = WorkerLock(harness.worker.lock_path)
+    assert blocker.try_acquire() is True
+    try:
+        harness.manager.recover()
+        assert harness.manager.worker_available is False
+        assert harness.manager.worker_view("alice") == {"status": "unavailable"}
+    finally:
+        blocker.release()
+
+    harness.manager._worker_retry_after = 0.0
+    assert harness.manager.worker_view("alice") == {"status": "idle"}
+    assert harness.manager.worker_available is True
+    assert harness.store.get(running.execution_id).status is ExecutionStatus.INTERRUPTED
+
+
+@pytest.mark.parametrize("phase", ["git_published", "publishing_jira"])
+def test_cancel_is_rejected_during_publication_window(tmp_path: Path, phase: str) -> None:
+    harness = build_execution_harness(tmp_path)
+    record = launch_execution(harness)
+    record.phase = phase
+    harness.store.save(record)
+
+    with pytest.raises(ExecutionServiceError) as error:
+        harness.manager.cancel("alice", record.execution_id)
+    assert error.value.code == "cancellation_unavailable"
+    record.phase = "ticket_execution_ready"
+    harness.store.save(record)
+    harness.manager.cancel("alice", record.execution_id)

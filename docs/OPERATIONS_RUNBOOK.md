@@ -71,6 +71,50 @@ Important defaults:
   the Jira statuses that reject a new launch. Launches are blocked when the
   ticket status cannot be read at all.
 
+### Logging and correlation
+
+- Logs are single-line JSON written to **stderr** and, by default, to
+  `<storage_root>/logs/code-factory.log` with size-based rotation
+  (`CODE_FACTORY_LOG_FILE_MAX_BYTES`, default 10 MB;
+  `CODE_FACTORY_LOG_FILE_BACKUP_COUNT`, default 5). Set
+  `CODE_FACTORY_LOG_FILE` for a different path or
+  `CODE_FACTORY_LOG_FILE_ENABLED=false` to keep stderr only.
+  `CODE_FACTORY_LOG_LEVEL` defaults to `INFO`.
+- Uvicorn's own `uvicorn`/`uvicorn.access`/`uvicorn.error` loggers are routed
+  through the same JSON handler, so access logs and `/mcp` requests share the
+  format and redaction.
+- Every record has `timestamp`, `level`, `logger`, `message`, optional
+  `request_id`, `context`, and `exception`. Secret values and sensitive keys
+  (`password`, `secret`, `token`, `authorization`, `api_key`, ...) are replaced
+  with `***REDACTED***`; tool arguments, prompts, reports, and configuration
+  values are never logged.
+- The HTTP middleware accepts an incoming `X-Request-ID` matching
+  `[A-Za-z0-9._-]{8,64}`, otherwise generates a 32-hex id, echoes it in the
+  response, and attaches it to every log line emitted while handling the
+  request (including `tool_executed` lines from the agent workflow). MCP STDIO
+  has no HTTP request, so each `create_from_ticket` invocation binds its own
+  `request_id`. Use `request_id` or `execution_id` to follow one ticket through
+  the log file.
+- The log file is an operational artifact, not a source of truth; History and
+  the persisted Execution/Workflow records remain authoritative and survive log
+  rotation.
+
+Representative events:
+
+| Area | Events |
+|---|---|
+| HTTP | `http_request_completed` |
+| MCP transport | `mcp_stdio_started`, `mcp_stdio_stopped`, `mcp_http_enabled`, `mcp_http_disabled`, `mcp_oauth_*` |
+| MCP tool | `mcp_tool_invocation_started`, `mcp_tool_phase_changed` (execution phase and, inside `agent_workflow`, the active agent `stage`), `mcp_tool_invocation_completed`, `mcp_tool_invocation_failed`, `mcp_tool_idempotent_replay`, `mcp_tool_validation_rejected`, `mcp_tool_rejected`, `mcp_tool_cancelled`, `mcp_tool_timeout`, `mcp_tool_unexpected_error`, `mcp_tool_cancellation_failed`, `mcp_tool_arguments_rejected`, `mcp_tool_authentication_failed` |
+| Execution | `execution_launch_accepted`, `execution_launch_rejected`, `execution_phase_changed`, `execution_finished`, `git_publication_finished`, `jira_publication_finished` |
+| Planner | `planner_attempt_rejected`, `planner_succeeded` |
+| Workflow | `workflow_started`, `workflow_stage_started`, `workflow_stage_completed`, `workflow_finished`, `workflow_finalized_incomplete` |
+| Agent Runtime / tools | `agent_run_started`, `agent_run_finished`, `tool_executed` |
+
+`execution_finished`, `workflow_stage_completed`, `agent_run_finished`, and the
+MCP tool events include `duration_ms`; failures include a safe `error_code` or
+`errors` list.
+
 ## 3. Install and start
 
 Backend (development):
@@ -139,6 +183,7 @@ var/storage/
   publications/git|jira/       Separate publication records
   sessions/ integrations/      Sessions and encrypted OAuth tokens
   locks/worker.lock            Global Worker lock
+  logs/code-factory.log        Rotating JSON log file (operational, not state)
 
 var/workspaces/<owner-hash>/<execution-id>/repo/
                                One ordinary Git clone per Execution
@@ -219,7 +264,28 @@ record is created.
 
 **Cancellation** stops further agent actions, terminates registered child
 processes, marks the Execution `Cancelled`, and leaves local uncommitted changes
-in the Workspace. It never rolls back a published commit.
+in the Workspace. It never rolls back a published commit. Cancellation is
+refused with `cancellation_unavailable` while publication is in progress
+(`publishing_git`, `git_published`, `publishing_jira`); an MCP cancellation in
+that window is ignored rather than interrupting the push or the Jira update.
+An in-flight configuration wait is finalized as `cancelled`, and the workflow
+and active agent-run records are written as `cancelled` even when the task is
+hard-stopped (for example an MCP client stopping the tool call). A pending LLM
+HTTP call during planning or an agent run is abandoned promptly when
+cancellation is requested instead of waiting for its timeout.
+
+Durable JSON writes retry transient `OSError`s (for example Windows sharing
+violations) a bounded number of times before reporting a storage error, so a
+temporary filesystem hiccup does not lose a state transition.
+
+**Recovery** marks `Running` Executions `Interrupted` on startup and closes any
+workflow record still marked `running` (`workflow_finalized_incomplete`), using
+`execution_interrupted`, `cancelled`, or the Execution's failure code. If the
+Worker lock is held by another process (for example an MCP STDIO server sharing
+the storage root) when the server starts, recovery is retried lazily — at most
+once every 5 seconds — when the Worker state or a launch is checked, so the
+server does not stay `worker_unavailable` after the other process releases the
+lock.
 
 **Publication** is Runtime-owned:
 

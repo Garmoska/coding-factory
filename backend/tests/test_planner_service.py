@@ -521,3 +521,29 @@ def test_plan_store_redacts_content_and_preserves_numeric_usage(
     assert loaded.usage == {"total_tokens": 7, "prompt_tokens": 3}
     assert "super-secret" not in json.dumps(loaded.plan)
     assert "***REDACTED***" in json.dumps(loaded.plan)
+
+
+async def test_planner_cancellation_interrupts_an_in_flight_llm_call(tmp_path: Path) -> None:
+    import asyncio
+
+    started = asyncio.Event()
+
+    async def handler(messages, tools, tool_choice, call_number):
+        started.set()
+        await asyncio.Event().wait()
+
+    registry = make_registry(tmp_path)
+    context = make_context(tmp_path)
+    service, _store, _provider, _sleeps = make_service(
+        tmp_path,
+        registry,
+        handler,  # type: ignore[arg-type]
+    )
+    task = asyncio.create_task(service.create_plan(context))
+    await asyncio.wait_for(started.wait(), timeout=2)
+    assert context.cancellation is not None
+    context.cancellation.request_cancel()
+    with pytest.raises(PlanningError) as error:
+        await asyncio.wait_for(task, timeout=2)
+    assert error.value.cancelled is True
+    assert error.value.code == "execution_cancelled"

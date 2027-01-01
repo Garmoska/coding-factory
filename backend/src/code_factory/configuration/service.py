@@ -292,6 +292,17 @@ class ConfigurationService:
                     raise waiter.error
                 if waiter.result is not None:
                     return waiter.result
+        except asyncio.CancelledError:
+            # A hard cancellation (tool timeout, task cancellation) must not
+            # leave the durable request pending with no waiter.
+            self._finish_request(
+                request,
+                waiter,
+                status=RequestStatus.CANCELLED,
+                code="cancelled",
+                message="The configuration wait was cancelled.",
+            )
+            raise
         finally:
             with self._lock:
                 self._waiters.pop(request.request_id, None)

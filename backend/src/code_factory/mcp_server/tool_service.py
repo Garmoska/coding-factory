@@ -10,11 +10,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
 from ..core.config import Settings
+from ..core.logging import request_context
 from ..execution.launch_service import ExecutionLaunchService
 from ..execution.models import ExecutionRecord, ExecutionStatus
 from ..execution.service import ExecutionManager, ExecutionServiceError
@@ -150,15 +152,53 @@ class McpTicketService:
         timeout_seconds: float | None = None,
     ) -> McpExecutionResult:
         """Validate input and launch (or replay) one Ticket Execution."""
+        with request_context():
+            return await self._create_from_ticket(
+                principal=principal,
+                ticket=ticket,
+                repository=repository,
+                progress=progress,
+                timeout_seconds=timeout_seconds,
+            )
+
+    async def _create_from_ticket(
+        self,
+        *,
+        principal: UserIdentity,
+        ticket: Any,
+        repository: Any,
+        progress: ProgressCallback | None = None,
+        timeout_seconds: float | None = None,
+    ) -> McpExecutionResult:
+        started = time.monotonic()
         repo_text = repository if isinstance(repository, str) else str(repository)
         ticket_text = ticket if isinstance(ticket, str) else str(ticket)
         try:
             ticket_key = parse_ticket(ticket)
         except ValueError as exc:
+            logger.info(
+                "mcp_tool_validation_rejected",
+                extra={
+                    "context": {
+                        "code": "invalid_ticket",
+                        "duration_ms": int((time.monotonic() - started) * 1000),
+                    }
+                },
+            )
             return self._rejected(ticket_text, repo_text, "invalid_ticket", str(exc))
         try:
             parsed_repo = parse_repository(repository)
         except ValueError as exc:
+            logger.info(
+                "mcp_tool_validation_rejected",
+                extra={
+                    "context": {
+                        "code": "invalid_repository",
+                        "ticket": ticket_key,
+                        "duration_ms": int((time.monotonic() - started) * 1000),
+                    }
+                },
+            )
             return self._rejected(ticket_key, repo_text, "invalid_repository", str(exc))
 
         full_repo = parsed_repo.full_name
@@ -175,6 +215,7 @@ class McpTicketService:
                             "user_key": principal.user_key,
                             "ticket": ticket_key,
                             "execution_id": existing.execution_id,
+                            "duration_ms": int((time.monotonic() - started) * 1000),
                         }
                     },
                 )
@@ -209,7 +250,11 @@ class McpTicketService:
                     repository_name=parsed_repo.name,
                 )
             )
-            state: dict[str, Any] = {"last_phase": None, "messages": []}
+            state: dict[str, Any] = {
+                "last_phase": None,
+                "progress_key": None,
+                "messages": [],
+            }
             try:
                 record = await self._await_launch(
                     launch_task,
@@ -223,31 +268,88 @@ class McpTicketService:
             except TimeoutError:
                 active = self._active_record(principal.user_key, ticket_key, full_repo)
                 await self._cancel_launch(launch_task, principal, ticket_key, full_repo)
+                current = (
+                    self._lookup_record(principal.user_key, active.execution_id)
+                    if active is not None
+                    else None
+                )
                 logger.warning(
                     "mcp_tool_timeout",
                     extra={
                         "context": {
                             "user_key": principal.user_key,
                             "ticket": ticket_key,
-                            "execution_id": active.execution_id if active else None,
+                            "execution_id": (
+                                current.execution_id
+                                if current is not None
+                                else (active.execution_id if active else None)
+                            ),
+                            "status": current.status.value if current is not None else "TimedOut",
+                            "duration_ms": int((time.monotonic() - started) * 1000),
                         }
                     },
                 )
-                return self._timeout_result(ticket_key, full_repo, active)
+                return self._timeout_result(
+                    ticket_key,
+                    full_repo,
+                    current or active,
+                    messages=list(state["messages"]),
+                )
             except asyncio.CancelledError:
-                await self._cancel_launch(launch_task, principal, ticket_key, full_repo)
+                active = self._active_record(principal.user_key, ticket_key, full_repo)
+                # Run the cancellation cleanup as its own task so a cancelled
+                # request scope cannot interrupt it midway.
+                cleanup = asyncio.create_task(
+                    self._cancel_launch(launch_task, principal, ticket_key, full_repo)
+                )
+                cleanup.add_done_callback(self._consume_task_exception)
+                try:
+                    await asyncio.shield(cleanup)
+                except asyncio.CancelledError:
+                    pass
+                except Exception:  # noqa: BLE001 - cancellation is best effort
+                    pass
+                logger.info(
+                    "mcp_tool_cancelled",
+                    extra={
+                        "context": {
+                            "user_key": principal.user_key,
+                            "ticket": ticket_key,
+                            "execution_id": active.execution_id if active else None,
+                            "duration_ms": int((time.monotonic() - started) * 1000),
+                        }
+                    },
+                )
                 raise
             except ExecutionServiceError as exc:
+                record = self._record_for_error(exc, principal.user_key, ticket_key, full_repo)
                 logger.info(
-                    "mcp_tool_rejected",
+                    "mcp_tool_invocation_failed" if record is not None else "mcp_tool_rejected",
                     extra={
                         "context": {
                             "user_key": principal.user_key,
                             "ticket": ticket_key,
                             "code": exc.code,
+                            "execution_id": record.execution_id if record is not None else None,
+                            "status": record.status.value if record is not None else "Rejected",
+                            "duration_ms": int((time.monotonic() - started) * 1000),
                         }
                     },
                 )
+                if record is not None:
+                    result = self._result_from_record(
+                        record,
+                        ticket=ticket_key,
+                        repository=full_repo,
+                        messages=list(state["messages"]),
+                    )
+                    if result.error is None:
+                        result.error = McpErrorDetail(
+                            code=exc.code,
+                            message=exc.message,
+                            details=exc.details,
+                        )
+                    return result
                 return self._rejected(
                     ticket_key,
                     full_repo,
@@ -264,6 +366,7 @@ class McpTicketService:
                             "user_key": principal.user_key,
                             "ticket": ticket_key,
                             "exception_type": type(exc).__name__,
+                            "duration_ms": int((time.monotonic() - started) * 1000),
                         }
                     },
                 )
@@ -283,6 +386,8 @@ class McpTicketService:
                         "ticket": ticket_key,
                         "execution_id": record.execution_id,
                         "status": record.status.value,
+                        "phase": record.phase,
+                        "duration_ms": int((time.monotonic() - started) * 1000),
                     }
                 },
             )
@@ -329,13 +434,155 @@ class McpTicketService:
         progress: ProgressCallback | None,
         state: dict[str, Any],
     ) -> None:
-        active = self._active_record(principal.user_key, ticket, repository)
+        active: ExecutionRecord | None = None
+        cached_id = state.get("execution_id")
+        if isinstance(cached_id, str) and cached_id:
+            # Once the Execution is known, read only that record instead of
+            # listing every Execution on each poll.
+            cached = self._lookup_record(principal.user_key, cached_id)
+            if cached is not None and cached.status is ExecutionStatus.RUNNING:
+                active = cached
+        if active is None:
+            active = self._active_record(principal.user_key, ticket, repository)
+            if active is not None:
+                state["execution_id"] = active.execution_id
         phase = active.phase if active is not None else None
-        if phase is None or phase == state["last_phase"]:
+        if phase is None:
             return
-        state["last_phase"] = phase
         percent, message = _PHASE_PROGRESS.get(phase, (50, f"Execution phase: {phase}"))
+        stage_info: dict[str, Any] | None = None
+        if phase == "agent_workflow" and active is not None:
+            stage_info, completed = self._workflow_progress(principal.user_key, active.execution_id)
+            if stage_info is not None:
+                percent = 65 + min(14, completed * 2)
+                message = f"Engineering workflow: {stage_info['agent_id']} is running"
+                if stage_info.get("review_round"):
+                    message += f" (review round {stage_info['review_round']})"
+            elif state["last_phase"] == "agent_workflow":
+                # Between stages the active pseudo-stage briefly disappears;
+                # keep the last stage message instead of toggling.
+                return
+        progress_key = (
+            phase,
+            None
+            if stage_info is None
+            else (
+                stage_info.get("agent_id"),
+                stage_info.get("order"),
+                stage_info.get("review_round"),
+            ),
+        )
+        if progress_key == state["progress_key"]:
+            return
+        state["progress_key"] = progress_key
+        state["last_phase"] = phase
+        context: dict[str, Any] = {
+            "execution_id": active.execution_id if active is not None else None,
+            "phase": phase,
+            "percent": percent,
+            "message": message,
+        }
+        if stage_info is not None:
+            context["agent_id"] = stage_info.get("agent_id")
+            context["order"] = stage_info.get("order")
+            context["review_round"] = stage_info.get("review_round")
+        logger.info("mcp_tool_phase_changed", extra={"context": context})
         await self._report(progress, percent, message, state)
+
+    def _workflow_progress(
+        self, user_key: str, execution_id: str
+    ) -> tuple[dict[str, Any] | None, int]:
+        """Return the running workflow stage and completed-stage count, if known."""
+        reader = getattr(self._executions, "workflow_for_user", None)
+        if not callable(reader):
+            return None, 0
+        try:
+            workflow = reader(user_key, execution_id)
+        except Exception:  # noqa: BLE001 - progress is advisory
+            return None, 0
+        active_stage: dict[str, Any] | None = None
+        completed = 0
+        for stage in getattr(workflow, "stages", ()) or ():
+            if getattr(stage, "status", None) == "running":
+                active_stage = {
+                    "agent_id": str(getattr(stage, "agent_id", "")),
+                    "order": getattr(stage, "order", None),
+                    "review_round": getattr(stage, "review_round", None),
+                }
+            else:
+                completed += 1
+        return active_stage, completed
+
+    def _record_for_error(
+        self,
+        error: ExecutionServiceError,
+        user_key: str,
+        ticket: str,
+        repository: str,
+    ) -> ExecutionRecord | None:
+        """Find the durable Execution record behind a launch-path failure."""
+        execution_id: str | None = None
+        details = error.details
+        if isinstance(details, dict):
+            candidate = details.get("execution_id")
+            if isinstance(candidate, str) and candidate:
+                execution_id = candidate
+        if execution_id is not None:
+            record = self._lookup_record(user_key, execution_id)
+            if record is not None:
+                return record
+        return self._active_record(user_key, ticket, repository)
+
+    def _lookup_record(self, user_key: str, execution_id: str) -> ExecutionRecord | None:
+        getter = getattr(self._executions, "get_for_user", None)
+        if callable(getter):
+            try:
+                return getter(user_key, execution_id)
+            except ExecutionServiceError:
+                # The real ExecutionManager reports a missing/foreign record
+                # this way; no need to scan every Execution.
+                return None
+            except Exception:  # noqa: BLE001 - fall through to the list view
+                pass
+        try:
+            for record in self._executions.list_for_user(user_key):
+                if record.execution_id == execution_id:
+                    return record
+        except Exception:  # noqa: BLE001 - best effort lookup
+            return None
+        return None
+
+    def _request_execution_cancel(self, user_key: str, execution_id: str) -> str:
+        """Request cancellation; return ``cancelled``, ``refused`` or ``failed``."""
+        try:
+            self._executions.cancel(user_key, execution_id)
+        except ExecutionServiceError as exc:
+            if exc.code in {"cancellation_unavailable", "invalid_transition"}:
+                # Git publication in progress, or the record already reached a
+                # terminal state. Hard-cancelling the launch task here would
+                # abandon an in-flight publication and lose its status.
+                return "refused"
+            logger.warning(
+                "mcp_tool_cancellation_failed",
+                extra={"context": {"execution_id": execution_id, "code": exc.code}},
+            )
+            return "failed"
+        except Exception:  # noqa: BLE001 - cancellation is best effort
+            logger.warning(
+                "mcp_tool_cancellation_failed",
+                extra={"context": {"execution_id": execution_id}},
+            )
+            return "failed"
+        return "cancelled"
+
+    @staticmethod
+    def _consume_task_exception(task: asyncio.Task[Any]) -> None:
+        if task.cancelled():
+            return
+        try:
+            task.exception()
+        except Exception:  # noqa: BLE001 - best-effort observation
+            pass
 
     async def _cancel_launch(
         self,
@@ -343,11 +590,36 @@ class McpTicketService:
         principal: UserIdentity,
         ticket: str,
         repository: str,
+        *,
+        grace_seconds: float = 2.0,
     ) -> None:
+        cancelled_ids: set[str] = set()
+        refused = False
+        active = self._active_record(principal.user_key, ticket, repository)
+        if active is not None:
+            outcome = self._request_execution_cancel(principal.user_key, active.execution_id)
+            if outcome == "cancelled":
+                cancelled_ids.add(active.execution_id)
+            elif outcome == "refused":
+                refused = True
+        if refused:
+            # The Execution is in publishing_git or already terminal. Let the
+            # launch task finish its publication/unwind normally; cancelling it
+            # hard here could abandon a push and leave the record Running.
+            if launch_task.done():
+                self._consume_task_exception(launch_task)
+            return
         if not launch_task.done():
-            launch_task.cancel()
+            done: set[asyncio.Task[ExecutionRecord]] = set()
+            if cancelled_ids:
+                # Give the workflow a brief chance to observe the cancellation
+                # flag and finalize its durable records before hard-cancelling.
+                done, _ = await asyncio.wait({launch_task}, timeout=grace_seconds)
+            if not done:
+                launch_task.cancel()
+        if launch_task.done():
             try:
-                await launch_task
+                launch_task.result()
             except (asyncio.CancelledError, Exception):  # noqa: BLE001
                 pass
         # A cancelled launch task may have a worker thread still completing the
@@ -359,13 +631,13 @@ class McpTicketService:
         while True:
             active = self._active_record(principal.user_key, ticket, repository)
             if active is not None:
-                try:
-                    self._executions.cancel(principal.user_key, active.execution_id)
-                except Exception:  # noqa: BLE001 - cancellation is best effort
-                    logger.warning(
-                        "mcp_tool_cancellation_failed",
-                        extra={"context": {"execution_id": active.execution_id}},
-                    )
+                if (
+                    self._request_execution_cancel(principal.user_key, active.execution_id)
+                    == "cancelled"
+                ):
+                    cancelled_ids.add(active.execution_id)
+                return
+            if cancelled_ids:
                 return
             if loop.time() >= deadline:
                 return
@@ -409,7 +681,11 @@ class McpTicketService:
 
     @staticmethod
     def _timeout_result(
-        ticket: str, repository: str, active: ExecutionRecord | None
+        ticket: str,
+        repository: str,
+        active: ExecutionRecord | None,
+        *,
+        messages: list[str] | None = None,
     ) -> McpExecutionResult:
         message = "The MCP tool timed out waiting for the Execution; cancellation was requested."
         return McpExecutionResult(
@@ -421,6 +697,7 @@ class McpTicketService:
             phase=active.phase if active else None,
             summary=message,
             error=McpErrorDetail(code="mcp_tool_timeout", message=message),
+            progress_messages=list(messages or []),
         )
 
     @staticmethod

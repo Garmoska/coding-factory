@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from datetime import timedelta
@@ -25,7 +26,13 @@ from .api.routes.test_page import router as test_page_router
 from .configuration.service import ConfigurationService
 from .configuration.store import JsonConfigurationStore
 from .core.config import Settings, load_settings
-from .core.logging import configure_logging
+from .core.logging import (
+    configure_logging,
+    new_request_id,
+    normalize_request_id,
+    reset_request_id,
+    set_request_id,
+)
 from .execution.history import JsonExecutionHistory
 from .execution.launch_service import ExecutionLaunchService
 from .execution.models import utc_now
@@ -94,6 +101,7 @@ def create_app(
     publication: PublicationService | None | object = _UNSET,
     jira_issue_status: Callable[[str, str], Awaitable[str | None]] | None = None,
     jira_issue_details: (Callable[[str, str], Awaitable[JiraIssueDetails]] | None) = None,
+    serve_mcp_http: bool = True,
 ) -> FastAPI:
     """Build the application; kept as a factory to avoid import-time side effects.
 
@@ -439,12 +447,16 @@ def create_app(
     app.state.publications = publication_store
     app.state.git_credentials = active_git_credentials
     launch_service.set_llm_readiness_getter(lambda: app.state.llm_readiness)
-    mcp_lifespan_ref["factory"] = install_mcp_http(
-        app,
-        settings=settings,
-        service=mcp_service,
-        users=users,
-    )
+    if serve_mcp_http:
+        mcp_lifespan_ref["factory"] = install_mcp_http(
+            app,
+            settings=settings,
+            service=mcp_service,
+            users=users,
+        )
+    else:
+        app.state.mcp_http_mode = "disabled"
+        logger.info("mcp_http_disabled", extra={"context": {"reason": "stdio_transport"}})
 
     app.add_middleware(
         CORSMiddleware,
@@ -456,23 +468,43 @@ def create_app(
 
     @app.middleware("http")
     async def security_headers(request, call_next):
-        response = await call_next(request)
-        headers = response.headers
-        headers.setdefault("X-Content-Type-Options", "nosniff")
-        headers.setdefault("Referrer-Policy", "no-referrer")
-        headers.setdefault("X-Frame-Options", "DENY")
-        path = request.url.path
-        if path.startswith(("/api/auth", "/api/mcp/", "/oauth/")):
-            headers.setdefault("Cache-Control", "no-store")
-            headers.setdefault("Pragma", "no-cache")
-        content_type = headers.get("content-type", "")
-        if content_type and not content_type.startswith("text/html"):
-            # API/JSON responses never need to load or frame anything.
-            headers.setdefault(
-                "Content-Security-Policy",
-                "default-src 'none'; frame-ancestors 'none'; base-uri 'none'",
+        request_id = normalize_request_id(request.headers.get("X-Request-ID")) or new_request_id()
+        token = set_request_id(request_id)
+        started = time.monotonic()
+        status_code = 500
+        try:
+            response = await call_next(request)
+            status_code = response.status_code
+            headers = response.headers
+            headers.setdefault("X-Request-ID", request_id)
+            headers.setdefault("X-Content-Type-Options", "nosniff")
+            headers.setdefault("Referrer-Policy", "no-referrer")
+            headers.setdefault("X-Frame-Options", "DENY")
+            path = request.url.path
+            if path.startswith(("/api/auth", "/api/mcp/", "/oauth/")):
+                headers.setdefault("Cache-Control", "no-store")
+                headers.setdefault("Pragma", "no-cache")
+            content_type = headers.get("content-type", "")
+            if content_type and not content_type.startswith("text/html"):
+                # API/JSON responses never need to load or frame anything.
+                headers.setdefault(
+                    "Content-Security-Policy",
+                    "default-src 'none'; frame-ancestors 'none'; base-uri 'none'",
+                )
+            return response
+        finally:
+            logger.info(
+                "http_request_completed",
+                extra={
+                    "context": {
+                        "method": request.method,
+                        "path": request.url.path,
+                        "status": status_code,
+                        "duration_ms": int((time.monotonic() - started) * 1000),
+                    }
+                },
             )
-        return response
+            reset_request_id(token)
 
     install_error_handlers(app)
     app.include_router(health_router, prefix=settings.api_prefix)

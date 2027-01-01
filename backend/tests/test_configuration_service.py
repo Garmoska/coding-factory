@@ -478,3 +478,25 @@ async def test_type_mismatch_and_non_scalar_key_are_rejected(
             fields=[ConfigField(name="nested")],
         )
     assert error.value.code == "non_scalar_config_key"
+
+
+async def test_hard_cancelled_wait_marks_request_cancelled(tmp_path: Path, workspace: Path) -> None:
+    (workspace / ".env.example").write_text("API_KEY=\n", encoding="utf-8")
+    service = build_service(workspace, tmp_path)
+    execution_id = str(uuid.uuid4())
+    task, request = await start_request(
+        service,
+        workspace,
+        target=".env",
+        template=None,
+        fields=[ConfigField(name="API_KEY", secret=True)],
+        execution_id=execution_id,
+    )
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    stored = service.requests_for_execution(owner_key="alice", execution_id=execution_id)
+    assert stored[-1].request_id == request.request_id
+    assert stored[-1].status is RequestStatus.CANCELLED
+    assert stored[-1].error is not None and stored[-1].error["code"] == "cancelled"
+    assert service.pending_request(owner_key="alice", execution_id=execution_id) is None

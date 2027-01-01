@@ -27,6 +27,13 @@ class Settings(BaseSettings):
     app_env: Literal["development", "test", "production"] = "development"
     api_prefix: str = "/api"
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
+    # Rotating JSON log file. Enabled by default at
+    # ``<storage_root>/logs/code-factory.log``; set CODE_FACTORY_LOG_FILE to a
+    # different path or CODE_FACTORY_LOG_FILE_ENABLED=false to keep stderr only.
+    log_file_enabled: bool = True
+    log_file: Path | None = None
+    log_file_max_bytes: int = 10 * 1024 * 1024
+    log_file_backup_count: int = 5
     storage_root: Path = Path("var/storage")
     cors_origins: str = "http://localhost:5173"
     secret_key: SecretStr | None = None
@@ -261,6 +268,20 @@ class Settings(BaseSettings):
             raise ValueError("mcp_public_base_url must use https:// outside localhost.")
         return candidate
 
+    @field_validator("log_file_max_bytes")
+    @classmethod
+    def _validate_log_file_max_bytes(cls, value: int) -> int:
+        if value <= 0:
+            raise ValueError("log_file_max_bytes must be positive.")
+        return value
+
+    @field_validator("log_file_backup_count")
+    @classmethod
+    def _validate_log_file_backup_count(cls, value: int) -> int:
+        if value < 0:
+            raise ValueError("log_file_backup_count must not be negative.")
+        return value
+
     @field_validator("llm_max_tokens")
     @classmethod
     def _validate_llm_max_tokens(cls, value: int) -> int:
@@ -366,6 +387,15 @@ class Settings(BaseSettings):
         if not value.startswith("/"):
             raise ValueError("llm_chat_path must start with '/'.")
         return value
+
+    @property
+    def log_file_path(self) -> Path | None:
+        """Effective JSON log file path, or ``None`` when file logging is off."""
+        if not self.log_file_enabled:
+            return None
+        if self.log_file is not None:
+            return Path(self.log_file)
+        return self.storage_root / "logs" / "code-factory.log"
 
     @property
     def cors_origin_list(self) -> list[str]:

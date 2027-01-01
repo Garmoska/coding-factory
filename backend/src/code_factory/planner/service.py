@@ -21,7 +21,11 @@ from typing import Any
 from ..agents.definition import AgentDefinition
 from ..agents.registry import AgentRegistry
 from ..agents.roles import is_supported_role
-from ..execution.cancellation import CancellationController
+from ..execution.cancellation import (
+    CancellationController,
+    WaitCancelled,
+    await_cancellable,
+)
 from ..execution.models import utc_now
 from ..integrations.llm.base import (
     LlmAuthenticationError,
@@ -354,7 +358,19 @@ class PlannerService:
                     }
                 )
             try:
-                response = await self._provider.complete(messages)
+                response = await await_cancellable(
+                    self._provider.complete(messages),
+                    context.cancellation,
+                )
+            except WaitCancelled as exc:
+                raise PlanningError(
+                    "The Execution was cancelled during planning.",
+                    code="execution_cancelled",
+                    attempts=attempt,
+                    cancelled=True,
+                    model=model,
+                    usage=usage,
+                ) from exc
             except (LlmNotConfigured, LlmAuthenticationError) as exc:
                 raise PlanningError(
                     exc.message,
@@ -443,8 +459,36 @@ class PlannerService:
                                     model=model,
                                     usage=usage,
                                 ) from exc
+                            logger.info(
+                                "planner_succeeded",
+                                extra={
+                                    "context": {
+                                        "execution_id": context.execution_id,
+                                        "revision": revision,
+                                        "attempt": attempt,
+                                        "model": model,
+                                        "agents": (
+                                            len(record.plan.get("agents", []))
+                                            if isinstance(record.plan, dict)
+                                            else 0
+                                        ),
+                                    }
+                                },
+                            )
                             return record
 
+            if last_issues:
+                logger.info(
+                    "planner_attempt_rejected",
+                    extra={
+                        "context": {
+                            "execution_id": context.execution_id,
+                            "revision": revision,
+                            "attempt": attempt,
+                            "issue_codes": [issue.code for issue in last_issues[:10]],
+                        }
+                    },
+                )
             if attempt < self._max_attempts:
                 if self._is_cancelled(context):
                     self._raise_if_cancelled(context, attempts=attempt, model=model, usage=usage)

@@ -77,3 +77,25 @@ def test_no_temporary_files_are_left(tmp_path: Path) -> None:
     store.write_json("item", {"value": 1})
 
     assert list(tmp_path.rglob("*.tmp")) == []
+
+
+def test_write_json_retries_transient_os_errors(tmp_path: Path, monkeypatch) -> None:
+    import code_factory.storage.filesystem as filesystem
+
+    store = filesystem.JsonFileStorage(tmp_path)
+    original_fsync = filesystem.os.fsync
+    calls = {"count": 0}
+
+    def flaky_fsync(descriptor):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            raise OSError("transient disk error")
+        return original_fsync(descriptor)
+
+    monkeypatch.setattr(filesystem.os, "fsync", flaky_fsync)
+
+    store.write_json("item", {"value": 7})
+
+    assert calls["count"] == 2
+    assert store.read_json("item") == {"value": 7}
+    assert not list((tmp_path).rglob("*.tmp"))

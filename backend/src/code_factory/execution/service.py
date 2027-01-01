@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
+import time
 import uuid
 from collections.abc import Awaitable, Callable, Collection, Mapping
 from dataclasses import dataclass
@@ -53,6 +54,8 @@ logger = logging.getLogger(__name__)
 # The composed task text is bounded so one long ticket cannot dominate the
 # Planner and agent contexts (their own limits are much larger).
 MAX_JIRA_TASK_TEXT_CHARS = 4000
+# Minimum interval between lazy Worker-lock recovery retries.
+WORKER_RECOVERY_RETRY_SECONDS = 5.0
 
 
 @dataclass(frozen=True)
@@ -134,6 +137,8 @@ class ExecutionManager:
         self._launch_tasks: dict[str, asyncio.Task[Any]] = {}
         self._deferred_releases: set[str] = set()
         self._worker_available = True
+        self._recovery_retry_lock = threading.Lock()
+        self._worker_retry_after = 0.0
 
     # ---- launch ---------------------------------------------------------
 
@@ -157,7 +162,7 @@ class ExecutionManager:
         Once the record exists, failures are persisted as terminal states and
         the Worker is released.
         """
-        if not self._worker_available:
+        if not self.ensure_worker_available():
             raise ExecutionServiceError(
                 "The Worker is unavailable; another server instance may hold the lock.",
                 code="worker_unavailable",
@@ -222,6 +227,17 @@ class ExecutionManager:
             self._worker.release(execution_id)
             raise
         self._append_history(record, "execution_created", at=now)
+        logger.info(
+            "execution_launch_accepted",
+            extra={
+                "context": {
+                    "execution_id": execution_id,
+                    "user_key": owner.user_key,
+                    "ticket": jira_issue_key,
+                    "repository": full_name,
+                }
+            },
+        )
 
         controller = CancellationController()
         with self._state_lock:
@@ -603,7 +619,7 @@ class ExecutionManager:
                     status_code=409,
                     details={"execution_id": execution_id},
                 )
-            current.update_phase(ExecutionPhase.AGENT_WORKFLOW.value, at=self._now())
+            self._update_phase(current, ExecutionPhase.AGENT_WORKFLOW.value, at=self._now())
             self._store.save(current)
             self._append_history(
                 current,
@@ -637,8 +653,8 @@ class ExecutionManager:
 
                 if result.status == "completed":
                     current.plan_revision = result.plan_revision
-                    current.update_phase(ExecutionPhase.COMPLETED.value, at=self._now())
-                    current.transition(ExecutionStatus.COMPLETED, at=self._now())
+                    self._update_phase(current, ExecutionPhase.COMPLETED.value, at=self._now())
+                    self._transition(current, ExecutionStatus.COMPLETED, at=self._now())
                     self._store.save(current)
                     self._append_history(
                         current,
@@ -650,7 +666,8 @@ class ExecutionManager:
                         },
                     )
                 elif result.status == "cancelled":
-                    current.transition(
+                    self._transition(
+                        current,
                         ExecutionStatus.CANCELLED,
                         at=self._now(),
                         error={
@@ -670,7 +687,8 @@ class ExecutionManager:
                         "code": "agent_workflow_failed",
                         "message": "The agent workflow failed.",
                     }
-                    current.transition(
+                    self._transition(
+                        current,
                         ExecutionStatus.FAILED,
                         at=self._now(),
                         error={
@@ -733,7 +751,7 @@ class ExecutionManager:
                     "status": "pending",
                     "branch": current.task_branch or current.source_branch,
                 }
-                current.update_phase(ExecutionPhase.PUBLISHING_GIT.value, at=self._now())
+                self._update_phase(current, ExecutionPhase.PUBLISHING_GIT.value, at=self._now())
                 self._store.save(current)
                 self._append_history(
                     current,
@@ -764,6 +782,20 @@ class ExecutionManager:
                 )
 
             git_published = git_record.status is GitPublicationStatus.PUBLISHED
+            logger.info(
+                "git_publication_finished",
+                extra={
+                    "context": {
+                        "execution_id": execution_id,
+                        "status": git_record.status.value,
+                        "branch": git_record.branch,
+                        "commit_sha": git_record.commit_sha,
+                        "remote_sha": git_record.remote_sha,
+                        "attempts": len(git_record.attempts),
+                        "error_code": (git_record.error or {}).get("code"),
+                    }
+                },
+            )
             with self._lock_for(execution_id):
                 current = self._store.get(execution_id) or current
                 current.git_publication = git_record.to_summary()
@@ -785,7 +817,8 @@ class ExecutionManager:
                         "code": "git_publication_failed",
                         "message": "Git publication failed.",
                     }
-                    current.transition(
+                    self._transition(
+                        current,
                         ExecutionStatus.FAILED,
                         at=self._now(),
                         error={
@@ -825,7 +858,7 @@ class ExecutionManager:
                 current = self._store.get(execution_id) or current
                 if current.status is not ExecutionStatus.RUNNING:
                     return current
-                current.update_phase(ExecutionPhase.GIT_PUBLISHED.value, at=self._now())
+                self._update_phase(current, ExecutionPhase.GIT_PUBLISHED.value, at=self._now())
                 self._store.save(current)
             self._update_worker_phase(execution_id, ExecutionPhase.GIT_PUBLISHED.value)
 
@@ -833,7 +866,7 @@ class ExecutionManager:
                 current = self._store.get(execution_id) or current
                 if current.status is not ExecutionStatus.RUNNING:
                     return current
-                current.update_phase(ExecutionPhase.PUBLISHING_JIRA.value, at=self._now())
+                self._update_phase(current, ExecutionPhase.PUBLISHING_JIRA.value, at=self._now())
                 self._store.save(current)
                 self._append_history(
                     current,
@@ -856,14 +889,53 @@ class ExecutionManager:
                 )
                 jira_record = None
 
+            if jira_record is None and self._publication is not None:
+                stored_jira = getattr(self._publication, "jira_record", None)
+                if callable(stored_jira):
+                    try:
+                        jira_record = stored_jira(execution_id)
+                    except Exception:  # noqa: BLE001 - status lookup is best effort
+                        logger.exception(
+                            "jira_publication_record_lookup_failed",
+                            extra={"context": {"execution_id": execution_id}},
+                        )
+                        jira_record = None
+
+            logger.info(
+                "jira_publication_finished",
+                extra={
+                    "context": {
+                        "execution_id": execution_id,
+                        "mode": "success",
+                        "status": (
+                            jira_record.status.value if jira_record is not None else "error"
+                        ),
+                        "comment_posted": (
+                            jira_record.comment_posted if jira_record is not None else None
+                        ),
+                        "transition_status": (
+                            jira_record.transition_status if jira_record is not None else None
+                        ),
+                        "transition_name": (
+                            jira_record.transition_name if jira_record is not None else None
+                        ),
+                        "attempts": (
+                            len(jira_record.attempts) if jira_record is not None else None
+                        ),
+                        "next_action": (
+                            jira_record.next_action if jira_record is not None else None
+                        ),
+                    }
+                },
+            )
             with self._lock_for(execution_id):
                 current = self._store.get(execution_id) or current
                 if jira_record is not None:
                     current.jira_publication = jira_record.to_summary()
                 if current.status is ExecutionStatus.RUNNING:
                     current.plan_revision = result.plan_revision
-                    current.update_phase(ExecutionPhase.COMPLETED.value, at=self._now())
-                    current.transition(ExecutionStatus.COMPLETED, at=self._now())
+                    self._update_phase(current, ExecutionPhase.COMPLETED.value, at=self._now())
+                    self._transition(current, ExecutionStatus.COMPLETED, at=self._now())
                     if jira_record is not None and (
                         jira_record.status is not JiraPublicationStatus.SUCCEEDED
                     ):
@@ -924,7 +996,8 @@ class ExecutionManager:
                 "error": {"code": code, "message": message},
             }
             if current.status is ExecutionStatus.RUNNING:
-                current.transition(
+                self._transition(
+                    current,
                     ExecutionStatus.FAILED,
                     at=self._now(),
                     error={"code": code, "message": message},
@@ -1010,6 +1083,20 @@ class ExecutionManager:
                 current.jira_publication = jira_record.to_summary()
                 current.last_used_at = self._now()
                 self._store.save(current)
+                logger.info(
+                    "jira_publication_finished",
+                    extra={
+                        "context": {
+                            "execution_id": execution_id,
+                            "mode": getattr(jira_record, "mode", None),
+                            "status": jira_record.status.value,
+                            "comment_posted": jira_record.comment_posted,
+                            "transition_status": jira_record.transition_status,
+                            "attempts": len(jira_record.attempts),
+                            "next_action": jira_record.next_action,
+                        }
+                    },
+                )
                 self._append_history(
                     current,
                     self._jira_event(jira_record),
@@ -1262,7 +1349,7 @@ class ExecutionManager:
                     status_code=409,
                     details={"execution_id": execution_id},
                 )
-            current.update_phase(ExecutionPhase.PLANNING.value, at=self._now())
+            self._update_phase(current, ExecutionPhase.PLANNING.value, at=self._now())
             self._store.save(current)
             self._append_history(
                 current,
@@ -1287,7 +1374,8 @@ class ExecutionManager:
                         "code": "cancelled" if cancelled else failure.code,
                         "message": ("Cancelled by the user." if cancelled else failure.message),
                     }
-                    current.transition(
+                    self._transition(
+                        current,
                         ExecutionStatus.CANCELLED if cancelled else ExecutionStatus.FAILED,
                         at=self._now(),
                         error=error,
@@ -1347,7 +1435,7 @@ class ExecutionManager:
             current.plan_id = plan.plan_id
             current.plan_revision = plan.revision
             current.plan_status = plan.status
-            current.update_phase(ExecutionPhase.PLAN_READY.value, at=self._now())
+            self._update_phase(current, ExecutionPhase.PLAN_READY.value, at=self._now())
             self._store.save(current)
             self._append_history(
                 current,
@@ -1457,7 +1545,7 @@ class ExecutionManager:
             current.task_branch = branch_plan.task_branch
             current.source_branch = branch_plan.task_branch
             current.base_branch = branch_plan.clone_branch
-            current.update_phase(ExecutionPhase.BRANCH_SELECTED.value, at=self._now())
+            self._update_phase(current, ExecutionPhase.BRANCH_SELECTED.value, at=self._now())
             self._store.save(current)
             self._append_history(
                 current,
@@ -1484,7 +1572,7 @@ class ExecutionManager:
                     details={"execution_id": execution_id},
                 )
             finished_at = self._now()
-            current.update_phase(ExecutionPhase.WORKSPACE_READY.value, at=finished_at)
+            self._update_phase(current, ExecutionPhase.WORKSPACE_READY.value, at=finished_at)
             current.base_commit_sha = metadata.base_commit_sha
             current.workspace_path = metadata.path
             current.default_branch = metadata.default_branch or current.default_branch
@@ -1524,7 +1612,7 @@ class ExecutionManager:
                     status_code=409,
                     details={"execution_id": execution_id},
                 )
-            current.update_phase(ExecutionPhase.INIT.value, at=self._now())
+            self._update_phase(current, ExecutionPhase.INIT.value, at=self._now())
             self._store.save(current)
             self._append_history(
                 current,
@@ -1560,7 +1648,8 @@ class ExecutionManager:
                 )
             current.init_id = init_record.init_id
             current.init_status = init_record.status.value
-            current.update_phase(
+            self._update_phase(
+                current,
                 ExecutionPhase.TICKET_EXECUTION_READY.value,
                 at=self._now(),
             )
@@ -1606,7 +1695,8 @@ class ExecutionManager:
                         if cancelled
                         else {"code": exc.code, "message": exc.message}
                     )
-                    current.transition(
+                    self._transition(
+                        current,
                         ExecutionStatus.CANCELLED if cancelled else ExecutionStatus.FAILED,
                         at=self._now(),
                         error=error,
@@ -1654,7 +1744,8 @@ class ExecutionManager:
                             "Cancelled by the user." if cancelled else "The INIT operation failed."
                         ),
                     }
-                    current.transition(
+                    self._transition(
+                        current,
                         ExecutionStatus.CANCELLED if cancelled else ExecutionStatus.FAILED,
                         at=self._now(),
                         error=error,
@@ -1708,7 +1799,8 @@ class ExecutionManager:
                         "code": "cancelled" if cancelled else code,
                         "message": "Cancelled by the user." if cancelled else message,
                     }
-                    current.transition(
+                    self._transition(
+                        current,
                         ExecutionStatus.CANCELLED if cancelled else ExecutionStatus.FAILED,
                         at=self._now(),
                         error=error,
@@ -1811,7 +1903,7 @@ class ExecutionManager:
                             else "Workspace provisioning failed.",
                         }
                     )
-                    current.transition(target, at=self._now(), error=error)
+                    self._transition(current, target, at=self._now(), error=error)
                     current.workspace_path = metadata.path
                     current.diagnostics = list(metadata.diagnostics)
                     self._store.save(current)
@@ -1847,7 +1939,8 @@ class ExecutionManager:
                 if current is not None and current.status is ExecutionStatus.RUNNING:
                     cancelled = controller.is_cancelled
                     target = ExecutionStatus.CANCELLED if cancelled else ExecutionStatus.FAILED
-                    current.transition(
+                    self._transition(
+                        current,
                         target,
                         at=self._now(),
                         error={
@@ -1962,7 +2055,7 @@ class ExecutionManager:
             if current is None or current.status is not ExecutionStatus.RUNNING:
                 return
             running = True
-            current.update_phase(ExecutionPhase.AWAITING_CONFIGURATION.value, at=self._now())
+            self._update_phase(current, ExecutionPhase.AWAITING_CONFIGURATION.value, at=self._now())
             self._store.save(current)
             self._append_history(
                 current,
@@ -1991,7 +2084,7 @@ class ExecutionManager:
                 return
             if current.status is ExecutionStatus.RUNNING:
                 running = True
-                current.update_phase(ExecutionPhase.AGENT_WORKFLOW.value, at=self._now())
+                self._update_phase(current, ExecutionPhase.AGENT_WORKFLOW.value, at=self._now())
                 self._store.save(current)
             self._append_history(
                 current,
@@ -2050,14 +2143,19 @@ class ExecutionManager:
         with self._lock_for(execution_id):
             current = self._store.get(execution_id) or record
             if current.status is ExecutionStatus.RUNNING:
-                if current.phase == ExecutionPhase.PUBLISHING_GIT.value:
+                if current.phase in {
+                    ExecutionPhase.PUBLISHING_GIT.value,
+                    ExecutionPhase.GIT_PUBLISHED.value,
+                    ExecutionPhase.PUBLISHING_JIRA.value,
+                }:
                     raise ExecutionServiceError(
-                        "The Execution cannot be cancelled while Git publication is in progress.",
+                        "The Execution cannot be cancelled while publication is in progress.",
                         code="cancellation_unavailable",
                         status_code=409,
                         details={"phase": current.phase},
                     )
-                current.transition(
+                self._transition(
+                    current,
                     ExecutionStatus.CANCELLED,
                     at=self._now(),
                     error={"code": "cancelled", "message": "Cancelled by the user."},
@@ -2083,7 +2181,7 @@ class ExecutionManager:
     # ---- worker view / recovery ----------------------------------------
 
     def worker_view(self, user_key: str) -> dict[str, Any]:
-        if not self._worker_available:
+        if not self._worker_available and not self.ensure_worker_available():
             return {"status": "unavailable"}
         claim = self._worker.observe()
         if claim is None:
@@ -2104,6 +2202,27 @@ class ExecutionManager:
     def worker_available(self) -> bool:
         return self._worker_available
 
+    def ensure_worker_available(self) -> bool:
+        """Retry startup recovery once the Worker lock is free again.
+
+        Another process (for example an MCP STDIO server sharing the storage
+        root) may hold the Worker lock while the HTTP server starts. Recovery
+        must be able to succeed after that process releases the lock instead
+        of leaving the Worker unavailable until a restart.
+        """
+        if self._worker_available:
+            return True
+        with self._recovery_retry_lock:
+            if self._worker_available:
+                return True
+            now = time.monotonic()
+            if now < self._worker_retry_after:
+                return False
+            self.recover()
+            if not self._worker_available:
+                self._worker_retry_after = now + WORKER_RECOVERY_RETRY_SECONDS
+            return self._worker_available
+
     def recover(self) -> None:
         """Mark previously Running Executions Interrupted; never auto-resume."""
         if not self._worker.acquire_recovery():
@@ -2121,7 +2240,8 @@ class ExecutionManager:
                 if record.status is not ExecutionStatus.RUNNING:
                     continue
                 try:
-                    record.transition(
+                    self._transition(
+                        record,
                         ExecutionStatus.INTERRUPTED,
                         at=self._now(),
                         error={
@@ -2142,6 +2262,8 @@ class ExecutionManager:
                         "execution_recovery_failed",
                         extra={"context": {"execution_id": record.execution_id}},
                     )
+            for record in records:
+                self._finalize_stale_workflow(record)
             if self._configuration is not None:
                 try:
                     self._configuration.expire_all_pending()
@@ -2155,6 +2277,50 @@ class ExecutionManager:
             self._worker.release_recovery()
         self._worker_available = True
         logger.info("execution_recovery_complete", extra={"context": {}})
+
+    def _finalize_stale_workflow(self, record: ExecutionRecord) -> None:
+        """Close a workflow record left ``running`` for a terminal Execution."""
+        finalizer = getattr(self._agent_workflow, "finalize_incomplete", None)
+        if not callable(finalizer) or record.status is ExecutionStatus.RUNNING:
+            return
+        if record.status is ExecutionStatus.CANCELLED:
+            status, code, message = (
+                "cancelled",
+                "cancelled",
+                "The Execution was cancelled.",
+            )
+        elif record.status is ExecutionStatus.INTERRUPTED:
+            status, code, message = (
+                "failed",
+                "execution_interrupted",
+                "The Execution was interrupted before the workflow finished.",
+            )
+        elif record.status is ExecutionStatus.FAILED:
+            error = record.error if isinstance(record.error, dict) else {}
+            status, code, message = (
+                "failed",
+                str(error.get("code") or "workflow_incomplete"),
+                str(error.get("message") or "The workflow did not finish."),
+            )
+        else:
+            status, code, message = (
+                "failed",
+                "workflow_incomplete",
+                "The workflow record was left running after the Execution finished.",
+            )
+        try:
+            finalizer(
+                user_key=record.owner.user_key,
+                execution_id=record.execution_id,
+                status=status,
+                code=code,
+                message=message,
+            )
+        except Exception:  # noqa: BLE001 - recovery must continue
+            logger.exception(
+                "workflow_recovery_failed",
+                extra={"context": {"execution_id": record.execution_id}},
+            )
 
     def cleanup_workspaces(self, *, now: datetime | None = None) -> list[str]:
         active = {
@@ -2178,6 +2344,54 @@ class ExecutionManager:
         self._worker.release_on_shutdown()
 
     # ---- helpers --------------------------------------------------------
+
+    @staticmethod
+    def _update_phase(
+        current: ExecutionRecord,
+        phase: str,
+        *,
+        at: datetime | None = None,
+    ) -> None:
+        previous = current.phase
+        current.update_phase(phase, at=at or current.last_used_at)
+        if previous != phase:
+            logger.info(
+                "execution_phase_changed",
+                extra={
+                    "context": {
+                        "execution_id": current.execution_id,
+                        "from_phase": previous,
+                        "to_phase": phase,
+                    }
+                },
+            )
+
+    @staticmethod
+    def _transition(
+        current: ExecutionRecord,
+        status: ExecutionStatus,
+        *,
+        at: datetime | None = None,
+        error: dict[str, Any] | None = None,
+    ) -> bool:
+        changed = current.transition(status, at=at or current.last_used_at, error=error)
+        if changed and status in TERMINAL_STATUSES:
+            duration_ms: int | None = None
+            if current.started_at is not None and current.finished_at is not None:
+                duration_ms = int((current.finished_at - current.started_at).total_seconds() * 1000)
+            logger.info(
+                "execution_finished",
+                extra={
+                    "context": {
+                        "execution_id": current.execution_id,
+                        "status": status.value,
+                        "phase": current.phase,
+                        "duration_ms": duration_ms,
+                        "error_code": (current.error or {}).get("code"),
+                    }
+                },
+            )
+        return changed
 
     def _lock_for(self, execution_id: str) -> threading.RLock:
         with self._state_lock:

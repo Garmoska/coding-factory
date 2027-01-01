@@ -8,6 +8,7 @@ existing ``ExecutionManager``. Neither interface duplicates that sequence.
 from __future__ import annotations
 
 import logging
+import time
 from typing import Any
 
 from ..identity.base import UserIdentity
@@ -58,18 +59,19 @@ class ExecutionLaunchService:
         jira_issue_summary: str | None = None,
     ) -> ExecutionRecord:
         """Resolve credentials, verify access/readiness, and launch one Execution."""
-        token = await self._resolve_github_token(
-            owner.user_key,
-            owner=repository_owner,
-            repository=repository_name,
-        )
-        await self._verify_repository_access(
-            owner.user_key,
-            repository_owner=repository_owner,
-            repository_name=repository_name,
-        )
-        self._require_llm_ready()
+        started = time.monotonic()
         try:
+            token = await self._resolve_github_token(
+                owner.user_key,
+                owner=repository_owner,
+                repository=repository_name,
+            )
+            await self._verify_repository_access(
+                owner.user_key,
+                repository_owner=repository_owner,
+                repository_name=repository_name,
+            )
+            self._require_llm_ready()
             return await self._executions.launch_with_planning(
                 owner=owner,
                 jira_issue_key=jira_issue_key,
@@ -80,11 +82,46 @@ class ExecutionLaunchService:
                 github_token=token,
             )
         except InvalidLaunchRequest as exc:
-            raise ExecutionServiceError(
-                str(exc),
-                code="invalid_launch_request",
-                status_code=422,
-            ) from exc
+            error = ExecutionServiceError(str(exc), code="invalid_launch_request", status_code=422)
+            self._log_launch_rejected(
+                owner_key=owner.user_key,
+                jira_issue_key=jira_issue_key,
+                repository=f"{repository_owner}/{repository_name}",
+                code=error.code,
+                started=started,
+            )
+            raise error from exc
+        except ExecutionServiceError as exc:
+            self._log_launch_rejected(
+                owner_key=owner.user_key,
+                jira_issue_key=jira_issue_key,
+                repository=f"{repository_owner}/{repository_name}",
+                code=exc.code,
+                started=started,
+            )
+            raise
+
+    @staticmethod
+    def _log_launch_rejected(
+        *,
+        owner_key: str,
+        jira_issue_key: str,
+        repository: str,
+        code: str,
+        started: float,
+    ) -> None:
+        logger.info(
+            "execution_launch_rejected",
+            extra={
+                "context": {
+                    "user_key": owner_key,
+                    "ticket": jira_issue_key,
+                    "repository": repository,
+                    "code": code,
+                    "duration_ms": int((time.monotonic() - started) * 1000),
+                }
+            },
+        )
 
     async def _resolve_github_token(self, user_key: str, *, owner: str, repository: str) -> str:
         try:

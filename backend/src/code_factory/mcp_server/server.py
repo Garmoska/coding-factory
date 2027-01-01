@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable, Mapping
 from typing import Any
 
@@ -17,6 +18,8 @@ from .. import __version__
 from ..identity.base import UserIdentity
 from .models import McpExecutionResult
 from .tool_service import McpTicketService
+
+logger = logging.getLogger(__name__)
 
 TOOL_NAME = "create_from_ticket"
 ALLOWED_TOOL_ARGUMENTS: dict[str, frozenset[str]] = {
@@ -45,6 +48,16 @@ class StrictToolArgumentsMiddleware(ServerMiddleware[Any]):
             if allowed is not None and isinstance(arguments, Mapping):
                 unexpected = sorted(str(key) for key in arguments if key not in allowed)
                 if unexpected:
+                    logger.warning(
+                        "mcp_tool_arguments_rejected",
+                        extra={
+                            "context": {
+                                "tool": name,
+                                "unexpected_arguments": unexpected,
+                                "unexpected_count": len(unexpected),
+                            }
+                        },
+                    )
                     raise MCPError(
                         INVALID_PARAMS,
                         "Unexpected tool arguments: "
@@ -102,8 +115,21 @@ def build_mcp_server(
         try:
             principal = resolve_principal(ctx)
         except McpAuthenticationError as exc:
+            logger.warning(
+                "mcp_tool_authentication_failed",
+                extra={"context": {"reason": "missing_principal"}},
+            )
             raise ToolError(str(exc)) from exc
         except Exception as exc:  # noqa: BLE001 - fail closed on identity errors
+            logger.warning(
+                "mcp_tool_authentication_failed",
+                extra={
+                    "context": {
+                        "reason": "identity_error",
+                        "exception_type": type(exc).__name__,
+                    }
+                },
+            )
             raise ToolError("Authentication required.") from exc
 
         async def report_progress(progress: float, message: str) -> None:

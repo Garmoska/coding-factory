@@ -101,3 +101,59 @@ bundle; reconnection errors (`invalid_grant`) require reconnecting.
 `CODE_FACTORY_MCP_TOOL_TIMEOUT_SECONDS` (default 3600s). On timeout the tool
 cancels the Execution it started and returns `mcp_tool_timeout`. A cancelled
 `Cancelled` Execution cannot be resumed; retry creates a new Execution.
+
+## The tool call seems stuck while the Execution is running
+
+While the engineering workflow runs, the execution phase stays `agent_workflow`.
+Progress notifications now include the active workflow stage (for example
+"Engineering workflow: DEVELOPER_AGENT is running (review round 2)") and the
+progress value advances from 65 toward 79 as stages complete. Between stages,
+and before the first stage starts, the message is "Engineering workflow
+running". A long pause on one agent is usually a slow LLM call or a long tool
+command, not a hang.
+
+To confirm liveness and follow progress:
+
+1. Look at the JSON log (stderr of the STDIO process, or
+   `<storage_root>/logs/code-factory.log`) and filter by the tool call's
+   `request_id`, `execution_id`, or `ticket`. Expect
+   `mcp_tool_invocation_started`, `mcp_tool_phase_changed` (with `agent_id`,
+   `order`, `review_round` for stages), `tool_executed` lines per agent tool
+   call, and `workflow_stage_started` / `workflow_stage_completed` /
+   `agent_run_finished` (with `duration_ms`) for each stage.
+2. `GET /api/executions/{id}/workflow` (or the Web UI monitor) shows completed
+   stages plus the currently running agent; the workflow record is rewritten
+   at every stage boundary.
+3. `workflow_stage_completed` with a `review_verdict` or `tests_passed` marks
+   the end of a Reviewer/Tester stage.
+
+`execution_phase_changed` and `execution_finished` show top-level lifecycle
+transitions. The same Execution is visible in the Web UI History under the
+user that launched it; it is not tied to the MCP session.
+
+## The MCP client moved the call to the background or stopped it
+
+A harness may move a long `create_from_ticket` call to the background after a
+timeout; the call keeps running and its final result is still delivered as a
+completion notification when the Execution ends. Use the returned
+`execution_id` (or the log `execution_id`/`request_id`) to follow it; a Jira
+comment may also come from a different earlier Execution for the same ticket
+and a different repository, so check the repository/execution id before
+assuming the pending call failed.
+
+A result for an Execution that failed after launch is record-backed:
+`ok=false`, `execution_id` set, `status` is the real Execution state
+(`Failed`/`Cancelled`/...), and `phase`, `branch`, `jira`, `error` come from
+the durable Execution record. `status: "Rejected"` with `execution_id: null`
+means the launch was refused before any Execution was created.
+
+Stopping a background MCP task sends `notifications/cancelled`; MCP
+cancellations are fire-and-forget (no response is sent). Code Factory requests
+cancellation of the owned Execution, giving the workflow a short grace period
+to unwind and durably finalize its workflow and agent-run records as
+`cancelled`, then hard-cancels the task if necessary. In-flight LLM calls are
+abandoned promptly when cancellation is requested. While publication is in
+progress (`publishing_git`/`git_published`/`publishing_jira`) cancellation is
+refused and the call is allowed to finish so a push or Jira update is never
+abandoned half-way. The Execution stays `Cancelled` and cannot be resumed;
+retry creates a new Execution.
